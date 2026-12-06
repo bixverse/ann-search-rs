@@ -4813,7 +4813,7 @@ where
 /// Build a raw kNN graph on the GPU in balanced batches.
 ///
 /// Batched counterpart to [`build_knn_graph_gpu`], for datasets whose working
-/// set does not fit a single GPU binding. Partitions with balanced k-means on a
+/// set does not fit a single GPU binding. Partitions with k-means on a
 /// subsample, gives every point membership of its two nearest clusters, runs
 /// NN-Descent one cluster at a time and merges the subgraphs into a global
 /// graph. Only one cluster is device-resident at a time.

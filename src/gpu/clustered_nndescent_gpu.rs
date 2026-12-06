@@ -41,7 +41,7 @@ const SENTINEL: u32 = SENTINEL_PID as u32;
 /// Headroom left on the per-cluster device footprint when choosing `C`.
 ///
 /// `0.6` tolerates a largest cluster two thirds above the mean before anything
-/// busts, which is well clear of what balanced k-means produces in practice.
+/// busts.
 const CLUSTER_BUDGET_FRACTION: f64 = 0.6;
 
 /// Largest `C` the planner will propose.
@@ -73,8 +73,8 @@ pub struct ClusteredBuildParams {
     pub sample_frac: f32,
     /// Clusters each point joins. 1 disables the overlap.
     pub n_assign: usize,
-    /// GPU k-means parameters. `None` takes the defaults with balancing on,
-    /// which is what keeps the largest cluster inside the planned budget.
+    /// GPU k-means parameters. `None` takes [`KMeansGpuParams::default`]
+    /// (e-means).
     pub kmeans: Option<KMeansGpuParams>,
 }
 
@@ -445,7 +445,7 @@ fn merge_cluster_into_global<T>(
 
 /// Build a kNN graph on the GPU in balanced batches.
 ///
-/// Partitions the dataset with balanced k-means, runs NN-Descent on one cluster
+/// Partitions the dataset with k-means, runs NN-Descent on one cluster
 /// at a time and merges the subgraphs. Only one cluster is device-resident at
 /// a time, so the per-binding limit applies to `overlap * n / C` points rather
 /// than to `n`. Falls through to
@@ -596,14 +596,7 @@ where
         .min(train_cap);
     let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
 
-    let kmeans_params = params
-        .kmeans
-        // Balancing is Lloyd-only, and the partition sizes bound per-cluster memory.
-        .unwrap_or_else(|| {
-            KMeansGpuParams::default()
-                .with_algorithm(KMeansAlgorithm::Lloyd)
-                .with_balancing(true)
-        });
+    let kmeans_params = params.kmeans.unwrap_or_default();
 
     let start = Instant::now();
     let centroids = train_centroids_gpu::<T>(
