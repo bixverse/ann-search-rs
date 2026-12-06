@@ -3,6 +3,15 @@
 Changes to the `ann-search-rs` crate. The Python package `ann-search` has its
 own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
+## 0.14.1
+
+- GPU NN-Descent (`build_knn_graph_gpu()`, `build_knn_graph_nndescent_gpu()`,
+  the NN-Descent GPU index) builds past ~8.4M points on wgpu instead of failing
+  on the 4 GiB buffer limit. Unchanged below that.
+- The clustered GPU NN-Descent caps each cluster's size, so one cluster no
+  longer takes almost every point. Results can differ at the same seed when
+  the cap applies.
+
 ## 0.14.0
 
 **Breaking**

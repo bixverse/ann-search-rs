@@ -3,6 +3,14 @@
 Changes to the `ann-search` Python package. The Rust crate it wraps,
 `ann-search-rs`, has its own changelog at [`../CHANGELOG.md`](../CHANGELOG.md).
 
+## 0.8.1
+
+Requires `ann-search-rs` 0.14.1
+
+- GPU NN-Descent on wgpu (`knn_graph_nndescent_gpu()`, the `CagraGpuIndex`
+  build) builds past ~8.4M points instead of failing on the 4 GiB buffer
+  limit, from `ann-search-rs` 0.14.1. Unchanged below that.
+
 ## 0.8.0
 
 Requires `ann-search-rs` 0.14.0
