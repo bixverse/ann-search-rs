@@ -150,6 +150,8 @@ struct LocalJoinInput {
     vectors: GpuTensor<f32>,
     /// kNN graph indices `[n, build_k]` with the IS_NEW flag in the MSB
     graph_idx: GpuTensor<u32>,
+    /// Graph snapshot; a one-element dummy, unread at one proposal pass
+    graph_snap: GpuTensor<u32>,
     /// kNN graph distances `[n, build_k]`
     graph_dist: GpuTensor<f32>,
     /// Reverse edges `[n, build_k]`
@@ -171,6 +173,7 @@ impl Clone for LocalJoinInput {
         Self {
             vectors: self.vectors.clone(),
             graph_idx: self.graph_idx.clone(),
+            graph_snap: self.graph_snap.clone(),
             graph_dist: self.graph_dist.clone(),
             reverse_idx: self.reverse_idx.clone(),
             reverse_count: self.reverse_count.clone(),
@@ -295,6 +298,7 @@ impl Benchmark for LocalJoinBench {
             &prop_dist,
             &prop_count,
             &update_counter,
+            1,
             n,
             dim,
             dim_padded,
@@ -348,9 +352,13 @@ impl Benchmark for LocalJoinBench {
 
         future::block_on(self.client.sync()).expect("sync failed");
 
+        let graph_snap =
+            GpuTensor::<u32>::empty(vec![1], &self.client).expect("snapshot alloc failed");
+
         LocalJoinInput {
             vectors,
             graph_idx,
+            graph_snap,
             graph_dist,
             reverse_idx,
             reverse_count,
@@ -397,6 +405,7 @@ impl Benchmark for LocalJoinBench {
                 LINE_SIZE,
                 input.vectors.into_tensor_arg(),
                 input.graph_idx.into_tensor_arg(),
+                input.graph_snap.into_tensor_arg(),
                 input.graph_dist.into_tensor_arg(),
                 input.reverse_idx.into_tensor_arg(),
                 input.reverse_count.into_tensor_arg(),
@@ -407,7 +416,9 @@ impl Benchmark for LocalJoinBench {
                 (RHO * 65535.0) as u32,
                 0x9E37_79B9u32,
                 nnd_cand_cap(self.cfg.build_k),
+                0u32,
                 MAX_PROPOSALS as u32,
+                1u32,
                 self.cfg.use_cosine(),
                 dim_vec,
                 staging.row_lines,

@@ -64,6 +64,40 @@ use crate::utils::SEED_MIX_32;
 /// Max proposals per node per iteration. Overflow is silently dropped.
 pub const MAX_PROPOSALS: usize = 128;
 
+/// Most proposal passes the clustered planner lets one cluster take before it
+/// splits into more clusters instead. Every extra pass repeats the join's
+/// distance work, the overlap of a clustered build doubles all of it. Not
+/// tuned.
+pub const MAX_PROPOSAL_PASSES: usize = 4;
+
+/// Allocation granularity the binding limit is floored to. cubecl rounds a
+/// request up to it, so a buffer sized to the raw reported limit can round past
+/// it and never be allocated.
+const BINDING_ALIGN: u64 = 256;
+
+/// Proposal passes the build needs so one proposal plane fits one binding.
+///
+/// The proposal buffers are `[ceil(n / passes), MAX_PROPOSALS]`. Pass `p`
+/// keeps only the proposals whose receiving node is `p` modulo `passes`, so
+/// every node still sees exactly the proposals it would with one pass, at the
+/// cost of `passes` local joins per iteration.
+///
+/// ### Params
+///
+/// * `n` - Number of nodes
+/// * `elem_bytes` - Size of the float element type in bytes
+/// * `limits` - Device limits from `GpuLimits::from_client`
+///
+/// ### Returns
+///
+/// The smallest pass count whose proposal plane fits, at least 1.
+pub fn plan_proposal_passes(n: usize, elem_bytes: usize, limits: &GpuLimits) -> usize {
+    let budget = (limits.max_binding_bytes / BINDING_ALIGN * BINDING_ALIGN) as usize;
+    let row_bytes = MAX_PROPOSALS * elem_bytes.max(4);
+    let max_rows = (budget / row_bytes).max(1);
+    n.div_ceil(max_rows).max(1)
+}
+
 /// Most new, and separately most old, candidates `local_join_shared` joins
 /// per node per iteration. The join is quadratic in its candidate count, so an
 /// uncapped `2 * build_k` makes large `k` pay `O(k^2)` pairs per node.
@@ -457,6 +491,25 @@ pub fn reset_proposals(prop_count: &mut Tensor<u32>, update_counter: &mut Tensor
     }
 }
 
+/// Copy a flat `u32` buffer on the device.
+///
+/// ### Params
+///
+/// * `src` - Source buffer
+/// * `dst` - Destination buffer, at least `len` long
+/// * `len` - Elements to copy
+///
+/// ### Grid mapping
+///
+/// * Flat index = `(CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * WG + UNIT_POS_X`
+#[cube(launch_unchecked)]
+pub fn copy_u32(src: &Tensor<u32>, dst: &mut Tensor<u32>, len: u32) {
+    let idx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * WORKGROUP_SIZE_X + UNIT_POS_X;
+    if idx < len {
+        dst[idx as usize] = src[idx as usize];
+    }
+}
+
 /// Scatter forward edges into a reverse edge buffer.
 ///
 /// Ensures symmetric information flow during the local join phase by
@@ -521,18 +574,22 @@ pub fn build_reverse_candidates(
 ///
 /// ### Params
 ///
-/// * `prop_idx` - Output proposal indices, row-major `[n, max_proposals]`
+/// * `prop_idx` - Output proposal indices, row-major
+///   `[ceil(n / passes), max_proposals]`
 /// * `prop_dist` - Output proposal distances, matching layout to `prop_idx`
-/// * `prop_count` - Atomic per-node counter for proposal slots
+/// * `prop_count` - Atomic per-row counter for proposal slots
 /// * `pid_i` - Point id of the first candidate
 /// * `pid_j` - Point id of the second candidate
 /// * `thresh_i` - `pid_i`'s worst current neighbour distance
 /// * `thresh_j` - `pid_j`'s worst current neighbour distance
 /// * `dist` - Distance between the two candidates
+/// * `pass` - Proposal pass; only receivers with `pid % passes == pass` are
+///   written, to row `pid / passes`
 /// * `max_proposals` - Proposal buffer capacity per node (comptime)
+/// * `passes` - Proposal passes per iteration (comptime)
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn emit_pair<F: Float>(
+pub(crate) fn emit_pair<F: Float>(
     prop_idx: &mut Tensor<u32>,
     prop_dist: &mut Tensor<F>,
     prop_count: &Tensor<Atomic<u32>>,
@@ -541,21 +598,25 @@ fn emit_pair<F: Float>(
     thresh_i: F,
     thresh_j: F,
     dist: F,
+    pass: u32,
     #[comptime] max_proposals: u32,
+    #[comptime] passes: u32,
 ) {
-    if dist < thresh_i {
-        let slot_i = prop_count[pid_i as usize].fetch_add(1u32);
+    if dist < thresh_i && pid_i % passes == pass {
+        let row_i = pid_i / passes;
+        let slot_i = prop_count[row_i as usize].fetch_add(1u32);
         if slot_i < max_proposals {
-            let off = pid_i as usize * max_proposals as usize + slot_i as usize;
+            let off = row_i as usize * max_proposals as usize + slot_i as usize;
             prop_idx[off] = pid_j;
             prop_dist[off] = dist;
         }
     }
 
-    if dist < thresh_j {
-        let slot_j = prop_count[pid_j as usize].fetch_add(1u32);
+    if dist < thresh_j && pid_j % passes == pass {
+        let row_j = pid_j / passes;
+        let slot_j = prop_count[row_j as usize].fetch_add(1u32);
         if slot_j < max_proposals {
-            let off = pid_j as usize * max_proposals as usize + slot_j as usize;
+            let off = row_j as usize * max_proposals as usize + slot_j as usize;
             prop_idx[off] = pid_i;
             prop_dist[off] = dist;
         }
@@ -573,18 +634,26 @@ fn emit_pair<F: Float>(
 ///
 /// * `vectors` - Row-major vector matrix, line-vectorised along the feature dimension
 /// * `graph_idx` - Current kNN graph indices (with IS_NEW flag in MSB)
+/// * `graph_snap` - Copy of `graph_idx` from before the iteration's first
+///   merge, read for the candidates when `passes > 1` so every pass joins the
+///   same sets. Unread, and may be a dummy, when `passes == 1`
 /// * `graph_dist` - Current kNN graph distances. Each candidate's worst
 ///   neighbour distance is staged into `shared_thresh` once per node and the
 ///   pair loop reads it from there
 /// * `reverse_idx` - Reverse edge buffer from `build_reverse_candidates`
 /// * `reverse_count` - Number of valid reverse edges per node
-/// * `prop_idx` - Output proposal indices, row-major `[n, max_proposals]`
+/// * `prop_idx` - Output proposal indices, row-major
+///   `[ceil(n / passes), max_proposals]`
 /// * `prop_dist` - Output proposal distances, matching layout to `prop_idx`
-/// * `prop_count` - Atomic per-node counter for proposal slots
+/// * `prop_count` - Atomic per-row counter for proposal slots
 /// * `n_pts` - Number of nodes
 /// * `rho_thresh` - Sampling threshold (scaled to 16-bit range)
 /// * `iter_seed` - Per-iteration seed for deterministic sampling
+/// * `cand_cap` - Most new, and separately most old, candidates joined
+/// * `pass` - Proposal pass; see [`plan_proposal_passes`]. Only pass 0 clears
+///   the is-new flags of the sampled entries
 /// * `max_proposals` - Proposal buffer capacity per node (comptime)
+/// * `passes` - Proposal passes per iteration (comptime)
 /// * `use_cosine` - Whether to use cosine distance (comptime)
 /// * `dim_lines` - Number of `Vector<F, N>` elements per vector row (comptime)
 /// * `row_lines` - Stride between staged rows in lines, i.e. `dim_lines` plus
@@ -623,6 +692,7 @@ fn emit_pair<F: Float>(
 pub fn local_join_shared<F: Float, N: Size>(
     vectors: &Tensor<Vector<F, N>>,
     graph_idx: &mut Tensor<u32>,
+    graph_snap: &Tensor<u32>,
     graph_dist: &Tensor<F>,
     reverse_idx: &Tensor<u32>,
     reverse_count: &Tensor<u32>,
@@ -633,7 +703,9 @@ pub fn local_join_shared<F: Float, N: Size>(
     rho_thresh: u32,
     iter_seed: u32,
     cand_cap: u32,
+    pass: u32,
     #[comptime] max_proposals: u32,
+    #[comptime] passes: u32,
     #[comptime] use_cosine: bool,
     #[comptime] dim_lines: usize,
     #[comptime] row_lines: usize,
@@ -683,7 +755,11 @@ pub fn local_join_shared<F: Float, N: Size>(
         #[allow(unused_assignments)]
         let mut entry = 0u32;
         if i_load < k {
-            entry = graph_idx[(node * k + i_load) as usize];
+            if passes == 1u32 {
+                entry = graph_idx[(node * k + i_load) as usize];
+            } else {
+                entry = graph_snap[(node * k + i_load) as usize];
+            }
         } else {
             entry = reverse_idx[(node * k + i_load - k) as usize];
         }
@@ -753,8 +829,13 @@ pub fn local_join_shared<F: Float, N: Size>(
                     shared_is_new[write as usize] = is_new;
                     if is_new != 0u32 {
                         has_new = 1u32;
+                        // Later passes rebuild the same candidate set from
+                        // the snapshot; only the first may touch the flags.
+                        #[allow(clippy::collapsible_if)] // cubecl quirks
                         if read < k {
-                            graph_idx[(node * k + read) as usize] = pid;
+                            if pass == 0u32 {
+                                graph_idx[(node * k + read) as usize] = pid;
+                            }
                         }
                     }
                     write += 1u32;
@@ -837,7 +918,9 @@ pub fn local_join_shared<F: Float, N: Size>(
                         thresh_i,
                         shared_thresh[j],
                         dist,
+                        pass,
                         max_proposals,
+                        passes,
                     );
                 }
                 j += CUBE_DIM_X as usize;
@@ -915,7 +998,9 @@ pub fn local_join_shared<F: Float, N: Size>(
                             thresh_i,
                             shared_thresh[abs_j],
                             dist,
+                            pass,
                             max_proposals,
+                            passes,
                         );
                     }
                     jj += CUBE_DIM_X as usize;
@@ -985,7 +1070,9 @@ pub fn local_join_shared<F: Float, N: Size>(
                                 thresh_i,
                                 shared_thresh[abs_j],
                                 dist,
+                                pass,
                                 max_proposals,
+                                passes,
                             );
                         }
                         oj += CUBE_DIM_X as usize;
@@ -1014,14 +1101,19 @@ pub fn local_join_shared<F: Float, N: Size>(
 ///    sampled.
 /// 4. Atomically accumulates the total improvement count.
 ///
+/// Zeroes the row's proposal count once read, so the next pass can emit into
+/// the same buffers without a reset launch.
+///
 /// ### Params
 ///
 /// * `prop_idx` - Proposal candidate indices, row-major with `max_proposals`
 ///   columns
 /// * `prop_dist` - Proposal candidate distances, matching layout to `prop_idx`
-/// * `prop_count` - Number of valid proposals received per node
+/// * `prop_count` - Number of valid proposals received per row, zeroed on read
 /// * `n` - Number of nodes
+/// * `pass` - Proposal pass; row `r` belongs to node `r * passes + pass`
 /// * `max_proposals` - Proposal buffer capacity per node (comptime)
+/// * `passes` - Proposal passes per iteration (comptime)
 ///
 /// ### Returns
 ///
@@ -1031,20 +1123,23 @@ pub fn local_join_shared<F: Float, N: Size>(
 ///
 /// ### Grid mapping
 ///
-/// * `ABSOLUTE_POS_X` -> node index
+/// * `ABSOLUTE_POS_X` -> proposal row
 #[cube(launch_unchecked)]
 pub fn merge_proposals<F: Float>(
     graph_idx: &mut Tensor<u32>,
     graph_dist: &mut Tensor<F>,
     prop_idx: &Tensor<u32>,
     prop_dist: &Tensor<F>,
-    prop_count: &Tensor<u32>,
+    prop_count: &mut Tensor<u32>,
     update_counter: &Tensor<Atomic<u32>>,
     n: u32,
+    pass: u32,
     #[comptime] max_proposals: u32,
+    #[comptime] passes: u32,
     #[comptime] k_comp: usize,
 ) {
-    let node = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * WORKGROUP_SIZE_X + UNIT_POS_X;
+    let row = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * WORKGROUP_SIZE_X + UNIT_POS_X;
+    let node = row * passes + pass;
     if node >= n {
         terminate!();
     }
@@ -1062,8 +1157,9 @@ pub fn merge_proposals<F: Float>(
     }
 
     // Read how many proposals this node received (capped at max_proposals)
-    let raw_count = prop_count[node as usize];
-    let prop_base = node as usize * max_proposals as usize;
+    let raw_count = prop_count[row as usize];
+    prop_count[row as usize] = 0u32;
+    let prop_base = row as usize * max_proposals as usize;
     let mut improvements = 0u32;
 
     // Fixed loop bound (comptime); guard with runtime count
@@ -1144,30 +1240,36 @@ pub fn merge_proposals<F: Float>(
 ///
 /// * `graph_idx` - kNN graph indices `[n, build_k]` with the is-new flag
 /// * `graph_dist` - kNN graph distances `[n, build_k]`, sorted ascending
-/// * `prop_idx` - Proposal indices `[n, max_proposals]`
-/// * `prop_dist` - Proposal distances `[n, max_proposals]`
-/// * `prop_count` - Proposals received per node, may exceed `max_proposals`
+/// * `prop_idx` - Proposal indices `[ceil(n / passes), max_proposals]`
+/// * `prop_dist` - Proposal distances, matching layout to `prop_idx`
+/// * `prop_count` - Proposals received per row, may exceed `max_proposals`;
+///   zeroed on read, as in [`merge_proposals`]
 /// * `update_counter` - Global improvement counter `[1]`
 /// * `n` - Number of nodes
+/// * `pass` - Proposal pass; row `r` belongs to node `r * passes + pass`
 /// * `max_proposals` - Proposal buffer capacity per node (comptime)
+/// * `passes` - Proposal passes per iteration (comptime)
 /// * `k_comp` - Degree of the graph, `build_k` (comptime)
 ///
 /// ### Grid mapping
 ///
-/// * One cube of `WORKGROUP_SIZE_X` lanes per node
+/// * One cube of `WORKGROUP_SIZE_X` lanes per proposal row
 #[cube(launch_unchecked)]
 pub fn merge_proposals_coop<F: Float>(
     graph_idx: &mut Tensor<u32>,
     graph_dist: &mut Tensor<F>,
     prop_idx: &Tensor<u32>,
     prop_dist: &Tensor<F>,
-    prop_count: &Tensor<u32>,
+    prop_count: &mut Tensor<u32>,
     update_counter: &Tensor<Atomic<u32>>,
     n: u32,
+    pass: u32,
     #[comptime] max_proposals: u32,
+    #[comptime] passes: u32,
     #[comptime] k_comp: usize,
 ) {
-    let node = CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X;
+    let row = CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X;
+    let node = row * passes + pass;
     if node >= n {
         terminate!();
     }
@@ -1189,7 +1291,7 @@ pub fn merge_proposals_coop<F: Float>(
     let mut s_lane_kept = Shared::<[u32]>::new_slice(WORKGROUP_SIZE_X as usize);
 
     let base = node as usize * kr;
-    let mut p_n = prop_count[node as usize] as usize;
+    let mut p_n = prop_count[row as usize] as usize;
     if p_n > mp {
         p_n = mp;
     }
@@ -1200,7 +1302,7 @@ pub fn merge_proposals_coop<F: Float>(
         s_row_dist[i] = graph_dist[base + i];
         i += n_lanes;
     }
-    let p_base = node as usize * mp;
+    let p_base = row as usize * mp;
     let mut p = lane;
     while p < p_n {
         s_p_idx[p] = prop_idx[p_base + p];
@@ -1208,6 +1310,11 @@ pub fn merge_proposals_coop<F: Float>(
         p += n_lanes;
     }
     sync_cube();
+
+    // Every lane has read the count by now.
+    if lane == 0usize {
+        prop_count[row as usize] = 0u32;
+    }
 
     let worst = s_row_dist[kr - 1];
     p = lane;
@@ -1350,12 +1457,15 @@ pub fn merge_coop_smem_bytes(build_k: usize, max_proposals: usize, elem_bytes: u
 /// * `limits` - Device limits from `GpuLimits::from_client`
 /// * `graph_idx` - kNN graph indices `[n, build_k]`
 /// * `graph_dist` - kNN graph distances `[n, build_k]`
-/// * `prop_idx` - Proposal indices `[n, MAX_PROPOSALS]`
-/// * `prop_dist` - Proposal distances `[n, MAX_PROPOSALS]`
-/// * `prop_count` - Proposals received per node `[n]`
+/// * `prop_idx` - Proposal indices `[ceil(n / passes), MAX_PROPOSALS]`
+/// * `prop_dist` - Proposal distances, matching layout to `prop_idx`
+/// * `prop_count` - Proposals received per row `[ceil(n / passes)]`, zeroed
+///   by the merge
 /// * `update_counter` - Global improvement counter `[1]`
 /// * `n` - Number of nodes
 /// * `build_k` - Degree of the graph
+/// * `pass` - Proposal pass whose rows are merged
+/// * `passes` - Proposal passes per iteration, see [`plan_proposal_passes`]
 ///
 /// ### Returns
 ///
@@ -1372,12 +1482,15 @@ pub fn launch_merge_proposals<T>(
     update_counter: &GpuTensor<u32>,
     n: usize,
     build_k: usize,
+    pass: usize,
+    passes: usize,
 ) -> Result<(), AnnSearchErrors>
 where
     T: AnnSearchFloat + CubeclFloat,
 {
+    let rows = n.div_ceil(passes) as u32;
     if merge_coop_smem_bytes(build_k, MAX_PROPOSALS, size_of::<T>()) <= limits.max_shared_bytes {
-        let (cx, cy) = grid_2d(n as u32, limits)?;
+        let (cx, cy) = grid_2d(rows, limits)?;
         unsafe {
             merge_proposals_coop::launch_unchecked::<T>(
                 client,
@@ -1390,12 +1503,14 @@ where
                 prop_count.clone().into_tensor_arg(),
                 update_counter.clone().into_tensor_arg(),
                 n as u32,
+                pass as u32,
                 MAX_PROPOSALS as u32,
+                passes as u32,
                 build_k,
             );
         }
     } else {
-        let (gx, gy) = grid_2d((n as u32).div_ceil(WORKGROUP_SIZE_X), limits)?;
+        let (gx, gy) = grid_2d(rows.div_ceil(WORKGROUP_SIZE_X), limits)?;
         unsafe {
             merge_proposals::launch_unchecked::<T>(
                 client,
@@ -1408,7 +1523,9 @@ where
                 prop_count.clone().into_tensor_arg(),
                 update_counter.clone().into_tensor_arg(),
                 n as u32,
+                pass as u32,
                 MAX_PROPOSALS as u32,
+                passes as u32,
                 build_k,
             );
         }
@@ -1429,13 +1546,18 @@ where
 ///
 /// * `vectors` - Row-major vector matrix, line-vectorised along the feature
 ///   dimension
-/// * `graph_idx` - Current kNN graph indices (with IS_NEW flag in MSB)
+/// * `graph_idx` - kNN graph indices (with IS_NEW flag in MSB). With more
+///   than one pass this is the snapshot from before the sweep's first merge,
+///   so every pass reads the same two-hop sets
 /// * `graph_dist` - Current kNN graph distances
-/// * `prop_idx` - Output proposal indices, row-major `[n, max_proposals]`
+/// * `prop_idx` - Output proposal indices, row-major
+///   `[ceil(n / passes), max_proposals]`
 /// * `prop_dist` - Output proposal distances, matching layout to `prop_idx`
-/// * `prop_count` - Atomic per-node counter for proposal slots
-/// * `n` - Number of nodes
+/// * `prop_count` - Atomic per-row counter for proposal slots
+/// * `n_pts` - Number of nodes
+/// * `pass` - Proposal pass; cube `r` works on node `r * passes + pass`
 /// * `max_proposals` - Proposal buffer capacity per node (comptime)
+/// * `passes` - Proposal passes per sweep (comptime)
 /// * `use_cosine` - Whether to use cosine distance (comptime)
 /// * `dim_lines` - Number of `Vector<F, N>` elements per vector row (comptime)
 ///
@@ -1446,7 +1568,7 @@ where
 ///
 /// ### Grid mapping
 ///
-/// * One workgroup (cube) per node
+/// * One workgroup (cube) per node of the pass
 #[cube(launch_unchecked)]
 pub fn two_hop_refinement<F: Float, N: Size>(
     vectors: &Tensor<Vector<F, N>>,
@@ -1456,12 +1578,15 @@ pub fn two_hop_refinement<F: Float, N: Size>(
     prop_dist: &mut Tensor<F>,
     prop_count: &Tensor<Atomic<u32>>,
     n_pts: u32,
+    pass: u32,
     #[comptime] max_proposals: u32,
+    #[comptime] passes: u32,
     #[comptime] use_cosine: bool,
     #[comptime] dim_lines: usize,
     #[comptime] k_comp: usize,
 ) {
-    let node = CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X;
+    let row = CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X;
+    let node = row * passes + pass;
     if node >= n_pts {
         terminate!();
     }
@@ -1552,9 +1677,9 @@ pub fn two_hop_refinement<F: Float, N: Size>(
                     };
 
                     if dist < worst_dist {
-                        let slot = prop_count[node as usize].fetch_add(1u32);
+                        let slot = prop_count[row as usize].fetch_add(1u32);
                         if slot < max_proposals {
-                            let off = node as usize * max_proposals as usize + slot as usize;
+                            let off = row as usize * max_proposals as usize + slot as usize;
                             prop_idx[off] = cand_pid;
                             prop_dist[off] = dist;
                         }
@@ -2936,13 +3061,38 @@ where
         client,
     )?;
 
-    let max_prop = MAX_PROPOSALS;
-    let prop_idx_gpu = GpuTensor::<u32>::empty(vec![n, max_prop], client)?;
-    let prop_dist_gpu = GpuTensor::<T>::empty(vec![n, max_prop], client)?;
-    let prop_count_gpu = GpuTensor::<u32>::empty(vec![n], client)?;
+    let passes = plan_proposal_passes(n, size_of::<T>(), limits);
+    let prop_rows = n.div_ceil(passes);
+    let prop_idx_gpu = GpuTensor::<u32>::empty(vec![prop_rows, MAX_PROPOSALS], client)?;
+    let prop_dist_gpu = GpuTensor::<T>::empty(vec![prop_rows, MAX_PROPOSALS], client)?;
+    let prop_count_gpu = GpuTensor::<u32>::empty(vec![prop_rows], client)?;
     let update_counter_gpu = GpuTensor::<u32>::empty(vec![1], client)?;
 
+    // Every pass after the first must join the graph as it stood before the
+    // first merge, so it reads a per-iteration copy. One pass reads the live
+    // graph and never touches this, so it gets a dummy.
+    let graph_snap_gpu = if passes > 1 {
+        GpuTensor::<u32>::empty(vec![n, build_k], client)?
+    } else {
+        GpuTensor::<u32>::empty(vec![1], client)?
+    };
+    let (snap_x, snap_y) = grid_2d(
+        (n * build_k).div_ceil(WORKGROUP_SIZE_X as usize) as u32,
+        limits,
+    )?;
+    let snapshot_graph = || unsafe {
+        copy_u32::launch_unchecked(
+            client,
+            CubeCount::Static(snap_x, snap_y, 1),
+            CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
+            graph_idx_gpu.clone().into_tensor_arg(),
+            graph_snap_gpu.clone().into_tensor_arg(),
+            (n * build_k) as u32,
+        );
+    };
+
     let (grid_n_x, grid_n_y) = grid_2d((n as u32).div_ceil(WORKGROUP_SIZE_X), limits)?;
+    let (grid_p_x, grid_p_y) = grid_2d((prop_rows as u32).div_ceil(WORKGROUP_SIZE_X), limits)?;
 
     let staging = plan_local_join_staging(
         dim_padded,
@@ -2955,6 +3105,13 @@ where
     // ---- Random graph initialisation ----
 
     let detailed = verbosity.detailed_verbosity();
+    if detailed && passes > 1 {
+        println!(
+            " {} proposal passes per iteration ({} rows each)",
+            passes,
+            prop_rows.separate_with_underscores()
+        );
+    }
     unsafe {
         init_random_graph::launch_unchecked::<T>(
             client,
@@ -2982,6 +3139,7 @@ where
         &prop_dist_gpu,
         &prop_count_gpu,
         &update_counter_gpu,
+        passes,
         n,
         dim,
         dim_padded,
@@ -3015,17 +3173,18 @@ where
     let reverse_idx_gpu = GpuTensor::<u32>::empty(vec![n, build_k], client)?;
     let reverse_count_gpu = GpuTensor::<u32>::empty(vec![n], client)?;
 
-    for iter in 0..max_iters {
-        let (cubes_x, cubes_y) = grid_2d(n as u32, limits)?;
+    let (cubes_x, cubes_y) = grid_2d(n as u32, limits)?;
+    let (rows_x, rows_y) = grid_2d(prop_rows as u32, limits)?;
 
+    for iter in 0..max_iters {
         unsafe {
             reset_proposals::launch_unchecked(
                 client,
-                CubeCount::Static(grid_n_x, grid_n_y, 1),
+                CubeCount::Static(grid_p_x, grid_p_y, 1),
                 CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
                 prop_count_gpu.clone().into_tensor_arg(),
                 update_counter_gpu.clone().into_tensor_arg(),
-                n as u32,
+                prop_rows as u32,
             );
 
             reset_proposals::launch_unchecked(
@@ -3053,49 +3212,59 @@ where
 
         let iter_seed = seed as u32 ^ (iter as u32).wrapping_mul(SEED_MIX_32);
 
-        unsafe {
-            local_join_shared::launch_unchecked::<T>(
-                client,
-                CubeCount::Static(cubes_x, cubes_y, 1),
-                CubeDim::new_2d(staging.cube_x, staging.cube_y),
-                line,
-                vectors_gpu.clone().into_tensor_arg(),
-                graph_idx_gpu.clone().into_tensor_arg(),
-                graph_dist_gpu.clone().into_tensor_arg(),
-                reverse_idx_gpu.clone().into_tensor_arg(),
-                reverse_count_gpu.clone().into_tensor_arg(),
-                prop_idx_gpu.clone().into_tensor_arg(),
-                prop_dist_gpu.clone().into_tensor_arg(),
-                prop_count_gpu.clone().into_tensor_arg(),
-                n as u32,
-                rho_thresh,
-                iter_seed,
-                nnd_cand_cap(build_k),
-                MAX_PROPOSALS as u32,
-                use_cosine,
-                dim_vec,
-                staging.row_lines,
-                build_k,
-                staging.block,
-                staging.single_block,
-                staging.buf_a_lines,
-                staging.buf_b_lines,
-                staging.line_unroll,
-            );
+        if passes > 1 {
+            snapshot_graph();
         }
+        for pass in 0..passes {
+            unsafe {
+                local_join_shared::launch_unchecked::<T>(
+                    client,
+                    CubeCount::Static(cubes_x, cubes_y, 1),
+                    CubeDim::new_2d(staging.cube_x, staging.cube_y),
+                    line,
+                    vectors_gpu.clone().into_tensor_arg(),
+                    graph_idx_gpu.clone().into_tensor_arg(),
+                    graph_snap_gpu.clone().into_tensor_arg(),
+                    graph_dist_gpu.clone().into_tensor_arg(),
+                    reverse_idx_gpu.clone().into_tensor_arg(),
+                    reverse_count_gpu.clone().into_tensor_arg(),
+                    prop_idx_gpu.clone().into_tensor_arg(),
+                    prop_dist_gpu.clone().into_tensor_arg(),
+                    prop_count_gpu.clone().into_tensor_arg(),
+                    n as u32,
+                    rho_thresh,
+                    iter_seed,
+                    nnd_cand_cap(build_k),
+                    pass as u32,
+                    MAX_PROPOSALS as u32,
+                    passes as u32,
+                    use_cosine,
+                    dim_vec,
+                    staging.row_lines,
+                    build_k,
+                    staging.block,
+                    staging.single_block,
+                    staging.buf_a_lines,
+                    staging.buf_b_lines,
+                    staging.line_unroll,
+                );
+            }
 
-        launch_merge_proposals::<T>(
-            client,
-            limits,
-            &graph_idx_gpu,
-            &graph_dist_gpu,
-            &prop_idx_gpu,
-            &prop_dist_gpu,
-            &prop_count_gpu,
-            &update_counter_gpu,
-            n,
-            build_k,
-        )?;
+            launch_merge_proposals::<T>(
+                client,
+                limits,
+                &graph_idx_gpu,
+                &graph_dist_gpu,
+                &prop_idx_gpu,
+                &prop_dist_gpu,
+                &prop_count_gpu,
+                &update_counter_gpu,
+                n,
+                build_k,
+                pass,
+                passes,
+            )?;
+        }
 
         let counter_data = update_counter_gpu.clone().read(client)?;
         let updates = counter_data[0] as f64;
@@ -3135,50 +3304,65 @@ where
         limits,
     )?;
 
-    let (cubes_x, cubes_y) = grid_2d(n as u32, limits)?;
-
     for sweep in 0..refine_knn {
+        if passes > 1 {
+            snapshot_graph();
+        }
+        // The two-hop sets are read from the snapshot when there is one.
+        let hop_graph = if passes > 1 {
+            &graph_snap_gpu
+        } else {
+            &graph_idx_gpu
+        };
         unsafe {
             reset_proposals::launch_unchecked(
                 client,
-                CubeCount::Static(grid_n_x, grid_n_y, 1),
+                CubeCount::Static(grid_p_x, grid_p_y, 1),
                 CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
                 prop_count_gpu.clone().into_tensor_arg(),
                 update_counter_gpu.clone().into_tensor_arg(),
-                n as u32,
-            );
-
-            two_hop_refinement::launch_unchecked::<T>(
-                client,
-                CubeCount::Static(cubes_x, cubes_y, 1),
-                CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
-                line,
-                vectors_gpu.clone().into_tensor_arg(),
-                graph_idx_gpu.clone().into_tensor_arg(),
-                graph_dist_gpu.clone().into_tensor_arg(),
-                prop_idx_gpu.clone().into_tensor_arg(),
-                prop_dist_gpu.clone().into_tensor_arg(),
-                prop_count_gpu.clone().into_tensor_arg(),
-                n as u32,
-                MAX_PROPOSALS as u32,
-                use_cosine,
-                dim_vec,
-                build_k,
+                prop_rows as u32,
             );
         }
 
-        launch_merge_proposals::<T>(
-            client,
-            limits,
-            &graph_idx_gpu,
-            &graph_dist_gpu,
-            &prop_idx_gpu,
-            &prop_dist_gpu,
-            &prop_count_gpu,
-            &update_counter_gpu,
-            n,
-            build_k,
-        )?;
+        for pass in 0..passes {
+            unsafe {
+                two_hop_refinement::launch_unchecked::<T>(
+                    client,
+                    CubeCount::Static(rows_x, rows_y, 1),
+                    CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
+                    line,
+                    vectors_gpu.clone().into_tensor_arg(),
+                    hop_graph.clone().into_tensor_arg(),
+                    graph_dist_gpu.clone().into_tensor_arg(),
+                    prop_idx_gpu.clone().into_tensor_arg(),
+                    prop_dist_gpu.clone().into_tensor_arg(),
+                    prop_count_gpu.clone().into_tensor_arg(),
+                    n as u32,
+                    pass as u32,
+                    MAX_PROPOSALS as u32,
+                    passes as u32,
+                    use_cosine,
+                    dim_vec,
+                    build_k,
+                );
+            }
+
+            launch_merge_proposals::<T>(
+                client,
+                limits,
+                &graph_idx_gpu,
+                &graph_dist_gpu,
+                &prop_idx_gpu,
+                &prop_dist_gpu,
+                &prop_count_gpu,
+                &update_counter_gpu,
+                n,
+                build_k,
+                pass,
+                passes,
+            )?;
+        }
 
         if detailed {
             let counter_data = update_counter_gpu.clone().read(client)?;
@@ -3212,6 +3396,61 @@ where
 ///////////
 // Tests //
 ///////////
+
+#[cfg(test)]
+mod proposal_pass_tests {
+    use super::*;
+
+    /// Apple Silicon shape with a chosen binding limit.
+    fn limits_with_binding(bytes: u64) -> GpuLimits {
+        GpuLimits {
+            max_shared_bytes: 32_768,
+            max_cube_count: (65_535, 65_535, 65_535),
+            max_units_per_cube: 1024,
+            max_cube_dim: (1024, 1024, 1024),
+            max_binding_bytes: bytes,
+            plane_size_min: 32,
+            plane_size_max: 32,
+        }
+    }
+
+    #[test]
+    fn test_plan_proposal_passes_is_one_when_the_plane_fits() {
+        let limits = limits_with_binding(4_294_967_292);
+        assert_eq!(plan_proposal_passes(1_000_000, 4, &limits), 1);
+        assert_eq!(plan_proposal_passes(0, 4, &limits), 1);
+    }
+
+    #[test]
+    fn test_plan_proposal_passes_fits_at_p_and_not_at_p_minus_one() {
+        for &bytes in &[16u64 << 20, 128 << 20, 4_294_967_292] {
+            let limits = limits_with_binding(bytes);
+            let budget = (bytes / BINDING_ALIGN * BINDING_ALIGN) as usize;
+            for &elem in &[4usize, 8] {
+                for &n in &[1_000usize, 1_000_000, 9_284_886, 30_000_000] {
+                    let p = plan_proposal_passes(n, elem, &limits);
+                    let plane = |p: usize| n.div_ceil(p) * MAX_PROPOSALS * elem;
+                    assert!(plane(p) <= budget, "n {n} elem {elem} bytes {bytes}");
+                    if p > 1 {
+                        assert!(plane(p - 1) > budget, "n {n} elem {elem} bytes {bytes}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_plan_proposal_passes_floors_the_reported_limit() {
+        // A plane of exactly the reported, unaligned limit would round up past
+        // it at allocation, so it must take a second pass.
+        let rows = 4_294_967_292 / (MAX_PROPOSALS * 4);
+        let limits = limits_with_binding(4_294_967_292);
+        assert_eq!(plan_proposal_passes(rows, 4, &limits), 1);
+        assert_eq!(plan_proposal_passes(rows + 1, 4, &limits), 2);
+        // The 10M single-cell run that motivated the split.
+        assert_eq!(plan_proposal_passes(9_284_886, 4, &limits), 2);
+    }
+}
 
 #[cfg(test)]
 mod merge_budget_tests {
@@ -4103,6 +4342,9 @@ mod kernel_tests {
                 line,
                 vectors_gpu.into_tensor_arg(),
                 graph_idx_gpu.into_tensor_arg(),
+                GpuTensor::<u32>::empty(vec![1], &client)
+                    .unwrap()
+                    .into_tensor_arg(),
                 graph_dist_gpu.into_tensor_arg(),
                 reverse_idx_gpu.into_tensor_arg(),
                 reverse_count_gpu.into_tensor_arg(),
@@ -4113,7 +4355,9 @@ mod kernel_tests {
                 rho_thresh,
                 42u32,
                 (2 * build_k) as u32,
+                0u32,
                 MAX_PROPOSALS as u32,
+                1u32,
                 true, // use_cosine
                 dim_vec,
                 staging.row_lines,
@@ -4242,7 +4486,9 @@ mod kernel_tests {
                 prop_count_gpu.into_tensor_arg(),
                 update_counter.clone().into_tensor_arg(),
                 n as u32,
+                0u32,
                 MAX_PROPOSALS as u32,
+                1u32,
                 k,
             );
         }
@@ -4354,7 +4600,9 @@ mod kernel_tests {
                 prop_count_gpu2.into_tensor_arg(),
                 update_counter2.clone().into_tensor_arg(),
                 n2 as u32,
+                0u32,
                 MAX_PROPOSALS as u32,
+                1u32,
                 k,
             );
         }
@@ -4870,6 +5118,9 @@ mod kernel_tests {
                 line,
                 vectors_gpu.into_tensor_arg(),
                 graph_idx_gpu.into_tensor_arg(),
+                GpuTensor::<u32>::empty(vec![1], &client)
+                    .unwrap()
+                    .into_tensor_arg(),
                 graph_dist_gpu.into_tensor_arg(),
                 reverse_idx_gpu.into_tensor_arg(),
                 reverse_count_gpu.into_tensor_arg(),
@@ -4880,7 +5131,9 @@ mod kernel_tests {
                 65535u32,
                 42u32,
                 (2 * build_k) as u32,
+                0u32,
                 MAX_PROPOSALS as u32,
+                1u32,
                 false,
                 dim_vec,
                 staging.row_lines,

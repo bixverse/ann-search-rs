@@ -12,7 +12,9 @@ use cubecl::prelude::*;
 use cubecl_utils_rs::prelude::*;
 use std::time::Instant;
 
-use crate::gpu::nndescent_gpu::{launch_merge_proposals, reset_proposals, MAX_PROPOSALS};
+use crate::gpu::nndescent_gpu::{
+    emit_pair, launch_merge_proposals, reset_proposals, MAX_PROPOSALS,
+};
 use crate::gpu::*;
 use crate::prelude::*;
 pub use crate::utils::rp_forest::ForestRouter;
@@ -162,12 +164,15 @@ fn compute_max_leaf_size(
 /// * `leaf_offsets` - CSR-style offsets into `leaf_points`, length n_leaves + 1
 /// * `graph_dist` - Current kNN graph distances [n, k], used for threshold
 ///   filtering
-/// * `prop_idx` - Output proposal indices `[n, max_proposals]`
-/// * `prop_dist` - Output proposal distances `[n, max_proposals]`
-/// * `prop_count` - Atomic per-node proposal counter `[n]`
+/// * `prop_idx` - Output proposal indices `[ceil(n / passes), max_proposals]`
+/// * `prop_dist` - Output proposal distances, matching layout to `prop_idx`
+/// * `prop_count` - Atomic per-row proposal counter `[ceil(n / passes)]`
 /// * `n_pts` - Total number of points in the dataset
 /// * `n_leaves` - Number of leaves in the current batch
+/// * `pass` - Proposal pass, see
+///   [`plan_proposal_passes`](crate::gpu::nndescent_gpu::plan_proposal_passes)
 /// * `max_proposals` - Proposal buffer capacity per node (comptime)
+/// * `passes` - Proposal passes (comptime)
 /// * `use_cosine` - Whether to compute cosine distance instead of squared
 ///   Euclidean (comptime)
 /// * `dim_lines` - Number of `Line<F>` elements per vector row (comptime)
@@ -188,7 +193,9 @@ pub fn leaf_pairwise_proposals<F: CubeclFloat, N: Size>(
     prop_count: &Tensor<Atomic<u32>>,
     n_pts: u32,
     n_leaves: u32,
+    pass: u32,
     #[comptime] max_proposals: u32,
+    #[comptime] passes: u32,
     #[comptime] use_cosine: bool,
     #[comptime] dim_lines: usize,
     #[comptime] max_leaf_size: usize,
@@ -295,24 +302,19 @@ pub fn leaf_pairwise_proposals<F: CubeclFloat, N: Size>(
                     sum
                 };
 
-                if dist < thresh_i {
-                    let slot = prop_count[pid_i as usize].fetch_add(1u32);
-                    if slot < max_proposals {
-                        let off = pid_i as usize * max_proposals as usize + slot as usize;
-                        prop_idx[off] = pid_j;
-                        prop_dist[off] = dist;
-                    }
-                }
-
-                let thresh_j = shared_thresh[jj];
-                if dist < thresh_j {
-                    let slot = prop_count[pid_j as usize].fetch_add(1u32);
-                    if slot < max_proposals {
-                        let off = pid_j as usize * max_proposals as usize + slot as usize;
-                        prop_idx[off] = pid_i;
-                        prop_dist[off] = dist;
-                    }
-                }
+                emit_pair::<F>(
+                    prop_idx,
+                    prop_dist,
+                    prop_count,
+                    pid_i,
+                    pid_j,
+                    thresh_i,
+                    shared_thresh[jj],
+                    dist,
+                    pass,
+                    max_proposals,
+                    passes,
+                );
             }
 
             jj += 1usize;
@@ -368,11 +370,16 @@ pub fn mark_all_new(graph_idx: &mut Tensor<u32>, total_entries: u32) {
 /// * `vectors_gpu` - GPU-resident vector matrix `[n, dim_padded/LINE_SIZE]`
 /// * `graph_idx_gpu` - kNN graph index buffer `[n, k]`; updated in-place
 /// * `graph_dist_gpu` - kNN graph distance buffer `[n, k]`; updated in-place
-/// * `prop_idx_gpu` - Proposal index scratch buffer `[n, MAX_PROPOSALS]`
-/// * `prop_dist_gpu` - Proposal distance scratch buffer `[n, MAX_PROPOSALS]`
-/// * `prop_count_gpu` - Atomic proposal counter scratch buffer `[n]`
+/// * `prop_idx_gpu` - Proposal index scratch buffer
+///   `[ceil(n / passes), MAX_PROPOSALS]`
+/// * `prop_dist_gpu` - Proposal distance scratch buffer, same layout
+/// * `prop_count_gpu` - Atomic proposal counter scratch buffer
+///   `[ceil(n / passes)]`
 /// * `update_counter_gpu` - Global update counter used by
 ///   `merge_proposals` `[1]`
+/// * `passes` - Proposal passes, see
+///   [`plan_proposal_passes`](crate::gpu::nndescent_gpu::plan_proposal_passes);
+///   each leaf batch is joined once per pass
 /// * `n` - Number of points
 /// * `dim` - Original (unpadded) vector dimensionality
 /// * `dim_padded` - Vector dimensionality padded to a multiple of `LINE_SIZE`
@@ -398,6 +405,7 @@ pub fn gpu_forest_init<T>(
     prop_dist_gpu: &GpuTensor<T>,
     prop_count_gpu: &GpuTensor<u32>,
     update_counter_gpu: &GpuTensor<u32>,
+    passes: usize,
     n: usize,
     dim: usize,
     dim_padded: usize,
@@ -560,46 +568,52 @@ where
                 CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
                 prop_count_gpu.clone().into_tensor_arg(),
                 update_counter_gpu.clone().into_tensor_arg(),
-                n as u32,
+                n.div_ceil(passes) as u32,
             );
         }
 
         let (cubes_x, cubes_y) = grid_2d(batch_leaves as u32, &limits)?;
 
-        unsafe {
-            leaf_pairwise_proposals::launch_unchecked::<T>(
-                client,
-                CubeCount::Static(cubes_x, cubes_y, 1),
-                CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
-                line,
-                vectors_gpu.clone().into_tensor_arg(),
-                leaf_points_gpu.into_tensor_arg(),
-                leaf_offsets_gpu.into_tensor_arg(),
-                graph_dist_gpu.clone().into_tensor_arg(),
-                prop_idx_gpu.clone().into_tensor_arg(),
-                prop_dist_gpu.clone().into_tensor_arg(),
-                prop_count_gpu.clone().into_tensor_arg(),
-                n as u32,
-                batch_leaves as u32,
-                MAX_PROPOSALS as u32,
-                use_cosine,
-                dim_vec,
-                leaf_stage,
-            );
-        }
+        for pass in 0..passes {
+            unsafe {
+                leaf_pairwise_proposals::launch_unchecked::<T>(
+                    client,
+                    CubeCount::Static(cubes_x, cubes_y, 1),
+                    CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
+                    line,
+                    vectors_gpu.clone().into_tensor_arg(),
+                    leaf_points_gpu.clone().into_tensor_arg(),
+                    leaf_offsets_gpu.clone().into_tensor_arg(),
+                    graph_dist_gpu.clone().into_tensor_arg(),
+                    prop_idx_gpu.clone().into_tensor_arg(),
+                    prop_dist_gpu.clone().into_tensor_arg(),
+                    prop_count_gpu.clone().into_tensor_arg(),
+                    n as u32,
+                    batch_leaves as u32,
+                    pass as u32,
+                    MAX_PROPOSALS as u32,
+                    passes as u32,
+                    use_cosine,
+                    dim_vec,
+                    leaf_stage,
+                );
+            }
 
-        launch_merge_proposals::<T>(
-            client,
-            &limits,
-            graph_idx_gpu,
-            graph_dist_gpu,
-            prop_idx_gpu,
-            prop_dist_gpu,
-            prop_count_gpu,
-            update_counter_gpu,
-            n,
-            graph_idx_gpu.shape()[1],
-        )?;
+            launch_merge_proposals::<T>(
+                client,
+                &limits,
+                graph_idx_gpu,
+                graph_dist_gpu,
+                prop_idx_gpu,
+                prop_dist_gpu,
+                prop_count_gpu,
+                update_counter_gpu,
+                n,
+                graph_idx_gpu.shape()[1],
+                pass,
+                passes,
+            )?;
+        }
         merge_time += gpu_start.elapsed();
     }
 
@@ -1010,7 +1024,9 @@ mod tests {
                 prop_count_gpu.clone().into_tensor_arg(),
                 n as u32,
                 1u32,
+                0u32,
                 MAX_PROPOSALS as u32,
+                1u32,
                 false,
                 dim_vec,
                 MAX_LEAF_SIZE,
@@ -1106,7 +1122,9 @@ mod tests {
                 prop_count_gpu.clone().into_tensor_arg(),
                 n as u32,
                 1u32,
+                0u32,
                 MAX_PROPOSALS as u32,
+                1u32,
                 true,
                 dim_vec,
                 MAX_LEAF_SIZE,
@@ -1188,7 +1206,9 @@ mod tests {
                 prop_count_gpu.clone().into_tensor_arg(),
                 n as u32,
                 1u32,
+                0u32,
                 MAX_PROPOSALS as u32,
+                1u32,
                 false,
                 dim_vec,
                 MAX_LEAF_SIZE,
@@ -1266,6 +1286,7 @@ mod tests {
             &prop_dist_gpu,
             &prop_count_gpu,
             &update_counter_gpu,
+            1,
             n,
             dim,
             dim_padded,

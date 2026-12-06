@@ -3,9 +3,8 @@
 //! [`build_knn_graph_gpu`](crate::gpu::nndescent_gpu::build_knn_graph_gpu)
 //! uploads the whole dataset as a single `[n, dim_padded]` tensor and holds it
 //! for the entire build, so it dies at the per-binding ceiling. The proposal
-//! buffers `[n, MAX_PROPOSALS]` are usually what busts first, not the data: at
-//! `f32` each is a flat 512 bytes per point whatever the dimensionality, which
-//! matches the data itself at dim 128 and beats it below that.
+//! buffers are split into up to `MAX_PROPOSAL_PASSES` passes before that, so
+//! the ceiling is usually the data or the graph, not the proposals.
 //!
 //! This module partitions instead. Balanced k-means on a subsample gives the
 //! cluster centres, every point joins its two nearest clusters, NN-Descent runs
@@ -23,13 +22,11 @@ use crate::cpu::nndescent::leaf_order;
 use crate::gpu::k_means_gpu::{train_centroids_gpu, KMeansGpuParams};
 use crate::gpu::nndescent_gpu::{
     default_forest_trees, nndescent_core, KnnGraphGpu, NnDescentCfg, NnDescentOutput,
-    DEFAULT_DELTA, DEFAULT_MAX_ITERS, DEFAULT_RHO, MAX_PROPOSALS,
+    DEFAULT_DELTA, DEFAULT_MAX_ITERS, DEFAULT_RHO, MAX_PROPOSALS, MAX_PROPOSAL_PASSES,
 };
 use crate::gpu::normalise_rows;
 use crate::prelude::*;
-use crate::utils::k_means_utils::{
-    assign_all_parallel_top_m, invert_assignments_csr, sample_vectors,
-};
+use crate::utils::k_means_utils::{assign_all_parallel_top_m, sample_vectors};
 use crate::utils::nndescent_utils::SENTINEL_PID;
 use crate::utils::verbosity::BuildLog;
 use crate::utils::SEED_MIX_32;
@@ -128,11 +125,10 @@ impl Default for ClusteredBuildParams {
 /// host RAM rather than by anything queryable. The three candidates are the
 /// vectors, one graph plane and one proposal plane.
 ///
-/// The proposal plane is the one that surprises people. It is
-/// `MAX_PROPOSALS * elem_bytes` per point regardless of `dim` and of
-/// `build_k`, which at `f32` is 512 bytes: exactly the size of the data at
-/// dim 128. Below that dimensionality the proposals, not the embedding, set
-/// the ceiling.
+/// The proposal plane is `MAX_PROPOSALS * elem_bytes` per point regardless of
+/// `dim` and of `build_k`, 512 bytes at `f32`, but `nndescent_core` splits it
+/// into passes. It is counted here at `MAX_PROPOSAL_PASSES` passes, the most
+/// this module accepts before splitting into more clusters instead.
 ///
 /// ### Params
 ///
@@ -152,7 +148,7 @@ pub fn cluster_binding_bytes(
 ) -> usize {
     let vectors = m * dim_padded * elem_bytes;
     let graph = m * build_k * elem_bytes.max(4);
-    let proposals = m * MAX_PROPOSALS * elem_bytes.max(4);
+    let proposals = m.div_ceil(MAX_PROPOSAL_PASSES) * MAX_PROPOSALS * elem_bytes.max(4);
 
     vectors.max(graph).max(proposals)
 }
@@ -212,6 +208,122 @@ pub fn plan_cluster_count(
     }
 
     MAX_CLUSTERS
+}
+
+/// Cluster member lists with every point's nearest cluster and as many of its
+/// further ones as fit under `cap`.
+///
+/// Plain top-`m` overlap does not bound cluster sizes: on real embeddings one
+/// centroid near the middle of the data is nearly everyone's second choice, and
+/// its cluster ends up holding almost the whole dataset. Primary memberships
+/// always stay. Within each cluster the further memberships are then kept in
+/// order of margin, `d(x, c) - d(x, c_primary)`, smallest first, so the points
+/// closest to the boundary are the ones that overlap.
+///
+/// ### Params
+///
+/// * `data` - All vectors, flattened row-major `n * dim`
+/// * `data_norms` - L2 norms per point; only read for cosine
+/// * `dim` - Embedding dimensions
+/// * `centroids` - Centroids, flattened row-major `k * dim`
+/// * `centroid_norms` - L2 norms per centroid; only read for cosine
+/// * `assignments` - `n * m` cluster ids from `assign_all_parallel_top_m`,
+///   nearest first
+/// * `m` - Clusters each point joined
+/// * `k` - Number of clusters
+/// * `cap` - Most members a cluster takes; primaries are never dropped
+/// * `metric` - Distance metric
+///
+/// ### Returns
+///
+/// `(members, offsets, dropped)`: cluster `c` owns
+/// `members[offsets[c]..offsets[c + 1]]`, and `dropped` counts the further
+/// memberships the cap removed.
+#[allow(clippy::too_many_arguments)]
+fn capped_memberships<T>(
+    data: &[T],
+    data_norms: &[T],
+    dim: usize,
+    centroids: &[T],
+    centroid_norms: &[T],
+    assignments: &[u32],
+    m: usize,
+    k: usize,
+    cap: usize,
+    metric: &Dist,
+) -> (Vec<u32>, Vec<u32>, usize)
+where
+    T: AnnSearchFloat,
+{
+    let n = assignments.len() / m;
+    let dist = |i: usize, c: usize| -> T {
+        let v = &data[i * dim..(i + 1) * dim];
+        let cent = &centroids[c * dim..(c + 1) * dim];
+        match metric {
+            Dist::Cosine => {
+                let denom = data_norms[i] * centroid_norms[c];
+                if denom > T::zero() {
+                    T::one() - T::dot_simd(v, cent) / denom
+                } else {
+                    T::one()
+                }
+            }
+            _ => T::euclidean_simd(v, cent),
+        }
+    };
+
+    let mut primaries = vec![0usize; k];
+    for i in 0..n {
+        primaries[assignments[i * m] as usize] += 1;
+    }
+
+    // (cluster, margin, point) for every further membership, ranked per cluster.
+    let mut further: Vec<(u32, T, u32)> = (0..n)
+        .into_par_iter()
+        .flat_map_iter(|i| {
+            let d0 = dist(i, assignments[i * m] as usize);
+            (1..m).map(move |j| {
+                let c = assignments[i * m + j];
+                (c, dist(i, c as usize) - d0, i as u32)
+            })
+        })
+        .collect();
+    further.par_sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then(a.2.cmp(&b.2))
+    });
+
+    let mut keep = vec![false; further.len()];
+    let mut taken = primaries.clone();
+    for (f, &(c, _, _)) in further.iter().enumerate() {
+        let c = c as usize;
+        if taken[c] < cap {
+            keep[f] = true;
+            taken[c] += 1;
+        }
+    }
+
+    let mut offsets = vec![0u32; k + 1];
+    for c in 0..k {
+        offsets[c + 1] = offsets[c] + taken[c] as u32;
+    }
+    let mut cursor = offsets.clone();
+    let mut members = vec![0u32; offsets[k] as usize];
+    for i in 0..n {
+        let c = assignments[i * m] as usize;
+        members[cursor[c] as usize] = i as u32;
+        cursor[c] += 1;
+    }
+    for (f, &(c, _, i)) in further.iter().enumerate() {
+        if keep[f] {
+            members[cursor[c as usize] as usize] = i;
+            cursor[c as usize] += 1;
+        }
+    }
+
+    let dropped = further.len() - keep.iter().filter(|&&x| x).count();
+    (members, offsets, dropped)
 }
 
 ///////////
@@ -414,7 +526,7 @@ where
 
     // A point cannot join more clusters than exist, and
     // `assign_all_parallel_top_m` silently clamps to that itself. Clamping here
-    // too keeps the width this function passes to `invert_assignments_csr` in
+    // too keeps the width this function passes to `capped_memberships` in
     // step with the width the assignment actually produced; without it, asking
     // for more assignments than clusters indexes past the end of the buffer.
     let n_assign = n_assign.min(n_clusters);
@@ -540,7 +652,21 @@ where
         &metric,
     );
 
-    let (mut members, offsets) = invert_assignments_csr(&assignments, n, n_assign, n_clusters);
+    // The mean membership the planner sized for, plus the headroom it allows.
+    let cluster_cap =
+        ((n * n_assign).div_ceil(n_clusters) as f64 / CLUSTER_BUDGET_FRACTION) as usize;
+    let (mut members, offsets, dropped) = capped_memberships(
+        &vectors_flat,
+        &norms,
+        dim,
+        &centroids,
+        &centroid_norms,
+        &assignments,
+        n_assign,
+        n_clusters,
+        cluster_cap,
+        &metric,
+    );
 
     // Each cluster's members in the leaf order of one tree over the whole
     // dataset, so the per-cluster local join gathers nearby rows.
@@ -559,7 +685,7 @@ where
             .map(|c| (offsets[c + 1] - offsets[c]) as usize)
             .collect();
         println!(
-            " Partitioned in {:.2?}: cluster sizes {} .. {} (mean {})",
+            " Partitioned in {:.2?}: cluster sizes {} .. {} (mean {}), {} overlap memberships over the cap",
             start.elapsed(),
             sizes
                 .iter()
@@ -574,6 +700,7 @@ where
                 .unwrap_or(0)
                 .separate_with_underscores(),
             ((n * n_assign) / n_clusters).separate_with_underscores(),
+            dropped.separate_with_underscores(),
         );
     }
 
@@ -694,6 +821,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::k_means_utils::invert_assignments_csr;
 
     /// Apple Silicon: 32 KiB shared, 4 GiB binding.
     fn limits_with_binding(bytes: u64) -> GpuLimits {
@@ -709,17 +837,76 @@ mod tests {
     }
 
     #[test]
-    fn test_proposal_buffer_dominates_below_dim_128() {
-        // Not the obvious guess, and the planner leans on it: at f32 the
-        // proposal plane is a flat MAX_PROPOSALS * 4 bytes per point whatever
-        // `dim` is, so it outweighs the data below dim 128 and ties with it at
-        // exactly 128.
-        assert_eq!(cluster_binding_bytes(1, 64, 45, 4), MAX_PROPOSALS * 4);
-        assert_eq!(cluster_binding_bytes(1, 128, 45, 4), MAX_PROPOSALS * 4);
-        assert_eq!(cluster_binding_bytes(1, 128, 45, 4), 128 * 4);
-        // Past the tie the vectors take over.
-        assert_eq!(cluster_binding_bytes(1, 256, 45, 4), 256 * 4);
-        assert_eq!(cluster_binding_bytes(1, 512, 45, 4), 512 * 4);
+    fn test_proposal_plane_is_counted_at_max_passes() {
+        let m = 1_000usize;
+        let per_pass = m.div_ceil(MAX_PROPOSAL_PASSES) * MAX_PROPOSALS * 4;
+        // At dim 16 and build_k 22 the split proposal plane is still the largest.
+        assert_eq!(cluster_binding_bytes(m, 16, 22, 4), per_pass);
+        // Once the vectors outweigh it they set the ceiling.
+        assert_eq!(cluster_binding_bytes(m, 64, 22, 4), m * 64 * 4);
+    }
+
+    /// Four points on a line, two centroids at 0 and 10. Point 4 sits next to
+    /// centroid 0, the others next to centroid 1.
+    fn line_partition() -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+        let data = vec![1.0f32, 6.0, 8.0, 9.0, 0.5];
+        let centroids = vec![0.0f32, 10.0];
+        let assign = vec![0u32, 1, 1, 0, 1, 0, 1, 0, 0, 1];
+        (data, centroids, assign)
+    }
+
+    #[test]
+    fn test_capped_memberships_matches_top_m_when_the_cap_is_loose() {
+        let (data, centroids, assign) = line_partition();
+        let (members, offsets, dropped) = capped_memberships(
+            &data,
+            &[],
+            1,
+            &centroids,
+            &[],
+            &assign,
+            2,
+            2,
+            usize::MAX,
+            &Dist::SquaredEuclidean,
+        );
+        let (ref_members, ref_offsets) = invert_assignments_csr(&assign, 5, 2, 2);
+        assert_eq!(dropped, 0);
+        assert_eq!(offsets, ref_offsets);
+        for c in 0..2 {
+            let mut a = members[offsets[c] as usize..offsets[c + 1] as usize].to_vec();
+            let mut b = ref_members[ref_offsets[c] as usize..ref_offsets[c + 1] as usize].to_vec();
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn test_capped_memberships_keeps_primaries_and_the_smallest_margins() {
+        let (data, centroids, assign) = line_partition();
+        // Cluster 0 has primaries {0, 4}, cluster 1 has {1, 2, 3}. A cap of 3
+        // leaves one overlap slot in cluster 0 and none in cluster 1.
+        let (members, offsets, dropped) = capped_memberships(
+            &data,
+            &[],
+            1,
+            &centroids,
+            &[],
+            &assign,
+            2,
+            2,
+            3,
+            &Dist::SquaredEuclidean,
+        );
+        assert_eq!(dropped, 4);
+        let mut c0 = members[offsets[0] as usize..offsets[1] as usize].to_vec();
+        c0.sort_unstable();
+        // Point 1 (x = 6) is the closest of {1, 2, 3} to the boundary.
+        assert_eq!(c0, vec![0, 1, 4]);
+        let mut c1 = members[offsets[1] as usize..offsets[2] as usize].to_vec();
+        c1.sort_unstable();
+        assert_eq!(c1, vec![1, 2, 3]);
     }
 
     #[test]
@@ -1010,7 +1197,7 @@ mod tests {
 #[cfg(feature = "gpu-tests")]
 mod device_tests {
     use super::*;
-    use crate::gpu::nndescent_gpu::build_knn_graph_gpu;
+    use crate::gpu::nndescent_gpu::{build_knn_graph_gpu, plan_proposal_passes};
     use cubecl::wgpu::WgpuDevice;
     use faer::Mat;
 
@@ -1313,6 +1500,73 @@ mod device_tests {
         assert!(
             merged_recall >= direct_recall - 0.02,
             "hand-driven batched path {merged_recall:.3} fell below direct {direct_recall:.3}"
+        );
+    }
+
+    /// A binding limit small enough to force three proposal passes must give
+    /// the quality of one pass: every node receives the same proposals either
+    /// way. Uniform data, one tree and three iterations keep recall well short
+    /// of 1, so a pass that skips nodes shows. Two-hop refinement is on so its
+    /// pass path runs too.
+    #[test]
+    fn test_proposal_passes_match_one_pass() {
+        let Some(device) = try_device() else { return };
+        let (k, build_k, n, dim) = (10usize, 20usize, 3000usize, 16usize);
+        let mat = Mat::from_fn(n, dim, |i, j| {
+            let h = (i as u64 * 0x9E37_79B9_7F4A_7C15) ^ (j as u64 * 0xC2B2_AE3D_27D4_EB4F);
+            ((h.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / (1u64 << 24) as f32
+        });
+        let truth = brute_force_knn(&mat, k);
+
+        let mut flat: Vec<f32> = Vec::with_capacity(n * dim);
+        for i in 0..n {
+            for j in 0..dim {
+                flat.push(mat[(i, j)]);
+            }
+        }
+        let client = cubecl::Device::from(device.clone()).client();
+        let real = GpuLimits::from_client(&client);
+        let forced = GpuLimits {
+            max_binding_bytes: (n.div_ceil(3) * MAX_PROPOSALS * 4) as u64,
+            ..real
+        };
+        assert_eq!(plan_proposal_passes(n, 4, &real), 1);
+        assert_eq!(plan_proposal_passes(n, 4, &forced), 3);
+
+        let cfg = NnDescentCfg {
+            build_k,
+            max_iters: 3,
+            n_trees: 1,
+            delta: 0.001,
+            rho_thresh: 65535,
+            refine_knn: 1,
+            seed: 11,
+            use_cosine: false,
+        };
+
+        let recall = |limits: &GpuLimits| {
+            let NnDescentOutput {
+                graph_idx,
+                graph_dist,
+                ..
+            } = nndescent_core::<f32>(&flat, n, dim, dim, &cfg, &client, limits, Verbosity::Quiet)
+                .unwrap();
+            let members: Vec<u32> = (0..n as u32).collect();
+            let mut global = vec![(SENTINEL, f32::MAX); n * k];
+            merge_cluster_into_global(&mut global, k, &members, &graph_idx, &graph_dist, build_k);
+            assert!(
+                global.iter().all(|e| e.0 != SENTINEL),
+                "graph has empty slots"
+            );
+            recall_at_k(&global, &truth, n, k)
+        };
+
+        let one = recall(&real);
+        let three = recall(&forced);
+        println!("  one pass {one:.4} vs three passes {three:.4}");
+        assert!(
+            (one - three).abs() < 0.02,
+            "three passes {three:.4} diverged from one {one:.4}"
         );
     }
 
