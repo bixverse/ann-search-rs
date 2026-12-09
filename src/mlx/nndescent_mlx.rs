@@ -51,13 +51,13 @@ pub const MLX_MAX_PROPOSALS: usize = 128;
 pub const MLX_NND_MAX_CANDIDATES: usize = 60;
 
 /// Default maximum number of NN-Descent iterations
-const DEFAULT_MAX_ITERS: usize = 15;
+pub(crate) const DEFAULT_MAX_ITERS: usize = 15;
 
 /// Default convergence threshold (fraction of `n * build_k` edges updated)
-const DEFAULT_DELTA: f32 = 0.001;
+pub(crate) const DEFAULT_DELTA: f32 = 0.001;
 
 /// Default sampling rate for the local join
-const DEFAULT_RHO: f32 = 1.0;
+pub(crate) const DEFAULT_RHO: f32 = 1.0;
 
 /// Threadgroup memory per threadgroup on every Apple GPU Metal exposes.
 pub(crate) const MLX_TG_BYTES: usize = 32 * 1024;

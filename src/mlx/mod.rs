@@ -6,6 +6,7 @@
 //! no f64 on the GPU.
 
 pub mod cagra_mlx;
+pub mod clustered_nndescent_mlx;
 pub mod exhaustive_mlx;
 mod ffi;
 

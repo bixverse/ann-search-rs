@@ -280,6 +280,29 @@ pub fn memory_budget() -> Option<(usize, usize)> {
     (ok && budget > 0).then_some((active, budget))
 }
 
+/// Largest single buffer the default device accepts, in bytes.
+///
+/// ### Returns
+///
+/// `Some(bytes)`, or `None` when the backend does not report it
+pub fn max_buffer_length() -> Option<usize> {
+    let key = CString::new("max_buffer_length").expect("no NUL");
+    let mut len = 0usize;
+    // SAFETY: every handle is created and freed here; the out-pointer is a live
+    // local.
+    let ok = unsafe {
+        let mut dev = mlx_device_new();
+        let mut info = mlx_device_info_new();
+        let ok = mlx_get_default_device(&mut dev) == 0
+            && mlx_device_info_get(&mut info, dev) == 0
+            && mlx_device_info_get_size(&mut len, info, key.as_ptr()) == 0;
+        mlx_device_info_free(info);
+        mlx_device_free(dev);
+        ok
+    };
+    (ok && len > 0).then_some(len)
+}
+
 /// Hand MLX's cached free buffers back to the system.
 ///
 /// MLX keeps freed device buffers for reuse, and on unified memory they count

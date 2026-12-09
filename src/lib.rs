@@ -4101,6 +4101,79 @@ pub fn build_knn_graph_mlx(
 }
 
 #[cfg(mlx_available)]
+/// Build a raw kNN graph with NN-Descent on MLX in batches (experimental,
+/// Apple Silicon, f32 only). Counterpart of `build_clustered_knn_graph_gpu`.
+///
+/// Partitions with k-means on a subsample and splits any cluster too large for
+/// one device buffer with a sub-k-means on its members. Every point joins its
+/// nearest cluster and, while that cluster has room, its second nearest.
+/// NN-Descent then runs one cluster at a time and the subgraphs merge into a
+/// global graph. Falls through to [`build_knn_graph_mlx`] when the dataset
+/// already fits.
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[f32], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `dist_metric` - Distance metric string
+/// * `k` - Neighbours per node (default 30)
+/// * `build_k` - Internal NNDescent working degree (default 1.5*k)
+/// * `max_iters` - Maximum NNDescent iterations per cluster (default 15)
+/// * `n_trees` - Forest size for init; sized per cluster when `None`
+/// * `delta` - Convergence threshold (default 0.001)
+/// * `rho` - Local-join sampling rate (default 1.0, meaning no sampling)
+/// * `refine_knn` - 2-hop refinement sweeps per cluster (default 0)
+/// * `cluster_params` - Optional
+///   [`crate::mlx::clustered_nndescent_mlx::ClusteredBuildParamsMlx`]; `None`
+///   plans the cluster count from the device's largest buffer
+/// * `seed` - Random seed
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// Populated [`KnnGraphMlx`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_clustered_knn_graph_mlx(
+    mat: impl AnnMatrix<f32>,
+    dist_metric: &str,
+    k: Option<usize>,
+    build_k: Option<usize>,
+    max_iters: Option<usize>,
+    n_trees: Option<usize>,
+    delta: Option<f32>,
+    rho: Option<f32>,
+    refine_knn: Option<usize>,
+    cluster_params: Option<crate::mlx::clustered_nndescent_mlx::ClusteredBuildParamsMlx>,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<KnnGraphMlx, AnnSearchErrors> {
+    let mat = mat.into_row_major();
+    check_n_samples(mat.1, MAX_SAMPLES_NND)?;
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+
+    let graph = crate::mlx::clustered_nndescent_mlx::build_clustered_knn_graph_mlx(
+        mat.into_row_major(),
+        metric,
+        k,
+        build_k,
+        max_iters,
+        n_trees,
+        delta,
+        rho,
+        refine_knn,
+        cluster_params,
+        seed,
+        verbosity,
+    )?;
+    crate::mlx::clear_cache()?;
+    Ok(graph)
+}
+
+#[cfg(mlx_available)]
 /// Build an NN-Descent index on MLX with CAGRA optimisation (experimental,
 /// Apple Silicon, f32 only). Counterpart of [`build_nndescent_index_gpu`],
 /// minus the device and `retain_gpu`: the MLX index always stays resident.
