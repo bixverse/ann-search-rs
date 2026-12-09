@@ -12,6 +12,8 @@ pub mod heap_structs;
 pub mod hnsw_graph;
 pub mod input;
 pub mod k_means_utils;
+#[cfg(any(feature = "gpu", mlx_available))]
+pub mod knn_partition;
 pub mod nndescent_utils;
 pub mod parallelism;
 #[cfg(any(feature = "gpu", mlx_available))]
