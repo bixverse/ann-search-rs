@@ -559,98 +559,144 @@ where
     min_dist
 }
 
-/// Weighted k-means++ on oversampled candidates
-///
-/// Final stage of k-means|| initialisation. Clusters the oversampled
-/// candidate centres down to exactly k centres using D² weighting.
+/// One index drawn with probability proportional to `scores`.
 ///
 /// ### Params
 ///
-/// * `data` - Candidate centres (flattened)
-/// * `data_norms` - The precomputed norms of the candidates.
-/// * `dim` - Embedding dimensions
-/// * `k` - Target number of clusters
-/// * `metric` - Distance metric
-/// * `seed` - Random seed
+/// * `scores` - Non-negative sampling weights
+/// * `rng` - Random source
 ///
 /// ### Returns
 ///
-/// Final k centroids (k * dim elements)
-fn weighted_kmeans_plus_plus<T>(
-    data: &[T],
-    data_norms: &[T],
+/// The drawn index, or `None` when every score is zero.
+fn weighted_draw(scores: &[f64], rng: &mut StdRng) -> Option<usize> {
+    let total: f64 = scores.iter().sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let threshold = rng.random::<f64>() * total;
+    let mut acc = 0.0;
+    for (i, &s) in scores.iter().enumerate() {
+        acc += s;
+        if s > 0.0 && acc >= threshold {
+            return Some(i);
+        }
+    }
+    // Rounding can leave the running sum just short of the threshold.
+    scores.iter().rposition(|&s| s > 0.0)
+}
+
+/// Weighted k-means++ over the k-means|| candidates.
+///
+/// Final stage of k-means||. Each candidate carries the number of data points
+/// nearest to it, and both the first draw and every D² draw are scaled by
+/// that weight. Unweighted, a candidate sitting on a handful of outliers is as
+/// likely a seed as one standing in for a dense region, and Lloyd's iterations
+/// rarely move a seed off an outlier.
+///
+/// ### Params
+///
+/// * `cands` - Candidate centres `[n_cand, dim]`, flattened row-major
+/// * `cand_norms` - L2 norms of the candidates `[n_cand]`; read only under
+///   cosine
+/// * `weights` - Data points nearest to each candidate `[n_cand]`
+/// * `dim` - Embedding dimensions
+/// * `k` - Target number of centroids
+/// * `metric` - Distance metric; anything but cosine is squared Euclidean
+/// * `rng` - Random source
+///
+/// ### Returns
+///
+/// Exactly `k * dim` centroid values.
+///
+/// ### Note
+///
+/// A candidate set no larger than `k` is returned whole and padded by cycling
+/// the candidates, since every caller sizes a `[k, dim]` buffer from this.
+/// Degenerate data reaches that branch: under cosine, rows that all share one
+/// direction have every D² at zero, so the rounds never add a candidate.
+///
+/// ### References
+///
+/// Bahmani et al., Scalable K-Means++, VLDB 2012
+pub(crate) fn weighted_kmeans_plus_plus<T>(
+    cands: &[T],
+    cand_norms: &[T],
+    weights: &[f64],
     dim: usize,
     k: usize,
     metric: &Dist,
-    seed: usize,
+    rng: &mut StdRng,
 ) -> Vec<T>
 where
     T: Float + SimdDistance,
 {
-    let mut rng = StdRng::seed_from_u64(seed as u64);
-    let n = data.len() / dim;
-
-    if n <= k {
-        return data.to_vec();
+    let n_cand = cands.len() / dim;
+    if n_cand == 0 {
+        return vec![T::zero(); k * dim];
+    }
+    if n_cand <= k {
+        let mut centroids = cands[..n_cand * dim].to_vec();
+        for i in n_cand..k {
+            let src = (i % n_cand) * dim;
+            centroids.extend_from_slice(&cands[src..src + dim]);
+        }
+        return centroids;
     }
 
     let mut centroids = Vec::with_capacity(k * dim);
-    let mut centroid_norms = Vec::with_capacity(k);
+    let mut cent_norms = Vec::with_capacity(k);
+    let mut min_dist = vec![T::infinity(); n_cand];
+    let mut scores = weights.to_vec();
 
-    let first = rng.random_range(0..n);
-    centroids.extend_from_slice(&data[first * dim..(first + 1) * dim]);
-    centroid_norms.push(data_norms[first]);
+    for _ in 0..k {
+        // Every score zero: all candidates coincide with a chosen centroid,
+        // so any pick is as good as another.
+        let idx = weighted_draw(&scores, rng).unwrap_or_else(|| rng.random_range(0..n_cand));
+        let latest = &cands[idx * dim..(idx + 1) * dim];
+        centroids.extend_from_slice(latest);
+        cent_norms.push(cand_norms[idx]);
 
-    let mut distances = vec![T::infinity(); n];
-
-    for _ in 1..k {
-        let latest_centroid = &centroids[(centroids.len() - dim)..];
-        let latest_norm = *centroid_norms.last().unwrap();
-
-        match metric {
-            Dist::SquaredEuclidean => {
-                for (i, dist) in distances.iter_mut().enumerate() {
-                    let vec = &data[i * dim..(i + 1) * dim];
-                    let d = euclidean_distance_static(vec, latest_centroid);
-                    if d < *dist {
-                        *dist = d;
+        for (i, d_min) in min_dist.iter_mut().enumerate() {
+            let v = &cands[i * dim..(i + 1) * dim];
+            // `euclidean_simd` is already squared, so this is the D² itself
+            let d = match metric {
+                Dist::Cosine => {
+                    let denom = cand_norms[i] * cand_norms[idx];
+                    if denom > T::zero() {
+                        T::one() - T::dot_simd(v, latest) / denom
+                    } else {
+                        T::one()
                     }
                 }
+                _ => T::euclidean_simd(v, latest),
+            };
+            if d < *d_min {
+                *d_min = d;
             }
-            Dist::Cosine => {
-                for (i, dist) in distances.iter_mut().enumerate() {
-                    let vec = &data[i * dim..(i + 1) * dim];
-                    let d = cosine_distance_static_norm(
-                        vec,
-                        latest_centroid,
-                        &data_norms[i],
-                        &latest_norm,
-                    );
-                    if d < *dist {
-                        *dist = d;
-                    }
-                }
-            }
-            Dist::Manhattan => {
-                unreachable!()
-            }
-        }
-
-        let total: f64 = distances.iter().map(|&d| d.to_f64().unwrap()).sum();
-        let threshold = rng.random::<f64>() * total;
-        let mut cumsum = 0.0;
-
-        for (idx, &dist) in distances.iter().enumerate() {
-            cumsum += dist.to_f64().unwrap();
-            if cumsum >= threshold {
-                centroids.extend_from_slice(&data[idx * dim..(idx + 1) * dim]);
-                centroid_norms.push(data_norms[idx]);
-                break;
-            }
+            scores[i] = weights[i] * d_min.to_f64().unwrap_or(0.0).max(0.0);
         }
     }
 
     centroids
+}
+
+/// Points nearest to each candidate, as k-means++ weights.
+///
+/// ### Params
+///
+/// * `assignments` - Nearest candidate per data point
+/// * `n_cand` - Number of candidates
+///
+/// ### Returns
+///
+/// `n_cand` counts as `f64`.
+pub(crate) fn candidate_weights(assignments: &[u32], n_cand: usize) -> Vec<f64> {
+    let mut weights = vec![0.0f64; n_cand];
+    for &a in assignments {
+        weights[a as usize] += 1.0;
+    }
+    weights
 }
 
 /// k-means|| initialisation
@@ -663,7 +709,8 @@ where
 ///
 /// 1. Pick first centroid uniformly at random
 /// 2. For log(k) rounds: sample k*2 new centres proportional to D²
-/// 3. Cluster oversampled candidates down to k using weighted k-means++
+/// 3. Weight each candidate by the data points nearest to it
+/// 4. Cluster the candidates down to k using weighted k-means++
 ///
 /// ### Params
 ///
@@ -757,7 +804,32 @@ where
         }
     }
 
-    weighted_kmeans_plus_plus(&candidates, &candidate_norms, dim, k, metric, seed + 1)
+    let n_cand = candidate_norms.len();
+    let weights = if n_cand > k {
+        let nearest = assign_all_parallel(
+            data,
+            data_norms,
+            dim,
+            n,
+            &candidates,
+            &candidate_norms,
+            n_cand,
+            metric,
+        );
+        candidate_weights(&nearest, n_cand)
+    } else {
+        vec![1.0; n_cand]
+    };
+
+    weighted_kmeans_plus_plus(
+        &candidates,
+        &candidate_norms,
+        &weights,
+        dim,
+        k,
+        metric,
+        &mut rng,
+    )
 }
 
 /// Fast centroid initialisation via random unique selection
@@ -4234,8 +4306,16 @@ mod tests {
             })
             .collect();
 
-        let centroids =
-            weighted_kmeans_plus_plus(&data, &data_norms, 2, 2, &Dist::SquaredEuclidean, 42);
+        let mut rng = StdRng::seed_from_u64(42);
+        let centroids = weighted_kmeans_plus_plus(
+            &data,
+            &data_norms,
+            &[1.0; 5],
+            2,
+            2,
+            &Dist::SquaredEuclidean,
+            &mut rng,
+        );
 
         assert_eq!(centroids.len(), 4);
 

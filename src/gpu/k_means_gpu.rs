@@ -722,105 +722,6 @@ where
         .collect()
 }
 
-/// k-means++ over a small candidate set, on the host.
-///
-/// Final stage of k-means||. The candidate set is `O(k log k)` rows, so this
-/// is cheap next to the D² passes and stays on the CPU.
-///
-/// ### Params
-///
-/// * `cands` - Candidate centres `[n_cand, dim]`, flattened row-major
-/// * `cand_norms` - L2 norms of the candidates `[n_cand]`
-/// * `dim` - Padded vector dimension
-/// * `k` - Target centroid count
-/// * `metric` - Distance metric
-/// * `rng` - Random source
-///
-/// ### Returns
-///
-/// Exactly `k * dim` centroid values.
-///
-/// ### Note
-///
-/// Returning fewer than `k` is not an option even when the candidate set is
-/// smaller: every caller sizes a `[k, dim]` tensor from this. Degenerate data
-/// reaches that branch for real -- under cosine, a dataset whose rows are all
-/// the same direction has every D^2 weight at zero, so `sample_proportional`
-/// draws nothing and the candidate set never grows past the first point. Any
-/// choice of centroid is as good as any other there, so the shortfall is
-/// topped up by cycling the candidates.
-fn kmeans_pp_on_candidates<T>(
-    cands: &[T],
-    cand_norms: &[T],
-    dim: usize,
-    k: usize,
-    metric: &Dist,
-    rng: &mut StdRng,
-) -> Vec<T>
-where
-    T: num_traits::Float + AnnSearchFloat,
-{
-    let n_cand = cands.len() / dim;
-    if n_cand == 0 {
-        return vec![T::zero(); k * dim];
-    }
-    if n_cand <= k {
-        let mut centroids = cands[..n_cand * dim].to_vec();
-        for i in n_cand..k {
-            let src = (i % n_cand) * dim;
-            centroids.extend_from_slice(&cands[src..src + dim]);
-        }
-        return centroids;
-    }
-
-    let mut centroids = Vec::with_capacity(k * dim);
-    let first = rng.random_range(0..n_cand);
-    centroids.extend_from_slice(&cands[first * dim..(first + 1) * dim]);
-    let mut cent_norms = vec![cand_norms[first]];
-
-    let mut distances = vec![T::infinity(); n_cand];
-
-    for _ in 1..k {
-        let latest = &centroids[centroids.len() - dim..];
-        let latest_norm = *cent_norms
-            .last()
-            .expect("at least one centroid by construction");
-
-        for (i, dist) in distances.iter_mut().enumerate() {
-            let v = &cands[i * dim..(i + 1) * dim];
-            let d = match metric {
-                Dist::Cosine => {
-                    let denom = cand_norms[i] * latest_norm;
-                    if denom > T::zero() {
-                        T::one() - T::dot_simd(v, latest) / denom
-                    } else {
-                        T::one()
-                    }
-                }
-                // `euclidean_simd` already returns the squared distance, so
-                // this is the D^2 the k-means++ weighting wants. Squaring it
-                // again skews the sampling toward far candidates.
-                _ => T::euclidean_simd(v, latest),
-            };
-            if d < *dist {
-                *dist = d;
-            }
-        }
-
-        let picked = sample_proportional(&distances, 1, rng);
-        let idx = match picked.first() {
-            Some(&i) => i,
-            // All candidates coincide with a chosen centroid; nothing left to
-            // separate, so fall back to a uniform draw.
-            None => rng.random_range(0..n_cand),
-        };
-        centroids.extend_from_slice(&cands[idx * dim..(idx + 1) * dim]);
-        cent_norms.push(cand_norms[idx]);
-    }
-
-    centroids
-}
-
 /// GPU-accelerated k-means|| initialisation.
 ///
 /// Mirrors the CPU [`kmeans_parallel_init`], but runs the D² pass on the
@@ -829,7 +730,9 @@ where
 /// by `2k` per round.
 ///
 /// Only the distances come back to the host each round (`n` floats), where the
-/// weighted sample and the final k-means++ over the candidates are cheap.
+/// D² sample is cheap. One assignment pass against all candidates then weights
+/// each by its nearest points, and the weighted k-means++ over the candidates
+/// runs on the host.
 ///
 /// ### Type parameters
 ///
@@ -914,9 +817,32 @@ where
         }
     }
 
-    Ok(kmeans_pp_on_candidates(
+    let n_cand = cand_norms.len();
+    let weights = if n_cand > k {
+        let cand_gpu = GpuTensor::<A>::from_slice(&cands, vec![n_cand, dim], client)?;
+        let cnorm_gpu = GpuTensor::<A>::from_slice(&cand_norms, vec![n_cand], client)?;
+        let nearest_gpu = GpuTensor::<u32>::empty(vec![n], client)?;
+        flash_assign_device::<S, A>(
+            client,
+            data_gpu,
+            &cand_gpu,
+            pnorm_gpu,
+            &cnorm_gpu,
+            &nearest_gpu,
+            n,
+            n_cand,
+            dim,
+            metric,
+        )?;
+        candidate_weights(&nearest_gpu.read(client)?, n_cand)
+    } else {
+        vec![1.0; n_cand]
+    };
+
+    Ok(weighted_kmeans_plus_plus(
         &cands,
         &cand_norms,
+        &weights,
         dim,
         k,
         metric,
@@ -3406,9 +3332,10 @@ mod entry_point_tests {
         let cand_norms = vec![f32::sqrt(30.0)];
         let mut rng = StdRng::seed_from_u64(7);
 
-        let got = kmeans_pp_on_candidates(
+        let got = weighted_kmeans_plus_plus(
             &cands,
             &cand_norms,
+            &[1.0],
             dim,
             k,
             &Dist::SquaredEuclidean,
