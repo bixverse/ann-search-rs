@@ -6,14 +6,19 @@
 //! buffers are split into up to `MAX_PROPOSAL_PASSES` passes before that, so
 //! the ceiling is usually the data or the graph, not the proposals.
 //!
-//! This module partitions instead. Balanced k-means on a subsample gives the
-//! cluster centres, every point joins its two nearest clusters, NN-Descent runs
-//! on one cluster at a time, and each subgraph is merged into a global graph on
-//! the host. Only one cluster is device-resident at a time, so the binding
+//! This module partitions instead. k-means on a subsample gives the cluster
+//! centres, and any cluster with too many points is split by a sub-k-means on
+//! its own members until all fit. Every point joins its nearest cluster and,
+//! while that cluster has room, its second nearest. NN-Descent runs on one
+//! cluster at a time, and each subgraph is merged into a global graph on the
+//! host. Only one cluster is device-resident at a time, so the binding
 //! ceiling applies to the cluster rather than the dataset.
 
+use cubecl::client::Client;
 use cubecl::Device;
 use cubecl_utils_rs::prelude::*;
+use rand::rngs::StdRng;
+use rand::SeedableRng;
 use rayon::prelude::*;
 use std::time::Instant;
 use thousands::*;
@@ -26,7 +31,7 @@ use crate::gpu::nndescent_gpu::{
 };
 use crate::gpu::normalise_rows;
 use crate::prelude::*;
-use crate::utils::k_means_utils::{assign_all_parallel_top_m, sample_vectors};
+use crate::utils::k_means_utils::{assign_all_parallel, assign_all_parallel_top_m, sample_vectors};
 use crate::utils::nndescent_utils::SENTINEL_PID;
 use crate::utils::verbosity::BuildLog;
 use crate::utils::SEED_MIX_32;
@@ -56,6 +61,17 @@ const DEFAULT_SAMPLE_FRAC: f32 = 0.1;
 /// Clusters each point joins by default.
 const DEFAULT_N_ASSIGN: usize = 2;
 
+/// Most assign-and-split rounds before giving up on an oversized cluster.
+///
+/// Each round at least halves every cluster it splits, so a cluster many
+/// times the target is through in a few rounds; the bound only stops a
+/// partition that no k-means can shrink from looping.
+const MAX_SPLIT_ROUNDS: usize = 8;
+
+/// Fewest training rows per centroid, for the top-level k-means and for every
+/// sub-k-means of a split.
+const MIN_TRAIN_PER_CLUSTER: usize = 256;
+
 ////////////
 // Params //
 ////////////
@@ -66,8 +82,9 @@ const DEFAULT_N_ASSIGN: usize = 2;
 /// unbatched path.
 #[derive(Clone, Copy, Debug)]
 pub struct ClusteredBuildParams {
-    /// Clusters to partition into. `None` derives it from the device limits
-    /// via [`plan_cluster_count`].
+    /// Clusters to start the partition from. `None` derives it from the device
+    /// limits via [`plan_cluster_count`]. Oversized clusters are split, so the
+    /// build can end with more.
     pub n_clusters: Option<usize>,
     /// Fraction of the dataset used to train the centroids.
     pub sample_frac: f32,
@@ -439,6 +456,168 @@ fn merge_cluster_into_global<T>(
     });
 }
 
+/// Split every cluster with more than `target` primaries, until all fit.
+///
+/// k-means does not bound cluster sizes, and real embeddings often have a
+/// dense core that any `C` leaves in one or two oversized clusters. Each round
+/// assigns every point to its nearest centroid; a cluster over `target` gets a
+/// sub-k-means on a subsample of its own members into
+/// `ceil(primaries / target)` pieces, which replace it in the centroid set.
+/// The next round reassigns against the grown set, so the size check always
+/// sees the true nearest-centroid partition rather than the split's local one.
+///
+/// Shaving points off an oversized cluster's boundary instead moves them away
+/// from their own neighbourhood and costs recall; a split keeps each piece
+/// geometrically compact.
+///
+/// ### Params
+///
+/// * `data` - All vectors, flattened row-major `n * dim`
+/// * `data_norms` - L2 norms per point; only read for cosine
+/// * `dim` - Embedding dimensions
+/// * `n` - Number of vectors
+/// * `centroids` - Initial centroids, flattened row-major `C * dim`
+/// * `target` - Most primaries a cluster may keep
+/// * `metric` - Distance metric
+/// * `kmeans` - k-means parameters for the sub-clustering
+/// * `sample_frac` - Fraction of a cluster's members its sub-k-means trains on
+/// * `train_cap` - Most rows one training upload may hold
+/// * `seed` - Random seed
+/// * `client` - CubeCL client
+///
+/// ### Returns
+///
+/// `(centroids, n_split)`: the grown centroid set and how many clusters were
+/// split. Stops early, with a warning, when a round fails to shrink the largest
+/// cluster (duplicated points no k-means can separate) or the set reaches
+/// `MAX_CLUSTERS`; the oversized cluster then fails at allocation.
+#[allow(clippy::too_many_arguments)]
+fn split_oversized_clusters<T>(
+    data: &[T],
+    data_norms: &[T],
+    dim: usize,
+    n: usize,
+    mut centroids: Vec<T>,
+    target: usize,
+    metric: &Dist,
+    kmeans: KMeansGpuParams,
+    sample_frac: f32,
+    train_cap: usize,
+    seed: usize,
+    client: &Client,
+) -> Result<(Vec<T>, usize), AnnSearchErrors>
+where
+    T: AnnSearchFloat + CubeclFloat,
+{
+    let target = target.max(1);
+    let mut n_split = 0;
+    let mut prev_max = usize::MAX;
+
+    for round in 0..MAX_SPLIT_ROUNDS {
+        let c_now = centroids.len() / dim;
+        let centroid_norms: Vec<T> = if *metric == Dist::Cosine {
+            centroids
+                .chunks_exact(dim)
+                .map(T::calculate_l2_norm)
+                .collect()
+        } else {
+            vec![T::one(); c_now]
+        };
+        let nearest = assign_all_parallel(
+            data,
+            data_norms,
+            dim,
+            n,
+            &centroids,
+            &centroid_norms,
+            c_now,
+            metric,
+        );
+
+        let mut counts = vec![0usize; c_now];
+        for &a in &nearest {
+            counts[a as usize] += 1;
+        }
+        let max_count = counts.iter().copied().max().unwrap_or(0);
+        if max_count <= target {
+            break;
+        }
+        if max_count >= prev_max || c_now >= MAX_CLUSTERS {
+            println!(
+                "[WARNING] Clustered NNDescent-GPU: largest cluster still holds {} points against a target of {}; stopping the split at {} clusters",
+                max_count.separate_with_underscores(),
+                target.separate_with_underscores(),
+                c_now,
+            );
+            break;
+        }
+        prev_max = max_count;
+
+        // Slot per oversized cluster, then one pass to collect their members.
+        let mut slot = vec![usize::MAX; c_now];
+        let mut over = Vec::new();
+        for c in 0..c_now {
+            if counts[c] > target {
+                slot[c] = over.len();
+                over.push(c);
+            }
+        }
+        let mut members: Vec<Vec<u32>> = over
+            .iter()
+            .map(|&c| Vec::with_capacity(counts[c]))
+            .collect();
+        for (i, &a) in nearest.iter().enumerate() {
+            let s = slot[a as usize];
+            if s != usize::MAX {
+                members[s].push(i as u32);
+            }
+        }
+
+        for (s, &c) in over.iter().enumerate() {
+            let size = members[s].len();
+            let pieces = size
+                .div_ceil(target)
+                .min(MAX_CLUSTERS + 1 - centroids.len() / dim);
+            if pieces < 2 {
+                continue;
+            }
+            let split_seed = seed
+                .wrapping_add((round * MAX_CLUSTERS + c + 1).wrapping_mul(SEED_MIX_32 as usize));
+
+            let n_sub = ((size as f32 * sample_frac) as usize)
+                .max(pieces * MIN_TRAIN_PER_CLUSTER)
+                .min(size)
+                .min(train_cap);
+            let mut rng = StdRng::seed_from_u64(split_seed as u64);
+            let mut sub = vec![T::zero(); n_sub * dim];
+            for (row, j) in sub
+                .chunks_exact_mut(dim)
+                .zip(rand::seq::index::sample(&mut rng, size, n_sub))
+            {
+                let g = members[s][j] as usize;
+                row.copy_from_slice(&data[g * dim..(g + 1) * dim]);
+            }
+
+            let children = train_centroids_gpu::<T>(
+                &sub,
+                dim,
+                n_sub,
+                pieces,
+                metric,
+                Some(kmeans),
+                split_seed,
+                client,
+                Verbosity::Quiet,
+            )?;
+            centroids[c * dim..(c + 1) * dim].copy_from_slice(&children[..dim]);
+            centroids.extend_from_slice(&children[dim..]);
+            n_split += 1;
+        }
+    }
+
+    Ok((centroids, n_split))
+}
+
 //////////
 // Main //
 //////////
@@ -590,7 +769,7 @@ where
         (limits.max_binding_bytes as usize / (dim_padded * size_of::<T>()).max(1)).max(n_clusters);
 
     let n_train = ((n as f32 * params.sample_frac) as usize)
-        .max(n_clusters * 256)
+        .max(n_clusters * MIN_TRAIN_PER_CLUSTER)
         .min(n)
         .max(n_clusters)
         .min(train_cap);
@@ -620,6 +799,39 @@ where
         );
     }
 
+    // The mean membership the planner sized for, plus the headroom it allows.
+    // Primaries get `1 / n_assign` of it, so every cluster keeps room for the
+    // overlap.
+    let cluster_cap =
+        ((n * n_assign).div_ceil(n_clusters) as f64 / CLUSTER_BUDGET_FRACTION) as usize;
+
+    let start = Instant::now();
+    let planned = n_clusters;
+    let (centroids, n_split) = split_oversized_clusters(
+        &vectors_flat,
+        &norms,
+        dim,
+        n,
+        centroids,
+        cluster_cap / n_assign,
+        &metric,
+        kmeans_params,
+        params.sample_frac,
+        train_cap,
+        seed,
+        &client,
+    )?;
+    let n_clusters = centroids.len() / dim;
+    if detailed && n_split > 0 {
+        println!(
+            " Split {} oversized clusters, {} -> {} clusters, in {:.2?}",
+            n_split,
+            planned,
+            n_clusters,
+            start.elapsed()
+        );
+    }
+
     // ---- Partition ----
 
     let centroid_norms: Vec<T> = if use_cosine {
@@ -645,9 +857,6 @@ where
         &metric,
     );
 
-    // The mean membership the planner sized for, plus the headroom it allows.
-    let cluster_cap =
-        ((n * n_assign).div_ceil(n_clusters) as f64 / CLUSTER_BUDGET_FRACTION) as usize;
     let (mut members, offsets, dropped) = capped_memberships(
         &vectors_flat,
         &norms,
@@ -1705,5 +1914,59 @@ mod device_tests {
                 "row {i} contains itself"
             );
         }
+    }
+
+    #[test]
+    fn test_split_oversized_clusters_brings_every_cluster_under_target() {
+        let Some(device) = try_device() else {
+            return;
+        };
+        let client = cubecl::Device::from(device).client();
+        let (mat, n) = blob_data(8, 60, 8);
+        let dim = mat.ncols();
+        let flat: Vec<f32> = (0..n)
+            .flat_map(|i| (0..dim).map(move |j| (i, j)))
+            .map(|(i, j)| mat[(i, j)])
+            .collect();
+        let target = 100;
+
+        // One centroid holding all 480 points: only splitting can fix it.
+        let (centroids, n_split) = split_oversized_clusters(
+            &flat,
+            &[],
+            dim,
+            n,
+            flat[..dim].to_vec(),
+            target,
+            &Dist::SquaredEuclidean,
+            KMeansGpuParams::default(),
+            1.0,
+            usize::MAX,
+            7,
+            &client,
+        )
+        .unwrap();
+
+        let c = centroids.len() / dim;
+        assert!(n_split >= 1);
+        assert!(c >= n.div_ceil(target), "only {c} clusters");
+        let nearest = assign_all_parallel(
+            &flat,
+            &[],
+            dim,
+            n,
+            &centroids,
+            &vec![1.0; c],
+            c,
+            &Dist::SquaredEuclidean,
+        );
+        let mut counts = vec![0usize; c];
+        for &a in &nearest {
+            counts[a as usize] += 1;
+        }
+        assert!(
+            counts.iter().all(|&x| x <= target),
+            "cluster sizes {counts:?} over target {target}"
+        );
     }
 }

@@ -4814,9 +4814,11 @@ where
 ///
 /// Batched counterpart to [`build_knn_graph_gpu`], for datasets whose working
 /// set does not fit a single GPU binding. Partitions with k-means on a
-/// subsample, gives every point membership of its two nearest clusters, runs
-/// NN-Descent one cluster at a time and merges the subgraphs into a global
-/// graph. Only one cluster is device-resident at a time.
+/// subsample and splits any cluster too large for the device with a
+/// sub-k-means on its members. Every point joins its nearest cluster and, while
+/// that cluster has room, its second nearest. NN-Descent then runs one cluster
+/// at a time and the subgraphs merge into a global graph. Only one cluster is
+/// device-resident at a time.
 ///
 /// ### Params
 ///
