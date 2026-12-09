@@ -13,19 +13,30 @@ another session may be changing things.
 
 Feature-gated modules matter. Most work requires enabling the right flag.
 
+Two rules that agents keep breaking:
+
+- **Always pass `--lib --tests` to `cargo test`.** A bare `cargo test` also
+  builds every example and bench driver, each a separate fat-LTO link, and
+  sits there for 15+ minutes before a single test runs. Build a named
+  `--example` only when you need that binary. Cap parallel builds with
+  `CARGO_BUILD_JOBS` when other sessions share the machine.
+- **Never run a bare `cargo fmt`.** The repo is not fmt-clean, so it reformats
+  files you never touched. Format only your own files:
+  `rustfmt --edition 2021 <files>`.
+
 ```bash
 # Default (CPU-only) build & tests
 cargo build --release
-cargo test  --release
+cargo test  --release --lib --tests
 
 # Full test suite matching CI (macOS/Linux)
-cargo test --release --features binary,quantised,gpu,ndarray,serialise
+cargo test --release --lib --tests --features binary,quantised,gpu,ndarray,serialise
 
 # GPU integration tests (needs a working GPU + wgpu backend)
-cargo test --release --features binary,gpu,gpu-tests,ndarray,quantised,serialise
+cargo test --release --lib --tests --features binary,gpu,gpu-tests,ndarray,quantised,serialise
 
 # Single test
-cargo test --release --features quantised -- ivf_pq::tests::name_of_test --exact --nocapture
+cargo test --release --lib --features quantised -- ivf_pq::tests::name_of_test --exact --nocapture
 
 # Gridsearch examples (one per algorithm; feature-gated ones need the flag)
 # CPU:       annoy, balltree, hnsw, ivf, kd_forest, kmknn, lsh, nndescent, nsg,
