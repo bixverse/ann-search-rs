@@ -33,7 +33,6 @@ const SIMD_ACCUMULATORS: usize = 4;
 // Helper //
 ////////////
 
-
 /// Enum for the Distance metric to use
 #[derive(Clone, Debug, Copy, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -3097,12 +3096,16 @@ fn compute_l1_norm_f64_avx512(a: &[f64]) -> f64 {
 // Batch-4 f32 distances //
 ///////////////////////////
 
-// One query against four candidate rows in a single pass. The four accumulator
-// chains are independent, so their horizontal reductions overlap instead of
-// serialising, and the four candidate rows are in flight together rather than
-// one at a time. On a graph walk the second effect dominates: scoring a
-// neighbour list is gather-bound, and four outstanding row loads hide more
-// latency than one. The query is loaded once per block and reused.
+// One query against four candidate rows in a single pass. The four candidate
+// rows are in flight together rather than one at a time, which is what pays on
+// a graph walk: scoring a neighbour list is gather-bound, and four outstanding
+// row loads hide more latency than one. The query is loaded once per block and
+// reused.
+//
+// Invariant: every batch kernel gives each row the exact accumulator layout,
+// reduction tree and scalar tail of the single-pair kernel at the same level,
+// so `X_simd(q, y[k])` and `X_simd_batch_4(q, y)[k]` agree to the bit. Change
+// one side and the other must follow.
 
 /// Squared Euclidean against four rows, scalar fallback.
 ///
@@ -3136,60 +3139,50 @@ fn euclidean_f32_batch4_scalar(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
 #[inline(always)]
 fn euclidean_f32_batch4_sse(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
     let len = q.len();
-
-    let mut acc0 = f32x4::ZERO;
-    let mut acc1 = f32x4::ZERO;
-    let mut acc2 = f32x4::ZERO;
-    let mut acc3 = f32x4::ZERO;
-
+    let block = 4 * SIMD_ACCUMULATORS;
+    let mut acc = [[f32x4::ZERO; SIMD_ACCUMULATORS]; 4];
     let mut offset = 0;
 
     unsafe {
         let qp = q.as_ptr();
-        let p0 = y[0].as_ptr();
-        let p1 = y[1].as_ptr();
-        let p2 = y[2].as_ptr();
-        let p3 = y[3].as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+
+        while offset + block <= len {
+            for j in 0..SIMD_ACCUMULATORS {
+                let o = offset + 4 * j;
+                let qv = f32x4::from(*(qp.add(o) as *const [f32; 4]));
+                for k in 0..4 {
+                    let d = qv - f32x4::from(*(p[k].add(o) as *const [f32; 4]));
+                    acc[k][j] += d * d;
+                }
+            }
+            offset += block;
+        }
 
         while offset + 4 <= len {
             let qv = f32x4::from(*(qp.add(offset) as *const [f32; 4]));
-
-            let d0 = qv - f32x4::from(*(p0.add(offset) as *const [f32; 4]));
-            let d1 = qv - f32x4::from(*(p1.add(offset) as *const [f32; 4]));
-            let d2 = qv - f32x4::from(*(p2.add(offset) as *const [f32; 4]));
-            let d3 = qv - f32x4::from(*(p3.add(offset) as *const [f32; 4]));
-
-            acc0 += d0 * d0;
-            acc1 += d1 * d1;
-            acc2 += d2 * d2;
-            acc3 += d3 * d3;
-
+            for k in 0..4 {
+                let d = qv - f32x4::from(*(p[k].add(offset) as *const [f32; 4]));
+                acc[k][0] += d * d;
+            }
             offset += 4;
         }
     }
 
-    let mut out = [
-        acc0.reduce_add(),
-        acc1.reduce_add(),
-        acc2.reduce_add(),
-        acc3.reduce_add(),
-    ];
-
-    for i in offset..len {
-        for (k, row) in y.iter().enumerate() {
-            let d = q[i] - row[i];
-            out[k] += d * d;
+    let mut out = [0.0f32; 4];
+    for k in 0..4 {
+        let [a0, a1, a2, a3] = acc[k];
+        let mut sum = ((a0 + a1) + (a2 + a3)).reduce_add();
+        for i in offset..len {
+            let d = q[i] - y[k][i];
+            sum += d * d;
         }
+        out[k] = sum;
     }
-
     out
 }
 
 /// Squared Euclidean against four rows, 256-bit lanes.
-///
-/// Also serves [`SimdLevel::Avx512`]: the wider path would need a fifth set of
-/// accumulators to pay for itself and the gather, not the arithmetic, is the
-/// binding constraint here.
 ///
 /// ### Params
 ///
@@ -3203,48 +3196,104 @@ fn euclidean_f32_batch4_sse(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
 #[target_feature(enable = "avx2,fma")]
 fn euclidean_f32_batch4_avx2(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
     let len = q.len();
+    let block = 8 * SIMD_ACCUMULATORS;
     let mut offset = 0;
+    let mut out = [0.0f32; 4];
 
-    let mut out = unsafe {
+    unsafe {
         let qp = q.as_ptr();
-        let p0 = y[0].as_ptr();
-        let p1 = y[1].as_ptr();
-        let p2 = y[2].as_ptr();
-        let p3 = y[3].as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+        let mut acc = [[_mm256_setzero_ps(); SIMD_ACCUMULATORS]; 4];
 
-        let mut acc0 = _mm256_setzero_ps();
-        let mut acc1 = _mm256_setzero_ps();
-        let mut acc2 = _mm256_setzero_ps();
-        let mut acc3 = _mm256_setzero_ps();
+        while offset + block <= len {
+            for j in 0..SIMD_ACCUMULATORS {
+                let o = offset + 8 * j;
+                let qv = _mm256_loadu_ps(qp.add(o));
+                for k in 0..4 {
+                    let d = _mm256_sub_ps(qv, _mm256_loadu_ps(p[k].add(o)));
+                    acc[k][j] = _mm256_fmadd_ps(d, d, acc[k][j]);
+                }
+            }
+            offset += block;
+        }
 
         while offset + 8 <= len {
             let qv = _mm256_loadu_ps(qp.add(offset));
-
-            let d0 = _mm256_sub_ps(qv, _mm256_loadu_ps(p0.add(offset)));
-            let d1 = _mm256_sub_ps(qv, _mm256_loadu_ps(p1.add(offset)));
-            let d2 = _mm256_sub_ps(qv, _mm256_loadu_ps(p2.add(offset)));
-            let d3 = _mm256_sub_ps(qv, _mm256_loadu_ps(p3.add(offset)));
-
-            acc0 = _mm256_fmadd_ps(d0, d0, acc0);
-            acc1 = _mm256_fmadd_ps(d1, d1, acc1);
-            acc2 = _mm256_fmadd_ps(d2, d2, acc2);
-            acc3 = _mm256_fmadd_ps(d3, d3, acc3);
-
+            for k in 0..4 {
+                let d = _mm256_sub_ps(qv, _mm256_loadu_ps(p[k].add(offset)));
+                acc[k][0] = _mm256_fmadd_ps(d, d, acc[k][0]);
+            }
             offset += 8;
         }
 
-        [
-            hsum_f32_avx2(acc0),
-            hsum_f32_avx2(acc1),
-            hsum_f32_avx2(acc2),
-            hsum_f32_avx2(acc3),
-        ]
-    };
+        for k in 0..4 {
+            let [a0, a1, a2, a3] = acc[k];
+            let mut sum =
+                hsum_f32_avx2(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+            for i in offset..len {
+                let d = q[i] - y[k][i];
+                sum += d * d;
+            }
+            out[k] = sum;
+        }
+    }
 
-    for i in offset..len {
-        for (k, row) in y.iter().enumerate() {
-            let d = q[i] - row[i];
-            out[k] += d * d;
+    out
+}
+
+/// Squared Euclidean against four rows, 512-bit lanes.
+///
+/// ### Params
+///
+/// * `q` - Query row
+/// * `y` - Four candidate rows, each the same length as `q`
+///
+/// ### Returns
+///
+/// The four squared distances, in input order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn euclidean_f32_batch4_avx512(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
+    let len = q.len();
+    let block = 16 * SIMD_ACCUMULATORS;
+    let mut offset = 0;
+    let mut out = [0.0f32; 4];
+
+    unsafe {
+        let qp = q.as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+        let mut acc = [[_mm512_setzero_ps(); SIMD_ACCUMULATORS]; 4];
+
+        while offset + block <= len {
+            for j in 0..SIMD_ACCUMULATORS {
+                let o = offset + 16 * j;
+                let qv = _mm512_loadu_ps(qp.add(o));
+                for k in 0..4 {
+                    let d = _mm512_sub_ps(qv, _mm512_loadu_ps(p[k].add(o)));
+                    acc[k][j] = _mm512_fmadd_ps(d, d, acc[k][j]);
+                }
+            }
+            offset += block;
+        }
+
+        while offset + 16 <= len {
+            let qv = _mm512_loadu_ps(qp.add(offset));
+            for k in 0..4 {
+                let d = _mm512_sub_ps(qv, _mm512_loadu_ps(p[k].add(offset)));
+                acc[k][0] = _mm512_fmadd_ps(d, d, acc[k][0]);
+            }
+            offset += 16;
+        }
+
+        for k in 0..4 {
+            let [a0, a1, a2, a3] = acc[k];
+            let mut sum =
+                _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
+            for i in offset..len {
+                let d = q[i] - y[k][i];
+                sum += d * d;
+            }
+            out[k] = sum;
         }
     }
 
@@ -3283,46 +3332,43 @@ fn dot_f32_batch4_scalar(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
 #[inline(always)]
 fn dot_f32_batch4_sse(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
     let len = q.len();
-
-    let mut acc0 = f32x4::ZERO;
-    let mut acc1 = f32x4::ZERO;
-    let mut acc2 = f32x4::ZERO;
-    let mut acc3 = f32x4::ZERO;
-
+    let block = 4 * SIMD_ACCUMULATORS;
+    let mut acc = [[f32x4::ZERO; SIMD_ACCUMULATORS]; 4];
     let mut offset = 0;
 
     unsafe {
         let qp = q.as_ptr();
-        let p0 = y[0].as_ptr();
-        let p1 = y[1].as_ptr();
-        let p2 = y[2].as_ptr();
-        let p3 = y[3].as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+
+        while offset + block <= len {
+            for j in 0..SIMD_ACCUMULATORS {
+                let o = offset + 4 * j;
+                let qv = f32x4::from(*(qp.add(o) as *const [f32; 4]));
+                for k in 0..4 {
+                    acc[k][j] += qv * f32x4::from(*(p[k].add(o) as *const [f32; 4]));
+                }
+            }
+            offset += block;
+        }
 
         while offset + 4 <= len {
             let qv = f32x4::from(*(qp.add(offset) as *const [f32; 4]));
-
-            acc0 += qv * f32x4::from(*(p0.add(offset) as *const [f32; 4]));
-            acc1 += qv * f32x4::from(*(p1.add(offset) as *const [f32; 4]));
-            acc2 += qv * f32x4::from(*(p2.add(offset) as *const [f32; 4]));
-            acc3 += qv * f32x4::from(*(p3.add(offset) as *const [f32; 4]));
-
+            for k in 0..4 {
+                acc[k][0] += qv * f32x4::from(*(p[k].add(offset) as *const [f32; 4]));
+            }
             offset += 4;
         }
     }
 
-    let mut out = [
-        acc0.reduce_add(),
-        acc1.reduce_add(),
-        acc2.reduce_add(),
-        acc3.reduce_add(),
-    ];
-
-    for i in offset..len {
-        for (k, row) in y.iter().enumerate() {
-            out[k] += q[i] * row[i];
+    let mut out = [0.0f32; 4];
+    for k in 0..4 {
+        let [a0, a1, a2, a3] = acc[k];
+        let mut sum = ((a0 + a1) + (a2 + a3)).reduce_add();
+        for i in offset..len {
+            sum += q[i] * y[k][i];
         }
+        out[k] = sum;
     }
-
     out
 }
 
@@ -3340,42 +3386,98 @@ fn dot_f32_batch4_sse(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
 #[target_feature(enable = "avx2,fma")]
 fn dot_f32_batch4_avx2(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
     let len = q.len();
+    let block = 8 * SIMD_ACCUMULATORS;
     let mut offset = 0;
+    let mut out = [0.0f32; 4];
 
-    let mut out = unsafe {
+    unsafe {
         let qp = q.as_ptr();
-        let p0 = y[0].as_ptr();
-        let p1 = y[1].as_ptr();
-        let p2 = y[2].as_ptr();
-        let p3 = y[3].as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+        let mut acc = [[_mm256_setzero_ps(); SIMD_ACCUMULATORS]; 4];
 
-        let mut acc0 = _mm256_setzero_ps();
-        let mut acc1 = _mm256_setzero_ps();
-        let mut acc2 = _mm256_setzero_ps();
-        let mut acc3 = _mm256_setzero_ps();
+        while offset + block <= len {
+            for j in 0..SIMD_ACCUMULATORS {
+                let o = offset + 8 * j;
+                let qv = _mm256_loadu_ps(qp.add(o));
+                for k in 0..4 {
+                    acc[k][j] = _mm256_fmadd_ps(qv, _mm256_loadu_ps(p[k].add(o)), acc[k][j]);
+                }
+            }
+            offset += block;
+        }
 
         while offset + 8 <= len {
             let qv = _mm256_loadu_ps(qp.add(offset));
-
-            acc0 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(p0.add(offset)), acc0);
-            acc1 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(p1.add(offset)), acc1);
-            acc2 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(p2.add(offset)), acc2);
-            acc3 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(p3.add(offset)), acc3);
-
+            for k in 0..4 {
+                acc[k][0] = _mm256_fmadd_ps(qv, _mm256_loadu_ps(p[k].add(offset)), acc[k][0]);
+            }
             offset += 8;
         }
 
-        [
-            hsum_f32_avx2(acc0),
-            hsum_f32_avx2(acc1),
-            hsum_f32_avx2(acc2),
-            hsum_f32_avx2(acc3),
-        ]
-    };
+        for k in 0..4 {
+            let [a0, a1, a2, a3] = acc[k];
+            let mut sum =
+                hsum_f32_avx2(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+            for i in offset..len {
+                sum += q[i] * y[k][i];
+            }
+            out[k] = sum;
+        }
+    }
 
-    for i in offset..len {
-        for (k, row) in y.iter().enumerate() {
-            out[k] += q[i] * row[i];
+    out
+}
+
+/// Dot product against four rows, 512-bit lanes.
+///
+/// ### Params
+///
+/// * `q` - Query row
+/// * `y` - Four candidate rows, each the same length as `q`
+///
+/// ### Returns
+///
+/// The four dot products, in input order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn dot_f32_batch4_avx512(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
+    let len = q.len();
+    let block = 16 * SIMD_ACCUMULATORS;
+    let mut offset = 0;
+    let mut out = [0.0f32; 4];
+
+    unsafe {
+        let qp = q.as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+        let mut acc = [[_mm512_setzero_ps(); SIMD_ACCUMULATORS]; 4];
+
+        while offset + block <= len {
+            for j in 0..SIMD_ACCUMULATORS {
+                let o = offset + 16 * j;
+                let qv = _mm512_loadu_ps(qp.add(o));
+                for k in 0..4 {
+                    acc[k][j] = _mm512_fmadd_ps(qv, _mm512_loadu_ps(p[k].add(o)), acc[k][j]);
+                }
+            }
+            offset += block;
+        }
+
+        while offset + 16 <= len {
+            let qv = _mm512_loadu_ps(qp.add(offset));
+            for k in 0..4 {
+                acc[k][0] = _mm512_fmadd_ps(qv, _mm512_loadu_ps(p[k].add(offset)), acc[k][0]);
+            }
+            offset += 16;
+        }
+
+        for k in 0..4 {
+            let [a0, a1, a2, a3] = acc[k];
+            let mut sum =
+                _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
+            for i in offset..len {
+                sum += q[i] * y[k][i];
+            }
+            out[k] = sum;
         }
     }
 
@@ -3459,9 +3561,6 @@ fn manhattan_f32_batch4_sse(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
 
 /// Manhattan distance against four rows, 256-bit lanes.
 ///
-/// Also serves [`SimdLevel::Avx512`]: the gather, not the arithmetic, is the
-/// binding constraint, so a wider lane buys little here.
-///
 /// ### Params
 ///
 /// * `q` - Query row
@@ -3523,6 +3622,53 @@ fn manhattan_f32_batch4_avx2(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
     out
 }
 
+/// Manhattan distance against four rows, 512-bit lanes.
+///
+/// ### Params
+///
+/// * `q` - Query row
+/// * `y` - Four candidate rows, each the same length as `q`
+///
+/// ### Returns
+///
+/// The four results, in input order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn manhattan_f32_batch4_avx512(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
+    let len = q.len();
+    let mut offset = 0;
+    let mut out = [0.0f32; 4];
+
+    unsafe {
+        let qp = q.as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+        let mut acc = [_mm512_setzero_ps(); 4];
+
+        while offset + 16 <= len {
+            let qv = _mm512_loadu_ps(qp.add(offset));
+            for k in 0..4 {
+                let d = _mm512_sub_ps(qv, _mm512_loadu_ps(p[k].add(offset)));
+                acc[k] = _mm512_add_ps(acc[k], _mm512_abs_ps(d));
+            }
+            offset += 16;
+        }
+
+        for k in 0..4 {
+            let mut sum = _mm512_reduce_add_ps(acc[k]);
+            for i in offset..len {
+                sum += (q[i] - y[k][i]).abs();
+            }
+            out[k] = sum;
+        }
+    }
+
+    out
+}
+
+///////////////////////////
+// Batch-4 f64 distances //
+///////////////////////////
+
 /// Squared Euclidean against four rows, scalar fallback.
 ///
 /// ### Params
@@ -3555,59 +3701,50 @@ fn euclidean_f64_batch4_scalar(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
 #[inline(always)]
 fn euclidean_f64_batch4_sse(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
     let len = q.len();
-
-    let mut acc0 = f64x2::ZERO;
-    let mut acc1 = f64x2::ZERO;
-    let mut acc2 = f64x2::ZERO;
-    let mut acc3 = f64x2::ZERO;
-
+    let block = 2 * SIMD_ACCUMULATORS;
+    let mut acc = [[f64x2::ZERO; SIMD_ACCUMULATORS]; 4];
     let mut offset = 0;
 
     unsafe {
         let qp = q.as_ptr();
-        let p0 = y[0].as_ptr();
-        let p1 = y[1].as_ptr();
-        let p2 = y[2].as_ptr();
-        let p3 = y[3].as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+
+        while offset + block <= len {
+            for j in 0..SIMD_ACCUMULATORS {
+                let o = offset + 2 * j;
+                let qv = f64x2::from(*(qp.add(o) as *const [f64; 2]));
+                for k in 0..4 {
+                    let d = qv - f64x2::from(*(p[k].add(o) as *const [f64; 2]));
+                    acc[k][j] += d * d;
+                }
+            }
+            offset += block;
+        }
 
         while offset + 2 <= len {
             let qv = f64x2::from(*(qp.add(offset) as *const [f64; 2]));
-
-            let d0 = qv - f64x2::from(*(p0.add(offset) as *const [f64; 2]));
-            let d1 = qv - f64x2::from(*(p1.add(offset) as *const [f64; 2]));
-            let d2 = qv - f64x2::from(*(p2.add(offset) as *const [f64; 2]));
-            let d3 = qv - f64x2::from(*(p3.add(offset) as *const [f64; 2]));
-
-            acc0 += d0 * d0;
-            acc1 += d1 * d1;
-            acc2 += d2 * d2;
-            acc3 += d3 * d3;
-
+            for k in 0..4 {
+                let d = qv - f64x2::from(*(p[k].add(offset) as *const [f64; 2]));
+                acc[k][0] += d * d;
+            }
             offset += 2;
         }
     }
 
-    let mut out = [
-        acc0.reduce_add(),
-        acc1.reduce_add(),
-        acc2.reduce_add(),
-        acc3.reduce_add(),
-    ];
-
-    for i in offset..len {
-        for (k, row) in y.iter().enumerate() {
-            let d = q[i] - row[i];
-            out[k] += d * d;
+    let mut out = [0.0f64; 4];
+    for k in 0..4 {
+        let [a0, a1, a2, a3] = acc[k];
+        let mut sum = ((a0 + a1) + (a2 + a3)).reduce_add();
+        for i in offset..len {
+            let d = q[i] - y[k][i];
+            sum += d * d;
         }
+        out[k] = sum;
     }
-
     out
 }
 
 /// Squared Euclidean against four rows, 256-bit lanes.
-///
-/// Also serves [`SimdLevel::Avx512`]: the gather, not the arithmetic, is the
-/// binding constraint, so a wider lane buys little here.
 ///
 /// ### Params
 ///
@@ -3621,48 +3758,104 @@ fn euclidean_f64_batch4_sse(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
 #[target_feature(enable = "avx2,fma")]
 fn euclidean_f64_batch4_avx2(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
     let len = q.len();
+    let block = 4 * SIMD_ACCUMULATORS;
     let mut offset = 0;
+    let mut out = [0.0f64; 4];
 
-    let mut out = unsafe {
+    unsafe {
         let qp = q.as_ptr();
-        let p0 = y[0].as_ptr();
-        let p1 = y[1].as_ptr();
-        let p2 = y[2].as_ptr();
-        let p3 = y[3].as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+        let mut acc = [[_mm256_setzero_pd(); SIMD_ACCUMULATORS]; 4];
 
-        let mut acc0 = _mm256_setzero_pd();
-        let mut acc1 = _mm256_setzero_pd();
-        let mut acc2 = _mm256_setzero_pd();
-        let mut acc3 = _mm256_setzero_pd();
+        while offset + block <= len {
+            for j in 0..SIMD_ACCUMULATORS {
+                let o = offset + 4 * j;
+                let qv = _mm256_loadu_pd(qp.add(o));
+                for k in 0..4 {
+                    let d = _mm256_sub_pd(qv, _mm256_loadu_pd(p[k].add(o)));
+                    acc[k][j] = _mm256_fmadd_pd(d, d, acc[k][j]);
+                }
+            }
+            offset += block;
+        }
 
         while offset + 4 <= len {
             let qv = _mm256_loadu_pd(qp.add(offset));
-
-            let d0 = _mm256_sub_pd(qv, _mm256_loadu_pd(p0.add(offset)));
-            let d1 = _mm256_sub_pd(qv, _mm256_loadu_pd(p1.add(offset)));
-            let d2 = _mm256_sub_pd(qv, _mm256_loadu_pd(p2.add(offset)));
-            let d3 = _mm256_sub_pd(qv, _mm256_loadu_pd(p3.add(offset)));
-
-            acc0 = _mm256_fmadd_pd(d0, d0, acc0);
-            acc1 = _mm256_fmadd_pd(d1, d1, acc1);
-            acc2 = _mm256_fmadd_pd(d2, d2, acc2);
-            acc3 = _mm256_fmadd_pd(d3, d3, acc3);
-
+            for k in 0..4 {
+                let d = _mm256_sub_pd(qv, _mm256_loadu_pd(p[k].add(offset)));
+                acc[k][0] = _mm256_fmadd_pd(d, d, acc[k][0]);
+            }
             offset += 4;
         }
 
-        [
-            hsum_f64_avx2(acc0),
-            hsum_f64_avx2(acc1),
-            hsum_f64_avx2(acc2),
-            hsum_f64_avx2(acc3),
-        ]
-    };
+        for k in 0..4 {
+            let [a0, a1, a2, a3] = acc[k];
+            let mut sum =
+                hsum_f64_avx2(_mm256_add_pd(_mm256_add_pd(a0, a1), _mm256_add_pd(a2, a3)));
+            for i in offset..len {
+                let d = q[i] - y[k][i];
+                sum += d * d;
+            }
+            out[k] = sum;
+        }
+    }
 
-    for i in offset..len {
-        for (k, row) in y.iter().enumerate() {
-            let d = q[i] - row[i];
-            out[k] += d * d;
+    out
+}
+
+/// Squared Euclidean against four rows, 512-bit lanes.
+///
+/// ### Params
+///
+/// * `q` - Query row
+/// * `y` - Four candidate rows, each the same length as `q`
+///
+/// ### Returns
+///
+/// The four results, in input order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn euclidean_f64_batch4_avx512(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
+    let len = q.len();
+    let block = 8 * SIMD_ACCUMULATORS;
+    let mut offset = 0;
+    let mut out = [0.0f64; 4];
+
+    unsafe {
+        let qp = q.as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+        let mut acc = [[_mm512_setzero_pd(); SIMD_ACCUMULATORS]; 4];
+
+        while offset + block <= len {
+            for j in 0..SIMD_ACCUMULATORS {
+                let o = offset + 8 * j;
+                let qv = _mm512_loadu_pd(qp.add(o));
+                for k in 0..4 {
+                    let d = _mm512_sub_pd(qv, _mm512_loadu_pd(p[k].add(o)));
+                    acc[k][j] = _mm512_fmadd_pd(d, d, acc[k][j]);
+                }
+            }
+            offset += block;
+        }
+
+        while offset + 8 <= len {
+            let qv = _mm512_loadu_pd(qp.add(offset));
+            for k in 0..4 {
+                let d = _mm512_sub_pd(qv, _mm512_loadu_pd(p[k].add(offset)));
+                acc[k][0] = _mm512_fmadd_pd(d, d, acc[k][0]);
+            }
+            offset += 8;
+        }
+
+        for k in 0..4 {
+            let [a0, a1, a2, a3] = acc[k];
+            let mut sum =
+                _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(a0, a1), _mm512_add_pd(a2, a3)));
+            for i in offset..len {
+                let d = q[i] - y[k][i];
+                sum += d * d;
+            }
+            out[k] = sum;
         }
     }
 
@@ -3701,53 +3894,47 @@ fn dot_f64_batch4_scalar(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
 #[inline(always)]
 fn dot_f64_batch4_sse(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
     let len = q.len();
-
-    let mut acc0 = f64x2::ZERO;
-    let mut acc1 = f64x2::ZERO;
-    let mut acc2 = f64x2::ZERO;
-    let mut acc3 = f64x2::ZERO;
-
+    let block = 2 * SIMD_ACCUMULATORS;
+    let mut acc = [[f64x2::ZERO; SIMD_ACCUMULATORS]; 4];
     let mut offset = 0;
 
     unsafe {
         let qp = q.as_ptr();
-        let p0 = y[0].as_ptr();
-        let p1 = y[1].as_ptr();
-        let p2 = y[2].as_ptr();
-        let p3 = y[3].as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+
+        while offset + block <= len {
+            for j in 0..SIMD_ACCUMULATORS {
+                let o = offset + 2 * j;
+                let qv = f64x2::from(*(qp.add(o) as *const [f64; 2]));
+                for k in 0..4 {
+                    acc[k][j] += qv * f64x2::from(*(p[k].add(o) as *const [f64; 2]));
+                }
+            }
+            offset += block;
+        }
 
         while offset + 2 <= len {
             let qv = f64x2::from(*(qp.add(offset) as *const [f64; 2]));
-
-            acc0 += qv * f64x2::from(*(p0.add(offset) as *const [f64; 2]));
-            acc1 += qv * f64x2::from(*(p1.add(offset) as *const [f64; 2]));
-            acc2 += qv * f64x2::from(*(p2.add(offset) as *const [f64; 2]));
-            acc3 += qv * f64x2::from(*(p3.add(offset) as *const [f64; 2]));
-
+            for k in 0..4 {
+                acc[k][0] += qv * f64x2::from(*(p[k].add(offset) as *const [f64; 2]));
+            }
             offset += 2;
         }
     }
 
-    let mut out = [
-        acc0.reduce_add(),
-        acc1.reduce_add(),
-        acc2.reduce_add(),
-        acc3.reduce_add(),
-    ];
-
-    for i in offset..len {
-        for (k, row) in y.iter().enumerate() {
-            out[k] += q[i] * row[i];
+    let mut out = [0.0f64; 4];
+    for k in 0..4 {
+        let [a0, a1, a2, a3] = acc[k];
+        let mut sum = ((a0 + a1) + (a2 + a3)).reduce_add();
+        for i in offset..len {
+            sum += q[i] * y[k][i];
         }
+        out[k] = sum;
     }
-
     out
 }
 
 /// Dot product against four rows, 256-bit lanes.
-///
-/// Also serves [`SimdLevel::Avx512`]: the gather, not the arithmetic, is the
-/// binding constraint, so a wider lane buys little here.
 ///
 /// ### Params
 ///
@@ -3761,42 +3948,98 @@ fn dot_f64_batch4_sse(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
 #[target_feature(enable = "avx2,fma")]
 fn dot_f64_batch4_avx2(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
     let len = q.len();
+    let block = 4 * SIMD_ACCUMULATORS;
     let mut offset = 0;
+    let mut out = [0.0f64; 4];
 
-    let mut out = unsafe {
+    unsafe {
         let qp = q.as_ptr();
-        let p0 = y[0].as_ptr();
-        let p1 = y[1].as_ptr();
-        let p2 = y[2].as_ptr();
-        let p3 = y[3].as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+        let mut acc = [[_mm256_setzero_pd(); SIMD_ACCUMULATORS]; 4];
 
-        let mut acc0 = _mm256_setzero_pd();
-        let mut acc1 = _mm256_setzero_pd();
-        let mut acc2 = _mm256_setzero_pd();
-        let mut acc3 = _mm256_setzero_pd();
+        while offset + block <= len {
+            for j in 0..SIMD_ACCUMULATORS {
+                let o = offset + 4 * j;
+                let qv = _mm256_loadu_pd(qp.add(o));
+                for k in 0..4 {
+                    acc[k][j] = _mm256_fmadd_pd(qv, _mm256_loadu_pd(p[k].add(o)), acc[k][j]);
+                }
+            }
+            offset += block;
+        }
 
         while offset + 4 <= len {
             let qv = _mm256_loadu_pd(qp.add(offset));
-
-            acc0 = _mm256_fmadd_pd(qv, _mm256_loadu_pd(p0.add(offset)), acc0);
-            acc1 = _mm256_fmadd_pd(qv, _mm256_loadu_pd(p1.add(offset)), acc1);
-            acc2 = _mm256_fmadd_pd(qv, _mm256_loadu_pd(p2.add(offset)), acc2);
-            acc3 = _mm256_fmadd_pd(qv, _mm256_loadu_pd(p3.add(offset)), acc3);
-
+            for k in 0..4 {
+                acc[k][0] = _mm256_fmadd_pd(qv, _mm256_loadu_pd(p[k].add(offset)), acc[k][0]);
+            }
             offset += 4;
         }
 
-        [
-            hsum_f64_avx2(acc0),
-            hsum_f64_avx2(acc1),
-            hsum_f64_avx2(acc2),
-            hsum_f64_avx2(acc3),
-        ]
-    };
+        for k in 0..4 {
+            let [a0, a1, a2, a3] = acc[k];
+            let mut sum =
+                hsum_f64_avx2(_mm256_add_pd(_mm256_add_pd(a0, a1), _mm256_add_pd(a2, a3)));
+            for i in offset..len {
+                sum += q[i] * y[k][i];
+            }
+            out[k] = sum;
+        }
+    }
 
-    for i in offset..len {
-        for (k, row) in y.iter().enumerate() {
-            out[k] += q[i] * row[i];
+    out
+}
+
+/// Dot product against four rows, 512-bit lanes.
+///
+/// ### Params
+///
+/// * `q` - Query row
+/// * `y` - Four candidate rows, each the same length as `q`
+///
+/// ### Returns
+///
+/// The four results, in input order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn dot_f64_batch4_avx512(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
+    let len = q.len();
+    let block = 8 * SIMD_ACCUMULATORS;
+    let mut offset = 0;
+    let mut out = [0.0f64; 4];
+
+    unsafe {
+        let qp = q.as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+        let mut acc = [[_mm512_setzero_pd(); SIMD_ACCUMULATORS]; 4];
+
+        while offset + block <= len {
+            for j in 0..SIMD_ACCUMULATORS {
+                let o = offset + 8 * j;
+                let qv = _mm512_loadu_pd(qp.add(o));
+                for k in 0..4 {
+                    acc[k][j] = _mm512_fmadd_pd(qv, _mm512_loadu_pd(p[k].add(o)), acc[k][j]);
+                }
+            }
+            offset += block;
+        }
+
+        while offset + 8 <= len {
+            let qv = _mm512_loadu_pd(qp.add(offset));
+            for k in 0..4 {
+                acc[k][0] = _mm512_fmadd_pd(qv, _mm512_loadu_pd(p[k].add(offset)), acc[k][0]);
+            }
+            offset += 8;
+        }
+
+        for k in 0..4 {
+            let [a0, a1, a2, a3] = acc[k];
+            let mut sum =
+                _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(a0, a1), _mm512_add_pd(a2, a3)));
+            for i in offset..len {
+                sum += q[i] * y[k][i];
+            }
+            out[k] = sum;
         }
     }
 
@@ -3880,9 +4123,6 @@ fn manhattan_f64_batch4_sse(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
 
 /// Manhattan distance against four rows, 256-bit lanes.
 ///
-/// Also serves [`SimdLevel::Avx512`]: the gather, not the arithmetic, is the
-/// binding constraint, so a wider lane buys little here.
-///
 /// ### Params
 ///
 /// * `q` - Query row
@@ -3944,6 +4184,49 @@ fn manhattan_f64_batch4_avx2(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
     out
 }
 
+/// Manhattan distance against four rows, 512-bit lanes.
+///
+/// ### Params
+///
+/// * `q` - Query row
+/// * `y` - Four candidate rows, each the same length as `q`
+///
+/// ### Returns
+///
+/// The four results, in input order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn manhattan_f64_batch4_avx512(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
+    let len = q.len();
+    let mut offset = 0;
+    let mut out = [0.0f64; 4];
+
+    unsafe {
+        let qp = q.as_ptr();
+        let p = [y[0].as_ptr(), y[1].as_ptr(), y[2].as_ptr(), y[3].as_ptr()];
+        let mut acc = [_mm512_setzero_pd(); 4];
+
+        while offset + 8 <= len {
+            let qv = _mm512_loadu_pd(qp.add(offset));
+            for k in 0..4 {
+                let d = _mm512_sub_pd(qv, _mm512_loadu_pd(p[k].add(offset)));
+                acc[k] = _mm512_add_pd(acc[k], _mm512_abs_pd(d));
+            }
+            offset += 8;
+        }
+
+        for k in 0..4 {
+            let mut sum = _mm512_reduce_add_pd(acc[k]);
+            for i in offset..len {
+                sum += (q[i] - y[k][i]).abs();
+            }
+            out[k] = sum;
+        }
+    }
+
+    out
+}
+
 //////////////////////////////////
 // SimdDistance implementations //
 //////////////////////////////////
@@ -3996,7 +4279,8 @@ impl SimdDistance for f32 {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             match detect_simd_level() {
-                SimdLevel::Avx512 | SimdLevel::Avx2 => euclidean_f32_batch4_avx2(q, y),
+                SimdLevel::Avx512 => euclidean_f32_batch4_avx512(q, y),
+                SimdLevel::Avx2 => euclidean_f32_batch4_avx2(q, y),
                 SimdLevel::Sse => euclidean_f32_batch4_sse(q, y),
                 SimdLevel::Scalar => euclidean_f32_batch4_scalar(q, y),
             }
@@ -4014,7 +4298,8 @@ impl SimdDistance for f32 {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             match detect_simd_level() {
-                SimdLevel::Avx512 | SimdLevel::Avx2 => dot_f32_batch4_avx2(q, y),
+                SimdLevel::Avx512 => dot_f32_batch4_avx512(q, y),
+                SimdLevel::Avx2 => dot_f32_batch4_avx2(q, y),
                 SimdLevel::Sse => dot_f32_batch4_sse(q, y),
                 SimdLevel::Scalar => dot_f32_batch4_scalar(q, y),
             }
@@ -4032,7 +4317,8 @@ impl SimdDistance for f32 {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             match detect_simd_level() {
-                SimdLevel::Avx512 | SimdLevel::Avx2 => manhattan_f32_batch4_avx2(q, y),
+                SimdLevel::Avx512 => manhattan_f32_batch4_avx512(q, y),
+                SimdLevel::Avx2 => manhattan_f32_batch4_avx2(q, y),
                 SimdLevel::Sse => manhattan_f32_batch4_sse(q, y),
                 SimdLevel::Scalar => manhattan_f32_batch4_scalar(q, y),
             }
@@ -4053,14 +4339,14 @@ impl SimdDistance for f32 {
                 SimdLevel::Avx512 => manhattan_f32_avx512(a, b),
                 SimdLevel::Avx2 => manhattan_f32_avx2(a, b),
                 SimdLevel::Sse => manhattan_f32_sse(a, b),
-                SimdLevel::Scalar => manhattan_f32_sse(a, b),
+                SimdLevel::Scalar => manhattan_f32_scalar(a, b),
             }
         }
 
         #[cfg(not(target_arch = "x86_64"))]
         match detect_simd_level() {
             SimdLevel::Sse => manhattan_f32_sse(a, b),
-            _ => manhattan_f32_sse(a, b),
+            _ => manhattan_f32_scalar(a, b),
         }
     }
 
@@ -4227,7 +4513,8 @@ impl SimdDistance for f64 {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             match detect_simd_level() {
-                SimdLevel::Avx512 | SimdLevel::Avx2 => euclidean_f64_batch4_avx2(q, y),
+                SimdLevel::Avx512 => euclidean_f64_batch4_avx512(q, y),
+                SimdLevel::Avx2 => euclidean_f64_batch4_avx2(q, y),
                 SimdLevel::Sse => euclidean_f64_batch4_sse(q, y),
                 SimdLevel::Scalar => euclidean_f64_batch4_scalar(q, y),
             }
@@ -4245,7 +4532,8 @@ impl SimdDistance for f64 {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             match detect_simd_level() {
-                SimdLevel::Avx512 | SimdLevel::Avx2 => dot_f64_batch4_avx2(q, y),
+                SimdLevel::Avx512 => dot_f64_batch4_avx512(q, y),
+                SimdLevel::Avx2 => dot_f64_batch4_avx2(q, y),
                 SimdLevel::Sse => dot_f64_batch4_sse(q, y),
                 SimdLevel::Scalar => dot_f64_batch4_scalar(q, y),
             }
@@ -4263,7 +4551,8 @@ impl SimdDistance for f64 {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             match detect_simd_level() {
-                SimdLevel::Avx512 | SimdLevel::Avx2 => manhattan_f64_batch4_avx2(q, y),
+                SimdLevel::Avx512 => manhattan_f64_batch4_avx512(q, y),
+                SimdLevel::Avx2 => manhattan_f64_batch4_avx2(q, y),
                 SimdLevel::Sse => manhattan_f64_batch4_sse(q, y),
                 SimdLevel::Scalar => manhattan_f64_batch4_scalar(q, y),
             }
@@ -4284,14 +4573,14 @@ impl SimdDistance for f64 {
                 SimdLevel::Avx512 => manhattan_f64_avx512(a, b),
                 SimdLevel::Avx2 => manhattan_f64_avx2(a, b),
                 SimdLevel::Sse => manhattan_f64_sse(a, b),
-                SimdLevel::Scalar => manhattan_f64_sse(a, b),
+                SimdLevel::Scalar => manhattan_f64_scalar(a, b),
             }
         }
 
         #[cfg(not(target_arch = "x86_64"))]
         match detect_simd_level() {
             SimdLevel::Sse => manhattan_f64_sse(a, b),
-            _ => manhattan_f64_sse(a, b),
+            _ => manhattan_f64_scalar(a, b),
         }
     }
 
@@ -6672,7 +6961,6 @@ where
     T::calculate_l2_norm(vec)
 }
 
-
 /// Compute the L1 norm of a slice
 ///
 /// ### Params
@@ -7511,107 +7799,91 @@ mod tests {
         }
     }
 
-    /// The batch-4 kernels must agree with the single-row kernels they replace.
+    /// Deterministic values spread over six decades with mixed signs, so any
+    /// change in summation order or fusing shows up in the low bits.
     ///
-    /// Dimensions deliberately straddle the lane widths (2, 4 and 8) so the
-    /// vector body, the remainder loop and the empty-body case are all
-    /// exercised. A transposed row pointer inside a batch kernel is invisible
-    /// any other way: the result is still plausible, just attached to the wrong
-    /// candidate.
+    /// ### Params
+    ///
+    /// * `n` - Number of values
+    /// * `seed` - Stream seed
+    ///
+    /// ### Returns
+    ///
+    /// `n` values as f64.
+    fn mixed_magnitudes(n: usize, seed: u64) -> Vec<f64> {
+        let mut s = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let mant = ((s >> 11) as f64) / ((1u64 << 53) as f64) + 0.1;
+                let exp = ((s >> 3) % 7) as i32 - 3;
+                let sign = if s & 1 == 0 { 1.0 } else { -1.0 };
+                sign * mant * 10f64.powi(exp)
+            })
+            .collect()
+    }
+
+    /// Single-pair and batch-4 kernels must agree to the bit at whatever SIMD
+    /// level this process resolved, so a pair scores the same through either
+    /// entry point.
     #[test]
-    fn test_batch4_agrees_with_single_kernels() {
-        for dim in [1usize, 2, 3, 4, 7, 8, 15, 16, 32, 33, 128] {
-            let q32: Vec<f32> = (0..dim).map(|i| (i as f32) * 0.37 - 1.5).collect();
-            let rows32: Vec<Vec<f32>> = (0..4)
-                .map(|r| {
-                    (0..dim)
-                        .map(|i| ((i * 7 + r * 13) % 11) as f32 * 0.29 - 1.1)
-                        .collect()
-                })
+    fn test_batch4_bit_identical_to_single_kernels() {
+        for dim in 1usize..=70 {
+            let q = mixed_magnitudes(dim, dim as u64);
+            let rows: Vec<Vec<f64>> = (0..4)
+                .map(|r| mixed_magnitudes(dim, 1000 + 4 * dim as u64 + r))
                 .collect();
-            let y32 = [
-                rows32[0].as_slice(),
-                rows32[1].as_slice(),
-                rows32[2].as_slice(),
-                rows32[3].as_slice(),
-            ];
 
-            let got = f32::euclidean_simd_batch_4(&q32, y32);
-            let got_dot = f32::dot_simd_batch_4(&q32, y32);
-            let got_l1 = f32::manhattan_simd_batch_4(&q32, y32);
-            // `epsilon` alone leaves `max_relative` at f32::EPSILON, which is
-            // about one ulp: too tight for two different summation orders over
-            // the same data. At a dot product of ~1000 an f32 ulp is already
-            // 6e-5, so the absolute bound was under two of them, and the x86
-            // 8-wide path and the aarch64 4-wide path disagree by more than
-            // that while both being correct. A real kernel bug is orders of
-            // magnitude larger than 1e-5 relative.
-            for k in 0..4 {
-                assert_relative_eq!(
-                    got[k],
-                    f32::euclidean_simd(&q32, y32[k]),
-                    epsilon = 1e-4,
-                    max_relative = 1e-5
-                );
-                assert_relative_eq!(
-                    got_dot[k],
-                    f32::dot_simd(&q32, y32[k]),
-                    epsilon = 1e-4,
-                    max_relative = 1e-5
-                );
-                assert_relative_eq!(
-                    got_l1[k],
-                    f32::manhattan_simd(&q32, y32[k]),
-                    epsilon = 1e-4,
-                    max_relative = 1e-5
-                );
-            }
-
-            let q64: Vec<f64> = q32.iter().map(|&x| x as f64).collect();
-            let rows64: Vec<Vec<f64>> = rows32
+            let q32: Vec<f32> = q.iter().map(|&x| x as f32).collect();
+            let r32: Vec<Vec<f32>> = rows
                 .iter()
-                .map(|r| r.iter().map(|&x| x as f64).collect())
+                .map(|r| r.iter().map(|&x| x as f32).collect())
                 .collect();
-            let y64 = [
-                rows64[0].as_slice(),
-                rows64[1].as_slice(),
-                rows64[2].as_slice(),
-                rows64[3].as_slice(),
+            let y32 = [&r32[0][..], &r32[1][..], &r32[2][..], &r32[3][..]];
+            let y64 = [&rows[0][..], &rows[1][..], &rows[2][..], &rows[3][..]];
+
+            let b32 = [
+                f32::euclidean_simd_batch_4(&q32, y32),
+                f32::dot_simd_batch_4(&q32, y32),
+                f32::manhattan_simd_batch_4(&q32, y32),
+            ];
+            let b64 = [
+                f64::euclidean_simd_batch_4(&q, y64),
+                f64::dot_simd_batch_4(&q, y64),
+                f64::manhattan_simd_batch_4(&q, y64),
             ];
 
-            let got = f64::euclidean_simd_batch_4(&q64, y64);
-            let got_dot = f64::dot_simd_batch_4(&q64, y64);
-            let got_l1 = f64::manhattan_simd_batch_4(&q64, y64);
-            // Same reasoning as the f32 block, and it bites harder here. Both
-            // kernels fuse their multiply and add, so each rounds once instead
-            // of twice, and the two summation orders no longer agree to the
-            // bit: the single-row kernel carries four accumulators over 16-wide
-            // blocks, the batch kernel one per row over 4-wide steps. At a
-            // squared distance of ~8e4 an f64 ulp is 1.5e-11, so `epsilon`
-            // alone demanded better than bit-equality and `max_relative`
-            // defaulted to about one ulp. Summation-order spread grows like
-            // `sqrt(dim) * f64::EPSILON`, ~3e-15 relative at these lengths;
-            // 1e-12 leaves headroom for that and is still far tighter than any
-            // real kernel bug, which moves the value by a relative 1e-3 or more.
             for k in 0..4 {
-                assert_relative_eq!(
-                    got[k],
-                    f64::euclidean_simd(&q64, y64[k]),
-                    epsilon = 1e-9,
-                    max_relative = 1e-12
-                );
-                assert_relative_eq!(
-                    got_dot[k],
-                    f64::dot_simd(&q64, y64[k]),
-                    epsilon = 1e-9,
-                    max_relative = 1e-12
-                );
-                assert_relative_eq!(
-                    got_l1[k],
-                    f64::manhattan_simd(&q64, y64[k]),
-                    epsilon = 1e-9,
-                    max_relative = 1e-12
-                );
+                let s32 = [
+                    f32::euclidean_simd(&q32, y32[k]),
+                    f32::dot_simd(&q32, y32[k]),
+                    f32::manhattan_simd(&q32, y32[k]),
+                ];
+                let s64 = [
+                    f64::euclidean_simd(&q, y64[k]),
+                    f64::dot_simd(&q, y64[k]),
+                    f64::manhattan_simd(&q, y64[k]),
+                ];
+                for (m, name) in ["euclidean", "dot", "manhattan"].iter().enumerate() {
+                    assert_eq!(
+                        b32[m][k].to_bits(),
+                        s32[m].to_bits(),
+                        "f32 {name} dim {dim} row {k}: {} vs {}",
+                        b32[m][k],
+                        s32[m]
+                    );
+                    assert_eq!(
+                        b64[m][k].to_bits(),
+                        s64[m].to_bits(),
+                        "f64 {name} dim {dim} row {k}: {} vs {}",
+                        b64[m][k],
+                        s64[m]
+                    );
+                }
             }
         }
     }
