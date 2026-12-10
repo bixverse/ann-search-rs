@@ -13,8 +13,11 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 - The `binary` feature is gone: `quantised` now covers the binary indices.
 - `NsgIndex::build_from_gpu_knn()` is now `KnnGraphGpu::build_nsg()`;
   `build_nsg_from_gpu_knn()` is unchanged.
-- `VectorDistanceAdc` moved to `ann-search-quantised` and
-  `compute_norm_row()` to `utils`. Both are still in the prelude.
+- `utils::dist::VectorDistanceAdc` moved to
+  `quantised::pq_search::VectorDistanceAdc`, and `utils::knn_partition` to
+  `cpu::knn_partition`. `compute_norm_row()` moved to `utils`.
+  `VectorDistanceAdc` and `compute_norm_row()` are still in the prelude.
+- Every sub-crate has its own `accelerate` (default) and `ndarray` feature.
 - `AnnSearchErrors` variants no longer depend on features, except the two
   cubecl ones under `gpu`.
 - The batch-4 distance kernels now match the single-pair kernels to the bit

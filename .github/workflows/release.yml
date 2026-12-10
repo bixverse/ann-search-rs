@@ -19,4 +19,6 @@ jobs:
       # the crate's `v*` tag wins whenever it publishes after `py-v*`, and the
       # Python docs advertise a crate version.
       python-owns-latest: true
+      # The first workspace release registers seven new crate names at once.
+      rate-limit-max-wait-minutes: 15
     secrets: inherit
