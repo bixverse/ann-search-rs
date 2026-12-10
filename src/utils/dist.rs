@@ -4702,12 +4702,11 @@ where
         out: &mut Vec<T>,
     ) {
         out.clear();
-        let mut chunks = ids.chunks_exact(4);
-        for c in &mut chunks {
-            let four = [c[0], c[1], c[2], c[3]];
+        let (quads, rem) = ids.as_chunks::<4>();
+        for &four in quads {
             out.extend(self.query_distances_4_gathered(query, four, query_norm, metric));
         }
-        for &id in chunks.remainder() {
+        for &id in rem {
             out.push(match metric {
                 Dist::SquaredEuclidean => self.euclidean_distance_to_query(id, query),
                 Dist::Cosine => self.cosine_distance_to_query(id, query, query_norm),

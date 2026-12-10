@@ -15,8 +15,8 @@ use std::sync::Mutex;
 use cubecl::MemoryScope;
 
 use crate::gpu::*;
-use crate::utils::rp_forest::{flatten_router, ForestRouter};
 use crate::prelude::*;
+use crate::utils::rp_forest::{flatten_router, ForestRouter};
 
 ///////////
 // Const //
@@ -866,7 +866,16 @@ fn plane_merge_flagged<F: Float>(
     sync_cube();
     let mut r = 0u32;
     while r < cnt {
-        plane_beam_insert::<F>(bd, bi, bx, s_md[r as usize], s_mi[r as usize], lane, bpl, bw);
+        plane_beam_insert::<F>(
+            bd,
+            bi,
+            bx,
+            s_md[r as usize],
+            s_mi[r as usize],
+            lane,
+            bpl,
+            bw,
+        );
         r += 1u32;
     }
     sync_cube();
@@ -1246,8 +1255,7 @@ pub fn cagra_beam_search_plane<F: Float, S: Float, N: Size>(
                 ok = 1u32;
             }
             plane_merge_flagged::<F>(
-                &mut bd, &mut bi, &mut bx, &mut s_md, &mut s_mi, ok, d, sid, lane, bpl,
-                beam_width,
+                &mut bd, &mut bi, &mut bx, &mut s_md, &mut s_mi, ok, d, sid, lane, bpl, beam_width,
             );
             sc0 += npp;
         }
@@ -1334,6 +1342,7 @@ pub fn cagra_beam_search_plane<F: Float, S: Float, N: Size>(
         out_dists[out_base + s as usize] = f_max;
         s += 32u32;
     }
+    #[allow(clippy::collapsible_if)]
     if comptime!(occ_words > 1) {
         if lane == 0u32 && occ[0usize] == sentinel {
             out_dists[out_base] = f_max;
@@ -1397,7 +1406,10 @@ pub(crate) fn resolve_half_rows<T: CubeclFloat>(
     if choice.is_none() {
         let extra = (n * dim_padded * size_of::<half::f16>()) as f64;
         if let Some(budget) = client.properties().memory.max_memory() {
-            let held = client.memory_report(MemoryScope::Device).usage().bytes_reserved;
+            let held = client
+                .memory_report(MemoryScope::Device)
+                .usage()
+                .bytes_reserved;
             if held as f64 + extra > HALF_BUDGET_FRACTION * budget as f64 {
                 return Ok(None);
             }
@@ -1408,7 +1420,11 @@ pub(crate) fn resolve_half_rows<T: CubeclFloat>(
         .supports_type(cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F16));
     let rows = if f16_ok { rows() } else { Vec::new() };
     let max = half::f16::MAX.to_f32();
-    if !f16_ok || !rows.iter().all(|x| x.to_f32().is_some_and(|v| v.abs() <= max)) {
+    if !f16_ok
+        || !rows
+            .iter()
+            .all(|x| x.to_f32().is_some_and(|v| v.abs() <= max))
+    {
         if choice == Some(true) {
             println!(
                 "[WARNING] half_vectors: no fp16 on this device or a value exceeds its range; searching on f32"
@@ -1582,39 +1598,39 @@ where
         unsafe {
             macro_rules! launch_plane {
                 ($s:ty, $v:expr, $rr:expr) => {
-            cagra_beam_search_plane::launch_unchecked::<T, $s>(
-                client,
-                CubeCount::Static(cubes_x, cubes_y, 1),
-                CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
-                line,
-                $v,
-                vectors_gpu.clone().into_tensor_arg(),
-                graph_gpu.clone().into_tensor_arg(),
-                queries_gpu.into_tensor_arg(),
-                entry_gpu.into_tensor_arg(),
-                r.proj.clone().into_tensor_arg(),
-                r.med.clone().into_tensor_arg(),
-                r.offsets.clone().into_tensor_arg(),
-                r.ids.clone().into_tensor_arg(),
-                out_idx_gpu.clone().into_tensor_arg(),
-                out_dist_gpu.clone().into_tensor_arg(),
-                n as u32,
-                k_out as u32,
-                iters as u32,
-                k_graph,
-                use_cosine,
-                dim_vec,
-                width,
-                staging.hash_size,
-                n_entry,
-                expand,
-                lpn,
-                lpn.trailing_zeros() as usize,
-                occ_words.max(1),
-                r_trees,
-                r.depth,
-                $rr,
-            )
+                    cagra_beam_search_plane::launch_unchecked::<T, $s>(
+                        client,
+                        CubeCount::Static(cubes_x, cubes_y, 1),
+                        CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
+                        line,
+                        $v,
+                        vectors_gpu.clone().into_tensor_arg(),
+                        graph_gpu.clone().into_tensor_arg(),
+                        queries_gpu.into_tensor_arg(),
+                        entry_gpu.into_tensor_arg(),
+                        r.proj.clone().into_tensor_arg(),
+                        r.med.clone().into_tensor_arg(),
+                        r.offsets.clone().into_tensor_arg(),
+                        r.ids.clone().into_tensor_arg(),
+                        out_idx_gpu.clone().into_tensor_arg(),
+                        out_dist_gpu.clone().into_tensor_arg(),
+                        n as u32,
+                        k_out as u32,
+                        iters as u32,
+                        k_graph,
+                        use_cosine,
+                        dim_vec,
+                        width,
+                        staging.hash_size,
+                        n_entry,
+                        expand,
+                        lpn,
+                        lpn.trailing_zeros() as usize,
+                        occ_words.max(1),
+                        r_trees,
+                        r.depth,
+                        $rr,
+                    )
                 };
             }
             match vectors_half {
@@ -1628,29 +1644,29 @@ where
         }
     } else {
         unsafe {
-        cagra_beam_search::launch_unchecked::<T>(
-            client,
-            CubeCount::Static(cubes_x, cubes_y, 1),
-            CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
-            line,
-            vectors_gpu.clone().into_tensor_arg(),
-            graph_gpu.clone().into_tensor_arg(),
-            queries_gpu.into_tensor_arg(),
-            entry_gpu.into_tensor_arg(),
-            out_idx_gpu.clone().into_tensor_arg(),
-            out_dist_gpu.clone().into_tensor_arg(),
-            out_iters_gpu.clone().into_tensor_arg(),
-            n as u32,
-            k_out as u32,
-            k_graph,
-            use_cosine,
-            dim_vec,
-            width,
-            staging.hash_size,
-            iters,
-            n_entry,
-            expand,
-        );
+            cagra_beam_search::launch_unchecked::<T>(
+                client,
+                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
+                line,
+                vectors_gpu.clone().into_tensor_arg(),
+                graph_gpu.clone().into_tensor_arg(),
+                queries_gpu.into_tensor_arg(),
+                entry_gpu.into_tensor_arg(),
+                out_idx_gpu.clone().into_tensor_arg(),
+                out_dist_gpu.clone().into_tensor_arg(),
+                out_iters_gpu.clone().into_tensor_arg(),
+                n as u32,
+                k_out as u32,
+                k_graph,
+                use_cosine,
+                dim_vec,
+                width,
+                staging.hash_size,
+                iters,
+                n_entry,
+                expand,
+            );
         }
     }
 
@@ -1719,9 +1735,9 @@ mod plan_tests {
                     for deg in [8usize, 32, 64] {
                         for bw in [16usize, 64, 256] {
                             for expand in [1usize, 3, 4] {
-                                let Ok(st) =
-                                    plan_beam_search_staging(dim, deg, bw, expand, 2048, eb, &limits)
-                                else {
+                                let Ok(st) = plan_beam_search_staging(
+                                    dim, deg, bw, expand, 2048, eb, &limits,
+                                ) else {
                                     continue;
                                 };
                                 let plane =
