@@ -5,7 +5,7 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
 ## 0.15.0
 
-### Breaking
+**Breaking**
 
 - The `binary` feature is gone: `quantised` covers the binary indices.
 - `NsgIndex::build_from_gpu_knn()` is now `KnnGraphGpu::build_nsg()`.
@@ -14,7 +14,7 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 - `AnnSearchErrors` variants no longer depend on features, bar the cubecl ones.
 - `gpu_forest_init()` takes the device limits as an argument.
 
-### Features
+**Features**
 
 - Split into a workspace of sub-crates; `ann-search-rs` re-exports them under
   the old paths. Results unchanged at the same seed.
@@ -24,7 +24,7 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
   differ slightly at the same seed.
 - AVX-512 gets its own batch-4 distance kernels.
 
-### Changes
+**Changes**
 
 - Batch-4 distance kernels match the single-pair ones to the bit; results can
   differ by ulps at the same seed.
