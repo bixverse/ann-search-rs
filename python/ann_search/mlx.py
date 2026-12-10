@@ -404,6 +404,9 @@ def knn_graph_nndescent_mlx(
     delta: float | None = None,
     rho: float | None = None,
     refine_knn: int | None = None,
+    n_clusters: int | None = None,
+    sample_frac: float | None = None,
+    n_assign: int | None = None,
     seed: int = 42,
     verbose: int = 0,
 ) -> tuple[np.ndarray, np.ndarray] | np.ndarray:
@@ -411,7 +414,10 @@ def knn_graph_nndescent_mlx(
 
     The graph-only counterpart of `CagraMlxIndex`: no CAGRA prune, and
     nothing is kept on the device, so unlike the estimators there is no
-    thread to stay on afterwards.
+    thread to stay on afterwards. A dataset too large for one MLX buffer is
+    split into overlapping k-means clusters, each descended on its own and
+    merged on the host; below that limit the build runs in one piece and the
+    three cluster knobs do nothing.
 
     Args:
         X: Samples by features. Cast to float32.
@@ -428,6 +434,12 @@ def knn_graph_nndescent_mlx(
         delta: Convergence threshold. ``None`` defaults to 0.001.
         rho: Local-join sampling rate. ``None`` defaults to 1.0, no sampling.
         refine_knn: Two-hop refinement sweeps. ``None`` defaults to 0.
+        n_clusters: Clusters for the split build. ``None`` plans the count
+            from the device's largest buffer.
+        sample_frac: Fraction of the data the cluster centroids train on.
+            ``None`` defaults to 0.1.
+        n_assign: Clusters each point joins. ``None`` defaults to 2; 1
+            removes the overlap.
         seed: Fixes the seed graph and the sampling.
         verbose: ``0`` quiet, ``1`` normal, ``2`` detailed. Prints to the
             process stdout, not ``sys.stdout``.
@@ -449,6 +461,9 @@ def knn_graph_nndescent_mlx(
         delta=delta,
         rho=rho,
         refine_knn=refine_knn,
+        n_clusters=n_clusters,
+        sample_frac=sample_frac,
+        n_assign=n_assign,
         seed=seed,
         verbose=verbose,
     )

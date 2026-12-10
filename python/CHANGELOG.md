@@ -10,6 +10,13 @@ Requires `ann-search-rs` 0.14.1
 - GPU NN-Descent on wgpu (`knn_graph_nndescent_gpu()`, the `CagraGpuIndex`
   build) builds past ~8.4M points instead of failing on the 4 GiB buffer
   limit, from `ann-search-rs` 0.14.1. Unchanged below that.
+- `knn_graph_nndescent_mlx()` splits a dataset too large for one MLX buffer
+  into overlapping k-means clusters, and gains the `n_clusters`,
+  `sample_frac` and `n_assign` knobs of `knn_graph_nndescent_gpu()`.
+  Unchanged below the limit.
+- IVF-family indices with up to 200 centroids give different results at the
+  same seed, from the k-means|| change in `ann-search-rs`
+  0.14.1.
 
 ## 0.8.0
 

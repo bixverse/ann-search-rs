@@ -66,6 +66,14 @@ def test_self_only_row_is_rejected(build, floor, clustered):
         build(clustered, 1)
 
 
+@pytest.mark.parametrize(("build", "floor"), BUILDERS[1:])
+def test_forced_cluster_split(build, floor, clustered, truth):
+    dist, ind = build(clustered, 10, n_clusters=3)
+    assert ind.shape == dist.shape == (len(clustered), 10)
+    assert (ind[:, 0] == np.arange(len(clustered))).all()
+    assert recall(ind, truth) >= floor
+
+
 def test_cpu_keeps_float64(clustered):
     dist, _ = ann.knn_graph_nndescent(clustered.astype(np.float64), 5)
     assert dist.dtype == np.float64
