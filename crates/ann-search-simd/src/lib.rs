@@ -2,6 +2,7 @@
 //! the different indices) for all types of architectures.
 
 #![allow(dead_code)]
+#![allow(clippy::needless_range_loop)]
 
 use num_traits::Float;
 use std::fmt::Display;
