@@ -438,18 +438,18 @@ speed-up. The timings only mean something once the fill count is at 100%.
 <summary><b>Clustered GPU NN-Descent (250k samples; 32 dimensions)</b>:</summary>
 </br>
 <pre><code>
-ann-search-rs 0.14.0 (commit v0.14.0-3-g3c737f8), run on 2026-12-05
+ann-search-rs 0.14.1 (commit v0.14.0-21-g8b63357-dirty), run on 2026-12-10
 ===================================================================================================================
 Benchmark: 250k samples, 32D, k=15 (clustered vs unbatched GPU NN-Descent)
 ===================================================================================================================
 Method                             Clusters     Build (ms)     Recall@k                       Filled   Fill (%)
 -------------------------------------------------------------------------------------------------------------------
-NNDescent-GPU (unbatched)                 -         667.99       0.9957        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=1)            1         493.43       0.9956        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=2)            2        1091.91       0.9995        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=4)            4        1058.94       0.9994        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=8)            8        1066.11       0.9994        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=16)          16        1174.35       0.9993        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (unbatched)                 -         802.09       0.9957        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=1)            1         475.04       0.9957        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=2)            2        1133.28       0.9995        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=4)            4        1039.41       0.9993        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=8)            8        1084.12       0.9994        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=16)          16        1273.83       0.9993        3_750_000 / 3_750_000     100.00
 -------------------------------------------------------------------------------------------------------------------
 </code></pre>
 </details>
@@ -460,18 +460,18 @@ NNDescent-GPU (clustered, c=16)          16        1174.35       0.9993        3
 <summary><b>Clustered GPU NN-Descent (250k samples; 64 dimensions)</b>:</summary>
 </br>
 <pre><code>
-ann-search-rs 0.14.0 (commit v0.14.0-3-g3c737f8), run on 2026-12-05
+ann-search-rs 0.14.1 (commit v0.14.0-21-g8b63357-dirty), run on 2026-12-10
 ===================================================================================================================
 Benchmark: 250k samples, 64D, k=15 (clustered vs unbatched GPU NN-Descent)
 ===================================================================================================================
 Method                             Clusters     Build (ms)     Recall@k                       Filled   Fill (%)
 -------------------------------------------------------------------------------------------------------------------
-NNDescent-GPU (unbatched)                 -         995.72       0.9955        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=1)            1         815.33       0.9955        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=2)            2        1598.08       0.9995        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=4)            4        1607.93       0.9994        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=8)            8        1680.67       0.9994        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=16)          16        1788.14       0.9993        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (unbatched)                 -        1076.31       0.9955        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=1)            1         791.02       0.9955        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=2)            2        1606.41       0.9995        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=4)            4        1565.04       0.9993        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=8)            8        1604.75       0.9993        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=16)          16        1695.83       0.9993        3_750_000 / 3_750_000     100.00
 -------------------------------------------------------------------------------------------------------------------
 </code></pre>
 </details>
@@ -482,18 +482,18 @@ NNDescent-GPU (clustered, c=16)          16        1788.14       0.9993        3
 <summary><b>Clustered GPU NN-Descent (500k samples; 32 dimensions)</b>:</summary>
 </br>
 <pre><code>
-ann-search-rs 0.14.0 (commit v0.14.0-3-g3c737f8), run on 2026-12-05
+ann-search-rs 0.14.1 (commit v0.14.0-21-g8b63357-dirty), run on 2026-12-10
 ===================================================================================================================
 Benchmark: 500k samples, 32D, k=15 (clustered vs unbatched GPU NN-Descent)
 ===================================================================================================================
 Method                             Clusters     Build (ms)     Recall@k                       Filled   Fill (%)
 -------------------------------------------------------------------------------------------------------------------
-NNDescent-GPU (unbatched)                 -        1242.78       0.9932        7_500_000 / 7_500_000     100.00
-NNDescent-GPU (clustered, c=1)            1        1044.12       0.9931        7_500_000 / 7_500_000     100.00
-NNDescent-GPU (clustered, c=2)            2        2070.44       0.9991        7_500_000 / 7_500_000     100.00
-NNDescent-GPU (clustered, c=4)            4        2149.91       0.9988        7_500_000 / 7_500_000     100.00
-NNDescent-GPU (clustered, c=8)            8        2076.84       0.9989        7_500_000 / 7_500_000     100.00
-NNDescent-GPU (clustered, c=16)          16        2128.06       0.9989        7_500_000 / 7_500_000     100.00
+NNDescent-GPU (unbatched)                 -        1243.98       0.9932        7_500_000 / 7_500_000     100.00
+NNDescent-GPU (clustered, c=1)            1        1024.30       0.9931        7_500_000 / 7_500_000     100.00
+NNDescent-GPU (clustered, c=2)            2        2009.97       0.9991        7_500_000 / 7_500_000     100.00
+NNDescent-GPU (clustered, c=4)            4        2017.06       0.9989        7_500_000 / 7_500_000     100.00
+NNDescent-GPU (clustered, c=8)            8        2051.47       0.9990        7_500_000 / 7_500_000     100.00
+NNDescent-GPU (clustered, c=16)          16        2252.58       0.9988        7_500_000 / 7_500_000     100.00
 -------------------------------------------------------------------------------------------------------------------
 </code></pre>
 </details>
