@@ -5,45 +5,24 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
 ## 0.15.0
 
-- The crate is now a workspace: `ann-search-simd`, `ann-search-core`,
-  `ann-search-cpu`, `ann-search-quantised`, `ann-search-gpu`,
-  `ann-search-mlx` and `ann-search-synthetic`. `ann-search-rs` re-exports
-  them under the old module paths; depend on a sub-crate to pull in less.
-  Results unchanged at the same seed.
-- The `binary` feature is gone: `quantised` now covers the binary indices.
-- `NsgIndex::build_from_gpu_knn()` is now `KnnGraphGpu::build_nsg()`;
-  `build_nsg_from_gpu_knn()` is unchanged.
-- `VectorDistanceAdc` moved to `ann-search-quantised` and
-  `compute_norm_row()` to `utils`. Both are still in the prelude.
-- `AnnSearchErrors` variants no longer depend on features, except the two
-  cubecl ones under `gpu`.
-- The batch-4 distance kernels now match the single-pair kernels to the bit
-  on every platform; before, the same pair could score a few ulps apart
-  depending on the entry point. Results can differ by ulps at the same seed.
-- AVX-512 machines get their own batch-4 kernels instead of the AVX2 ones.
-
-### Folded in from the unreleased 0.14.1
-
-- New `build_clustered_knn_graph_mlx()` (experimental): clustered NN-Descent
-  on MLX for datasets past one device buffer. Falls through to
-  `build_knn_graph_mlx()` when the data fits.
-- GPU NN-Descent (`build_knn_graph_gpu()`, `build_knn_graph_nndescent_gpu()`,
-  the NN-Descent GPU index) builds past ~8.4M points on wgpu instead of failing
-  on the 4 GiB buffer limit. Unchanged below that.
-- The clustered GPU NN-Descent partitions with e-means instead of balanced
-  Lloyd, splits clusters that are too large, and caps each cluster's size, so
-  one cluster no longer takes almost every point. Results differ at the same
-  seed whenever the data is split.
-- A caller-supplied `n_clusters` on the clustered builds is not checked
-  against the device: the caller guarantees the clusters fit.
+- Split into a workspace of sub-crates; `ann-search-rs` re-exports them under
+  the old paths. Results unchanged at the same seed.
+- The `binary` feature is gone: `quantised` covers the binary indices.
+- `NsgIndex::build_from_gpu_knn()` is now `KnnGraphGpu::build_nsg()`.
+- `VectorDistanceAdc` moved to `ann-search-quantised`, `compute_norm_row()` to
+  `utils`; both still in the prelude.
+- `AnnSearchErrors` variants no longer depend on features, bar the cubecl ones.
 - `gpu_forest_init()` takes the device limits as an argument.
-- k-means|| initialisation (the default up to 200 centroids, CPU, wgpu and
-  MLX) weights its candidates by how many points they are nearest to before
-  picking the seeds. k-means and IVF-family indices with up to 200 centroids
-  give different results at the same seed.
-- MLX k-means (`k_means_clusters_mlx()`, the IVF MLX index) is much faster at
-  up to 64 centroids. Lloyd results are unchanged; e-means results can differ
-  slightly at the same seed.
+- Batch-4 distance kernels match the single-pair ones to the bit; results can
+  differ by ulps at the same seed. AVX-512 gets its own batch-4 kernels.
+- New `build_clustered_knn_graph_mlx()` (experimental).
+- GPU NN-Descent builds past ~8.4M points on wgpu. Unchanged below that.
+- Clustered GPU NN-Descent partitions with e-means and caps cluster size.
+  Results differ at the same seed when the data is split.
+- k-means|| seeding weights candidates by cluster size. k-means and IVF
+  indices with up to 200 centroids differ at the same seed.
+- MLX k-means is faster at up to 64 centroids. Lloyd unchanged; e-means can
+  differ slightly at the same seed.
 
 ## 0.14.0
 
