@@ -719,7 +719,7 @@ mod tests {
     /// * `metric` - Metric under test
     /// * `params` - Parameters under test
     fn check_inertia(metric: Dist, params: KMeansTrainingParams) {
-        let (n, dim, k) = (4_000, 16, 40);
+        let (n, dim, k) = (4_000, 16, 80);
         let data = blobs(n, dim, 25, 11);
         let s = Stream::default_gpu();
 
