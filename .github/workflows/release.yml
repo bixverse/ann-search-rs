@@ -12,9 +12,8 @@ permissions:
 
 jobs:
   release:
-    uses: bixverse/actions/.github/workflows/rust-release.yml@v1
+    uses: bixverse/actions/.github/workflows/rust-workspace-release.yml@v1
     with:
-      publish-args: '--features binary,gpu,ndarray,quantised,serialise'
       # The gh-pages site here is the Python docs, and mkdocs-material's header
       # widget shows GitHub's latest release with no tag filter. Without this
       # the crate's `v*` tag wins whenever it publishes after `py-v*`, and the

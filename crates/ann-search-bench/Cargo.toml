@@ -1,0 +1,264 @@
+[package]
+name = "ann-search-bench"
+description = "Gridsearch, benchmark and profiling drivers for ann-search-rs. Not published."
+publish = false
+# benches/ also holds bench and profiling examples; only the GPU kernel
+# benches below are real bench targets.
+autobenches = false
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[features]
+default = ["accelerate"]
+# Off for the published tables, which run on faer like non-macOS builds.
+accelerate = ["ann-search-rs/accelerate"]
+binary = ["quantised"]
+quantised = ["ann-search-rs/quantised"]
+gpu = ["ann-search-rs/gpu", "dep:cubecl", "dep:cubecl-utils-rs"]
+gpu-tests = ["gpu"]
+mlx = ["ann-search-rs/mlx"]
+synthetic = ["ann-search-rs/synthetic"]
+serialise = ["ann-search-rs/serialise"]
+
+[dependencies]
+ann-search-rs = { workspace = true, features = ["synthetic"] }
+clap.workspace = true
+cubecl = { workspace = true, optional = true }
+cubecl-utils-rs = { workspace = true, optional = true }
+faer.workspace = true
+half.workspace = true
+num-traits.workspace = true
+rand.workspace = true
+rand_distr.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+tempfile.workspace = true
+thousands.workspace = true
+
+################
+# Gridsearches #
+################
+
+[[example]]
+name = "gridsearch_gpu"
+required-features = ["gpu"]
+
+[[example]]
+name = "bench_mlx_annb"
+path = "benches/bench_mlx_annb.rs"
+required-features = ["gpu", "mlx"]
+
+[[example]]
+name = "bench_mlx_exhaustive"
+path = "benches/bench_mlx_exhaustive.rs"
+required-features = ["gpu", "mlx", "synthetic"]
+
+[[example]]
+name = "bench_mlx_ivf"
+path = "benches/bench_mlx_ivf.rs"
+required-features = ["gpu", "mlx", "synthetic"]
+
+[[example]]
+name = "make_synth_annb"
+path = "benches/make_synth_annb.rs"
+required-features = ["mlx", "synthetic"]
+
+[[example]]
+name = "bench_cagra_diag"
+path = "benches/bench_cagra_diag.rs"
+required-features = ["gpu", "mlx"]
+
+[[example]]
+name = "bench_mlx_cagra"
+path = "benches/bench_mlx_cagra.rs"
+required-features = ["gpu", "mlx", "synthetic"]
+
+[[example]]
+name = "bench_mlx_nndescent"
+path = "benches/bench_mlx_nndescent.rs"
+required-features = ["gpu", "mlx", "synthetic"]
+
+[[example]]
+name = "bench_mlx_nndescent_index"
+path = "benches/bench_mlx_nndescent_index.rs"
+required-features = ["gpu", "mlx", "synthetic"]
+
+[[example]]
+name = "gridsearch_cagra"
+required-features = ["gpu"]
+
+[[example]]
+name = "gridsearch_nsg_gpu"
+required-features = ["gpu"]
+
+[[example]]
+name = "gridsearch_clustered_nndescent"
+required-features = ["gpu"]
+
+[[example]]
+name = "gridsearch_sq8"
+required-features = ["quantised"]
+
+[[example]]
+name = "gridsearch_hnsw_quantised"
+required-features = ["quantised"]
+
+[[example]]
+name = "gridsearch_zoom_sq"
+required-features = ["quantised"]
+
+[[example]]
+name = "gridsearch_bf16"
+required-features = ["quantised"]
+
+[[example]]
+name = "gridsearch_opq"
+required-features = ["quantised"]
+
+[[example]]
+name = "gridsearch_pq"
+required-features = ["quantised"]
+
+[[example]]
+name = "bench_pq_codebooks"
+path = "benches/bench_pq_codebooks.rs"
+required-features = ["quantised"]
+
+[[example]]
+name = "gridsearch_soar_pq"
+required-features = ["quantised"]
+
+[[example]]
+name = "gridsearch_soar_opq"
+required-features = ["quantised"]
+
+[[example]]
+name = "gridsearch_binary"
+required-features = ["binary"]
+
+[[example]]
+name = "gridsearch_rabitq"
+required-features = ["binary"]
+
+[[example]]
+name = "gridsearch_store_encoding"
+required-features = ["binary"]
+
+[[example]]
+name = "bench_store_kernels"
+path = "benches/bench_store_kernels.rs"
+required-features = ["binary"]
+
+[[example]]
+name = "gridsearch_tq"
+required-features = ["binary"]
+
+[[example]]
+name = "profile_graph_rabitq"
+path = "benches/profile_graph_rabitq.rs"
+required-features = ["binary", "quantised"]
+
+[[example]]
+name = "gridsearch_rabitq_graphs"
+required-features = ["binary", "quantised"]
+
+[[example]]
+name = "gridsearch_saq"
+required-features = ["binary", "quantised"]
+
+#######################
+# Bench and profiling #
+#######################
+
+[[example]]
+name = "bench_dist_kernels"
+path = "benches/bench_dist_kernels.rs"
+
+[[example]]
+name = "bench_ivf_batch"
+path = "benches/bench_ivf_batch.rs"
+
+[[example]]
+name = "bench_kmeans_algos"
+path = "benches/bench_kmeans_algos.rs"
+
+[[example]]
+name = "profile_hnsw"
+path = "benches/profile_hnsw.rs"
+
+[[example]]
+name = "profile_kmeans"
+path = "benches/profile_kmeans.rs"
+
+[[example]]
+name = "profile_pipnn"
+path = "benches/profile_pipnn.rs"
+
+[[example]]
+name = "profile_vamana"
+path = "benches/profile_vamana.rs"
+
+[[example]]
+name = "profile_nnd_query"
+path = "benches/profile_nnd_query.rs"
+
+[[example]]
+name = "profile_pq_query"
+path = "benches/profile_pq_query.rs"
+required-features = ["quantised"]
+
+[[example]]
+name = "bench_saq"
+path = "benches/bench_saq.rs"
+required-features = ["binary"]
+
+[[example]]
+name = "profile_saq"
+path = "benches/profile_saq.rs"
+required-features = ["binary"]
+
+[[example]]
+name = "profile_zoom_sq"
+path = "benches/profile_zoom_sq.rs"
+required-features = ["quantised"]
+
+##################
+# Other examples #
+##################
+
+[[example]]
+name = "knn_comparison_gpu"
+required-features = ["gpu"]
+
+###########
+# Benches #
+###########
+
+[[bench]]
+name = "gpu_exhaustive_kernels"
+harness = false
+required-features = ["gpu"]
+
+[[bench]]
+name = "gpu_ivf_kernels"
+harness = false
+required-features = ["gpu"]
+
+[[bench]]
+name = "gpu_nndescent_kernels"
+harness = false
+required-features = ["gpu"]
+
+[[example]]
+name = "gridsearch_mlx"
+required-features = ["mlx"]
+
+[[example]]
+name = "gridsearch_cagra_mlx"
+required-features = ["mlx"]
+
+[[example]]
+name = "gridsearch_clustered_nndescent_mlx"
+required-features = ["mlx"]

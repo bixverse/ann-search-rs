@@ -1,0 +1,45 @@
+[package]
+name = "ann-search-quantised"
+description = "Compressed vector-search indices from ann-search-rs: BF16, SQ8, ZoomSQ8, PQ, OPQ, SOAR-PQ, binary, RaBitQ, SAQ, TurboQuant and the quantised graphs."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+## Save the indices to disk and load them back.
+serialise = [
+    "ann-search-core/serialise",
+    "ann-search-cpu/serialise",
+    "dep:serde",
+    "half/serde",
+]
+
+[dependencies]
+ann-search-core.workspace = true
+ann-search-cpu.workspace = true
+ann-search-simd = { workspace = true, features = ["bf16"] }
+bytemuck.workspace = true
+document-features.workspace = true
+faer.workspace = true
+faer-traits.workspace = true
+fixedbitset.workspace = true
+half.workspace = true
+memmap2.workspace = true
+num-traits.workspace = true
+rand.workspace = true
+rand_distr.workspace = true
+rayon.workspace = true
+serde = { workspace = true, optional = true }
+statrs.workspace = true
+thousands.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+tempfile.workspace = true
+
+[package.metadata.docs.rs]
+features = ["serialise"]

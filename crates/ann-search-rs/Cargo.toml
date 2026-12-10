@@ -1,0 +1,68 @@
+[package]
+name = "ann-search-rs"
+description = "Various vector search algorithms in Rust. Designed specifically for single cell & computational biology applications."
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Exposes `DEP_MLXC_AVAILABLE` to dependants' build scripts, see build.rs.
+links = "mlxc"
+
+[features]
+default = ["accelerate"]
+## Routes the GEMM through Apple Accelerate on macOS (no effect elsewhere), well
+# ahead of faer there. On by default; Accelerate ships with every macOS, so
+# there is nothing to install.
+accelerate = ["ann-search-core/accelerate"]
+## Quantised and binary indices: BF16, SQ8, ZoomSQ8, PQ, OPQ, SOAR-PQ/OPQ,
+## bitwise, RaBitQ, SAQ, TurboQuant and the quantised graphs, with the
+## optional memory-mapped vector store for re-ranking.
+quantised = ["dep:ann-search-quantised"]
+## GPU-accelerated indices via the CubeCL wgpu backend.
+gpu = ["dep:ann-search-gpu"]
+## Enables GPU integration tests (requires a GPU on the machine). For CI.
+gpu-tests = ["gpu", "ann-search-gpu/gpu-tests"]
+## Experimental, Apple Silicon only: MLX backend via mlx-c (exhaustive, IVF,
+## NN-Descent/CAGRA). Needs `brew install mlx-c` (or MLX_C_PREFIX pointing at
+## an install). Without the library the build warns and the MLX code is left
+## out; check `MLX_AVAILABLE`. f32 only.
+mlx = ["dep:ann-search-mlx"]
+## Enables saving indices to disk and loading them back in.
+serialise = [
+    "ann-search-core/serialise",
+    "ann-search-cpu/serialise",
+    "ann-search-quantised?/serialise",
+]
+## Accept `ndarray` 2-D arrays wherever a faer matrix is accepted.
+ndarray = ["ann-search-core/ndarray"]
+## Enables mimalloc as the global allocator.
+mimalloc = ["dep:mimalloc"]
+## Synthetic dataset generators with realistic single-cell structure, used by
+## the gridsearch examples and the published benchmark tables.
+synthetic = ["dep:ann-search-synthetic"]
+
+[dependencies]
+ann-search-core.workspace = true
+ann-search-cpu.workspace = true
+ann-search-gpu = { workspace = true, optional = true }
+ann-search-mlx = { workspace = true, optional = true }
+ann-search-quantised = { workspace = true, optional = true }
+ann-search-synthetic = { workspace = true, optional = true }
+document-features.workspace = true
+mimalloc = { workspace = true, optional = true }
+
+[dev-dependencies]
+approx.workspace = true
+cubecl.workspace = true
+cubecl-utils-rs.workspace = true
+faer.workspace = true
+ndarray.workspace = true
+rand.workspace = true
+tempfile.workspace = true
+
+[package.metadata.docs.rs]
+features = ["quantised", "mimalloc", "ndarray", "serialise", "synthetic"]

@@ -1,0 +1,30 @@
+[package]
+name = "ann-search-gpu"
+description = "GPU vector-search indices from ann-search-rs on CubeCL + wgpu (Metal, Vulkan, DX12): exhaustive, IVF, NN-Descent, CAGRA search, clustered NN-Descent and k-means."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+## Enables GPU integration tests (requires a GPU on the machine). For CI.
+gpu-tests = []
+
+[dependencies]
+ann-search-core = { workspace = true, features = ["gpu"] }
+ann-search-cpu.workspace = true
+cubecl.workspace = true
+cubecl-utils-rs.workspace = true
+document-features.workspace = true
+faer.workspace = true
+half.workspace = true
+num-traits.workspace = true
+rand.workspace = true
+rayon.workspace = true
+thousands.workspace = true
+
+[dev-dependencies]
+approx.workspace = true

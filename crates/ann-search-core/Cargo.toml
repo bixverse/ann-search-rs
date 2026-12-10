@@ -1,0 +1,50 @@
+[package]
+name = "ann-search-core"
+description = "Shared foundation of ann-search-rs: numeric traits, errors, input conversion, k-means, GEMM, heaps, graph helpers and the parallel query drivers."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["accelerate"]
+## Routes the GEMM through Apple Accelerate on macOS (no effect elsewhere).
+accelerate = []
+## Accept `ndarray` 2-D arrays wherever a faer matrix is accepted.
+ndarray = ["dep:ndarray"]
+## The `IndexIo` trait, `save_index` / `load_index` and serde on the shared
+## types.
+serialise = ["dep:serde", "dep:bincode", "ann-search-simd/serde"]
+## The cubecl error variants on `AnnSearchErrors`. Switched on by
+## `ann-search-gpu`.
+gpu = ["dep:cubecl", "dep:cubecl-utils-rs"]
+
+[dependencies]
+ann-search-simd.workspace = true
+bincode = { workspace = true, optional = true }
+cubecl = { workspace = true, optional = true }
+cubecl-utils-rs = { workspace = true, optional = true }
+document-features.workspace = true
+faer.workspace = true
+faer-traits.workspace = true
+fixedbitset.workspace = true
+ndarray = { workspace = true, optional = true }
+num-traits.workspace = true
+rand.workspace = true
+rand_distr.workspace = true
+rayon.workspace = true
+rdst.workspace = true
+rustc-hash.workspace = true
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+thousands.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+tempfile.workspace = true
+
+[package.metadata.docs.rs]
+features = ["ndarray", "serialise"]

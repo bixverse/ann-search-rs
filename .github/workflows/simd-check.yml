@@ -28,9 +28,9 @@ on:
     types: [ opened, synchronize, reopened, labeled ]
     branches: [ main ]
     paths:
-      - 'src/utils/dist.rs'
-      - 'src/binary/dist_binary.rs'
-      - 'src/binary/turboquant/**'
+      - 'crates/ann-search-simd/**'
+      - 'crates/ann-search-quantised/src/binary/dist_binary.rs'
+      - 'crates/ann-search-quantised/src/binary/turboquant/**'
       - '.github/workflows/simd-check.yml'
 
 concurrency:
@@ -50,16 +50,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # Deliberately without `binary`: `dist_binary.rs` and `turboquant/` were
-      # already emitting AVX2 and AVX-512 when `dist.rs` was not, so a build
-      # carrying them satisfies the assertion below no matter what `dist.rs`
-      # does. This feature set makes the guard load-bearing.
-      - name: Emit asm for the default build
-        run: cargo rustc --release --lib --features quantised -- --emit asm
+      # Only the SIMD crate: `dist_binary.rs` and `turboquant/` were already
+      # emitting AVX2 and AVX-512 when the distance kernels were not, so a build
+      # carrying them satisfies the assertion below no matter what the kernels
+      # do.
+      - name: Emit asm for the SIMD kernels
+        run: cargo rustc --release -p ann-search-simd --lib --features bf16 -- --emit asm
 
       - name: Count vector instructions
         run: |
-          asm=$(find target/release/deps -name 'ann_search_rs-*.s' | sort | tail -1)
+          asm=$(find target/release/deps -name 'ann_search_simd-*.s' | sort | tail -1)
           echo "asm: $asm"
           for insn in ymm zmm vfmadd popcnt xmm; do
             printf '%-8s %s\n' "$insn" "$(grep -c "$insn" "$asm" || true)"
@@ -98,19 +98,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release --example bench_dist_kernels
+        run: cargo build --release -p ann-search-bench --example bench_dist_kernels
 
       - name: Scalar
-        run: cargo run --release --example bench_dist_kernels
+        run: cargo run --release -p ann-search-bench --example bench_dist_kernels
         env:
           ANN_SEARCH_SIMD: scalar
 
       - name: SSE (128-bit, what the crate used to emit everywhere)
-        run: cargo run --release --example bench_dist_kernels
+        run: cargo run --release -p ann-search-bench --example bench_dist_kernels
         env:
           ANN_SEARCH_SIMD: sse
 
       - name: AVX2 (256-bit + FMA)
-        run: cargo run --release --example bench_dist_kernels
+        run: cargo run --release -p ann-search-bench --example bench_dist_kernels
         env:
           ANN_SEARCH_SIMD: avx2

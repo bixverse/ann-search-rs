@@ -5,9 +5,11 @@ Read by Claude Code (via `CLAUDE.md`), Codex and other agents that honour
 repo, and he often runs several agent sessions on it in parallel, so assume
 another session may be changing things.
 
-## Crate
+## Crates
 
-`ann-search-rs`: approximate nearest-neighbour / vector-search algorithms in Rust, focused on high in-memory performance for single-cell and computational-biology workloads. Library crate only, no binaries. Public API is a set of `build_*_index` / `query_*_index` / `query_*_self` free functions in `src/lib.rs` that thinly wrap the per-algorithm structs.
+`ann-search-rs`: approximate nearest-neighbour / vector-search algorithms in Rust, focused on high in-memory performance for single-cell and computational-biology workloads. A cargo workspace of library crates under `crates/`, one version for all (`[workspace.package]`), published together. Public API is a set of `build_*_index` / `query_*_index` / `query_*_self` free functions, one `api.rs` per family crate, that thinly wrap the per-algorithm structs. The meta crate `ann-search-rs` re-exports them all at its root and keeps the old module paths (`cpu`, `quantised`, `binary`, `gpu`, `mlx`, `utils`, `synthetic`).
+
+Dependency order: `ann-search-simd` <- `ann-search-core` <- `ann-search-cpu` <- `ann-search-quantised`, `ann-search-gpu`, `ann-search-mlx` <- `ann-search-rs`. `ann-search-synthetic` stands alone. `ann-search-bench` (unpublished, not a default member) holds every example and bench driver.
 
 ## Commands
 
@@ -15,67 +17,68 @@ Feature-gated modules matter. Most work requires enabling the right flag.
 
 Two rules that agents keep breaking:
 
-- **Always pass `--lib --tests` to `cargo test`.** A bare `cargo test` also
-  builds every example and bench driver, each a separate fat-LTO link, and
-  sits there for 15+ minutes before a single test runs. Build a named
-  `--example` only when you need that binary. Cap parallel builds with
-  `CARGO_BUILD_JOBS` when other sessions share the machine.
+- **Always pass `--lib --tests` to `cargo test`.** The examples live in
+  `ann-search-bench`, which is not a default member, but `--lib --tests` also
+  skips the doc tests of every crate. Build a named `--example` only when you
+  need that binary. Cap parallel builds with `CARGO_BUILD_JOBS` when other
+  sessions share the machine.
 - **Never run a bare `cargo fmt`.** The repo is not fmt-clean, so it reformats
   files you never touched. Format only your own files:
   `rustfmt --edition 2021 <files>`.
 
 ```bash
-# Default (CPU-only) build & tests
+# Default build & tests (every library crate; gpu and mlx members included)
 cargo build --release
 cargo test  --release --lib --tests
 
-# Full test suite matching CI (macOS/Linux)
-cargo test --release --lib --tests --features binary,quantised,gpu,ndarray,serialise
+# Full test suite (root --features applies to every member that has the feature)
+cargo test --release --lib --tests --features quantised,ndarray,serialise
+
+# One crate on its own, at its own features (what CI runs, see test.yml)
+cargo test --release --lib --tests -p ann-search-quantised --features serialise
 
 # GPU integration tests (needs a working GPU + wgpu backend)
-cargo test --release --lib --tests --features binary,gpu,gpu-tests,ndarray,quantised,serialise
+cargo test --release --lib --tests -p ann-search-gpu --features gpu-tests
 
 # Single test
-cargo test --release --lib --features quantised -- ivf_pq::tests::name_of_test --exact --nocapture
+cargo test --release --lib -p ann-search-quantised -- ivf_pq::tests::name_of_test --exact --nocapture
 
 # Gridsearch examples (one per algorithm; feature-gated ones need the flag)
 # CPU:       annoy, balltree, hnsw, ivf, kd_forest, kmknn, lsh, nndescent, nsg,
 #            pipnn, rnn_descent, soar, vamana
-# quantised: bf16, sq8, pq, opq, soar_pq, soar_opq, hnsw_quantised, zoom_sq
-# binary:    binary, rabitq, tq, store_encoding (rabitq_graphs and saq also
-#            need quantised)
+# quantised: bf16, sq8, pq, opq, soar_pq, soar_opq, hnsw_quantised, zoom_sq,
+#            binary, rabitq, tq, store_encoding, rabitq_graphs, saq
+#            (`binary` is a bench-crate alias for `quantised`)
 # gpu:       gpu, cagra, nsg_gpu, clustered_nndescent (plus the
 #            knn_comparison_gpu example)
 # mlx:       mlx, cagra_mlx, clustered_nndescent_mlx
-cargo run --example gridsearch_hnsw   --release
-cargo run --example gridsearch_ivf    --release -- --n-samples 500000 --dim 128 --distance cosine
-cargo run --example gridsearch_pq     --release --features quantised
-cargo run --example gridsearch_gpu    --release --features gpu
-cargo run --example gridsearch_rabitq --release --features binary
+cargo run -p ann-search-bench --example gridsearch_hnsw   --release
+cargo run -p ann-search-bench --example gridsearch_ivf    --release -- --n-samples 500000 --dim 128 --distance cosine
+cargo run -p ann-search-bench --example gridsearch_pq     --release --features quantised
+cargo run -p ann-search-bench --example gridsearch_gpu    --release --features gpu
 
-# Bench and profiling drivers: benches/bench_*.rs and benches/profile_*.rs.
+# Bench and profiling drivers: crates/ann-search-bench/benches/{bench,profile}_*.rs.
 # They are [[example]] targets, so run them with --example, not cargo bench.
-cargo run --example profile_hnsw     --release
-cargo run --example bench_pq_codebooks --release --features quantised
-cargo run --example profile_pq_query  --release --features quantised
+cargo run -p ann-search-bench --example profile_hnsw       --release
+cargo run -p ann-search-bench --example bench_pq_codebooks --release --features quantised
 
 # CPU distance-kernel microbench. One forced SIMD level per run: the level is
 # process-wide and resolved on first use, so it cannot be switched mid-run.
-ANN_SEARCH_SIMD=scalar cargo run --example bench_dist_kernels --release
-ANN_SEARCH_SIMD=sse    cargo run --example bench_dist_kernels --release
-ANN_SEARCH_SIMD=avx2   cargo run --example bench_dist_kernels --release
+ANN_SEARCH_SIMD=scalar cargo run -p ann-search-bench --example bench_dist_kernels --release
+ANN_SEARCH_SIMD=sse    cargo run -p ann-search-bench --example bench_dist_kernels --release
+ANN_SEARCH_SIMD=avx2   cargo run -p ann-search-bench --example bench_dist_kernels --release
 
 # GPU kernel microbenches (CubeCL Benchmark harness, not criterion)
-cargo bench --bench gpu_ivf_kernels        --features gpu
-cargo bench --bench gpu_exhaustive_kernels --features gpu
-cargo bench --bench gpu_nndescent_kernels --features gpu
+cargo bench -p ann-search-bench --bench gpu_ivf_kernels        --features gpu
+cargo bench -p ann-search-bench --bench gpu_exhaustive_kernels --features gpu
+cargo bench -p ann-search-bench --bench gpu_nndescent_kernels  --features gpu
 
 # Per-kernel GPU profile (no code changes needed; filter the WGSL dumps out)
 CUBECL_DEBUG_OPTION=profile-medium CUBECL_DEBUG_LOG=stdout \
-  cargo bench --bench gpu_exhaustive_kernels --features gpu 2>&1 | grep -v wgsl
+  cargo bench -p ann-search-bench --bench gpu_exhaustive_kernels --features gpu 2>&1 | grep -v wgsl
 
-# Docs (docs.rs config enables binary + quantised + mimalloc + ndarray + serialise)
-cargo doc --features binary,quantised,mimalloc,ndarray,serialise --no-deps --open
+# Docs for the meta crate
+cargo doc -p ann-search-rs --features quantised,mimalloc,ndarray,serialise --no-deps --open
 ```
 
 The profiler emits one `| 15.675584ms | KernelName | WgpuRuntime |` line per launch;
@@ -86,73 +89,79 @@ disagree, sometimes sharply. Use the profiler to attribute cost and ablation onl
 "what is the ceiling if this disappears entirely". Profile before optimising: reasoning
 about memory traffic on paper has a poor track record here.
 
-Release profile in `Cargo.toml` sets `lto = true` and `codegen-units = 1`. Release builds are slow, but this is intentional. Do not weaken it for iteration without asking.
+Release profile in the root `Cargo.toml` sets `lto = true` and `codegen-units = 1`. Release builds are slow, but this is intentional. Do not weaken it for iteration without asking.
 
 ## Features
 
-- `quantised`: BF16 / SQ8 / PQ / OPQ. Pulls in `half`.
-- `binary`: bitwise / RaBitQ / TurboQuant, optional on-disk vector store for re-ranking. Pulls in `memmap2`, `bytemuck`, `statrs`. (`tempfile` is a dev-dependency only, used by tests and examples.)
-- `gpu`: CubeCL + wgpu backend (Metal / Vulkan / DX12). Pulls in `cubecl`, `cubecl-utils-rs` and `half` (the GPU k-means can hold its data buffer at fp16).
-- `gpu-tests`: enables tests that require a real GPU. CI-only, combined with `gpu`.
-- `serialise`: save indices to disk and load them back (`IndexIo`, `save_index` / `load_index`). Pulls in `serde`, `bincode`, and `half?/serde`. Covers the CPU, quantised and binary indices; GPU indices are not covered.
-- `ndarray`: accept `ndarray` 2-D arrays as input alongside faer matrices. Pulls in `ndarray` (range dep, `>=0.16, <0.18`). This makes `ndarray` a *public* dependency, which is why it is off by default: a downstream on a different major gets two incompatible `ArrayView2` types. The `(&[T], n, dim)` input works on any version without the feature.
-- `mimalloc`: swaps in `mimalloc` as the global allocator.
-- `accelerate` (default): routes dense GEMM through Apple Accelerate on macOS, no effect elsewhere.
-- `mlx`: experimental, Apple Silicon only. MLX backend via mlx-c (exhaustive, IVF, NN-Descent/CAGRA, clustered NN-Descent), f32 only. Without mlx-c the build warns and leaves `src/mlx/` out; `MLX_AVAILABLE` and `cfg(mlx_available)` say which.
-- `synthetic`: dataset generators (`src/synthetic/`) behind the gridsearch examples and benchmark tables.
+Features of the meta crate `ann-search-rs`. Each switches on a sub-crate or the matching feature underneath.
 
-Every code path under `src/quantised/`, `src/binary/`, `src/gpu/`, `src/mlx/`, `src/serialise/` is behind its cfg. When editing, keep new items behind the correct `#[cfg(feature = "...")]`. The crate must still compile with default features off.
+- `quantised`: the whole `ann-search-quantised` crate, BF16 / SQ8 / ZoomSQ8 / PQ / OPQ / SOAR plus the binary family (bitwise / RaBitQ / SAQ / TurboQuant / QG) and the optional on-disk vector store for re-ranking. There is no separate `binary` feature any more.
+- `gpu`: `ann-search-gpu`, CubeCL + wgpu backend (Metal / Vulkan / DX12).
+- `gpu-tests`: enables tests that require a real GPU. CI-only.
+- `serialise`: save indices to disk and load them back (`IndexIo`, `save_index` / `load_index`). Each crate with serialisable types has its own `serialise` feature; core's brings `serde` and `bincode`. Covers the CPU, quantised and binary indices; GPU indices are not covered.
+- `ndarray`: accept `ndarray` 2-D arrays as input alongside faer matrices (core feature). This makes `ndarray` a *public* dependency, which is why it is off by default: a downstream on a different major gets two incompatible `ArrayView2` types. The `(&[T], n, dim)` input works on any version without the feature.
+- `mimalloc`: swaps in `mimalloc` as the global allocator (meta crate only).
+- `accelerate` (default): routes dense GEMM through Apple Accelerate on macOS, no effect elsewhere (core feature).
+- `mlx`: `ann-search-mlx`, experimental, Apple Silicon only. MLX backend via mlx-c, f32 only. The MLX crate's `build.rs` looks for `libmlxc.dylib`; without it the crate compiles empty and `MLX_AVAILABLE` is `false`. It reports `DEP_ANN_SEARCH_MLX_AVAILABLE`; the meta crate keeps `links = "mlxc"` and forwards it as `DEP_MLXC_AVAILABLE`, which downstream build scripts read.
+- `synthetic`: `ann-search-synthetic`, dataset generators behind the gridsearch examples and benchmark tables.
+
+`ann-search-simd` has `bf16` (pulls in `half`) and `serde`. Inside a family crate everything is always compiled; the only cfgs left are `serialise`, `ndarray`, `accelerate`, `gpu-tests`, core's `gpu` (the cubecl error variants) and `mlx_available`. Every crate must still compile with `--no-default-features` on its own, which CI checks per member.
 
 ## Architecture
 
 ### Layout
 
 ```
-src/
-  lib.rs           # public wrapper fns; all `pub fn build_*` / `query_*` live here
-  prelude.rs       # user-facing re-exports (Dist, KMeansTrainingParams, KnnResult, ...)
-  errors.rs        # single AnnSearchErrors enum, thiserror-backed
-  utils/           # SIMD dist, heaps, k-means and e-means (e_means.rs), tree/graph/nndescent helpers,
-                   # clustered NN-Descent partition and merge (knn_partition.rs),
-                   # traits, input conversion (input.rs), striped locks
-                   # (parallelism.rs), file staging
-  cpu/             # CPU indices: annoy, ball_tree, exhaustive, hnsw, ivf,
-                   #              kd_forest, kmknn, lsh, nndescent, nsg,
-                   #              pipnn, rnn_descent, soar, vamana
-  quantised/       # bf16/sq8/pq/opq × (exhaustive, ivf) + soar_pq, soar_opq
-                   # (IVF-PQ/OPQ with SOAR spilling) + shared k_means, quantisers and
-                   # pq_search (LUT and batched query kernels for all six PQ/OPQ indices);
-                   # ZoomSQ8 (cell_scaled_quant, ivf_zoom_sq8, zoom_sq_codec);
-                   # hnsw_quantised/ (HNSW over a GraphCodec: SQ8U, ZoomSQ8, RaBitQ, SAQ)
-  binary/          # binary/rabitq/tq/saq × (exhaustive, ivf) + binariser, vec_store,
-                   # turboquant/, saq/, rabitq/, qg (quantised graph)
-  gpu/             # exhaustive_gpu, ivf_gpu, nndescent_gpu, cagra_gpu_search,
-                   # clustered_nndescent_gpu, forest_gpu, k_means_gpu,
-                   # dist_gpu, topk_gpu
-  mlx/             # MLX backend: exhaustive, ivf, cagra, forest, nndescent,
-                   # clustered_nndescent, k_means
-  synthetic/       # dataset generators (`synthetic` feature)
-  serialise/       # IndexIo trait, save_index / load_index, bundle header
-benches/           # gpu_*_kernels.rs: GPU kernel microbenches (CubeCL Benchmark trait);
-                   # bench_*.rs / profile_*.rs: bench and profiling examples
-                   # (`cargo run --example`), sharing examples/commons/mod.rs
-examples/          # gridsearch_*.rs, one per algorithm, share examples/commons/mod.rs;
-                   # fill_benchmarks.sh runs them into docs/results/ and renders docs/
-docs/              # benchmark result tables (markdown), templates/ they are rendered
-                   # from, results/<kind>/<tag>.txt cached table per run
+crates/
+  ann-search-simd/        # SIMD distance kernels: SimdLevel dispatch, SimdDistance,
+                          # VectorDistance, Dist, bf16 kernels, prefetch_read. wide + num-traits only
+  ann-search-core/src/
+    errors.rs             # single AnnSearchErrors enum, thiserror-backed
+    prelude.rs            # shared re-exports (Dist, KMeansTrainingParams, KnnResult, ...)
+    query.rs              # query_parallel* drivers, MAX_SAMPLES_* limits
+    serialise.rs          # IndexIo trait, save_index / load_index, bundle header
+    utils/                # dist (re-export of ann-search-simd), heaps, k-means and
+                          # e-means, gemm, tree/graph/nndescent helpers, hnsw_graph,
+                          # rp_forest, traits, input conversion (input.rs), striped
+                          # locks (parallelism.rs), file staging
+  ann-search-cpu/src/     # annoy, ball_tree, exhaustive, hnsw, ivf, kd_forest, kmknn,
+                          # lsh, nndescent, nsg, pipnn, rnn_descent, soar, vamana,
+                          # knn_partition (clustered NN-Descent host side); api.rs, prelude.rs
+  ann-search-quantised/src/
+                          # bf16/sq8/pq/opq x (exhaustive, ivf) + soar_pq, soar_opq,
+                          # k_means, quantisers, pq_search (LUT kernels, VectorDistanceAdc);
+                          # ZoomSQ8 (cell_scaled_quant, ivf_zoom_sq8, zoom_sq_codec);
+                          # hnsw_quantised/ (HNSW over a GraphCodec: SQ8U, ZoomSQ8, RaBitQ, SAQ)
+    binary/               # binary/rabitq/tq/saq x (exhaustive, ivf) + binariser, vec_store,
+                          # turboquant/, saq/, rabitq/, qg (quantised graph)
+  ann-search-gpu/src/     # exhaustive_gpu, ivf_gpu, nndescent_gpu, cagra_gpu_search,
+                          # clustered_nndescent_gpu, forest_gpu, k_means_gpu, pipnn_gpu,
+                          # dist_gpu, topk_gpu; staging plans in lib.rs
+  ann-search-mlx/src/     # MLX backend: exhaustive, ivf, cagra, forest, nndescent,
+                          # clustered_nndescent, k_means, pipnn; build.rs links mlx-c
+  ann-search-synthetic/   # dataset generators
+  ann-search-rs/          # meta crate: re-exports, combined prelude, serialise tests
+  ann-search-bench/
+    benches/              # gpu_*_kernels.rs: GPU kernel microbenches (CubeCL Benchmark trait);
+                          # bench_*.rs / profile_*.rs: bench and profiling examples
+    examples/             # gridsearch_*.rs, one per algorithm, share examples/commons/mod.rs;
+                          # fill_benchmarks.sh (run from the repo root) writes docs/results/
+                          # and renders docs/
+docs/                     # benchmark result tables (markdown), templates/ they are rendered
+                          # from, results/<kind>/<tag>.txt cached table per run
 ```
 
 Saving is a *directory*, not a file: `index.bin` plus any aux files (currently only the binary indices' mmap store). Everything is written under a temporary name and renamed at the end with `index.bin` last, so `index.bin` is the commit point. `utils/staging.rs` owns that dance, and it exists partly because truncating a mapped file is a `SIGBUS` waiting to happen. Do not replace it with a plain `File::create`.
 
 ### Public API shape
 
-Every index follows the same pattern in `src/lib.rs`:
+Every index follows the same pattern in its crate's `api.rs`:
 
 - `build_<name>_index(mat: impl AnnMatrix<T>, ..., dist_metric: &str, ..., verbosity) -> <Result<>>Index<T>`
 - `query_<name>_index(query_mat, &index, k, ..., return_dist, verbosity) -> KnnOptionResult<T>` for cross-set queries.
 - `query_<name>_self(&index, k, ..., return_dist, verbosity) -> KnnOptionResult<T>` for the full self-kNN graph. These use index-specific fast paths (IVF exploits Voronoi cells, HNSW walks the graph without re-entering).
 
-NSG is the exception: it builds from an existing kNN graph, so alongside `build_nsg_index` (CPU kNN) and `build_nsg_index_gpu` (GPU kNN) there are `build_nsg_from_knn_index` and `build_nsg_from_gpu_knn`. The two matrix-in builders run the descent graph-only and move the vectors into the NSG.
+NSG is the exception: it builds from an existing kNN graph, so alongside `build_nsg_index` (CPU kNN) and `build_nsg_index_gpu` (GPU kNN) there are `build_nsg_from_knn_index` and `build_nsg_from_gpu_knn` (the latter calls `KnnGraphGpu::build_nsg` in the GPU crate, so the CPU crate never sees a GPU type). The two matrix-in builders run the descent graph-only and move the vectors into the NSG.
 
 `build_knn_graph_gpu` and `build_clustered_knn_graph_gpu` are also exceptions: they return a bare `KnnGraphGpu` handoff with no query functions, for feeding NSG or unpacking raw kNN. `build_knn_graph_mlx` and `build_clustered_knn_graph_mlx` do the same on MLX with `KnnGraphMlx`.
 
@@ -166,7 +175,7 @@ NSG is the exception: it builds from an existing kNN graph, so alongside `build_
 
 - Inputs go through the `AnnMatrix<T>` trait (`utils/input.rs`): rows = samples, cols = features, always. It is implemented for `MatRef`/`Mat`/`&Mat`, `FlattenData<T>` (identity), `(&[T], n, dim)`, and behind the `ndarray` feature `ArrayView2`/`Array2`/`&Array2`. Indices flatten to a row-major `Vec<T>` on construction and work on slices from there.
 - `AnnSearchFloat` (in `utils/traits.rs`) is the shared trait bound: `Float + FromPrimitive + ToPrimitive + Send + Sync + Sum + SimdDistance + ComplexField`, **plus `Serialize + DeserializeOwned` when `serialise` is on**. There are two `#[cfg]`-gated definitions of the trait; edit both. `f32` and `f64` are unaffected either way, and both are supported end-to-end.
-- BF16-specific ops go through the `Bf16Compatible` bound (quantised feature only).
+- BF16-specific ops go through the `Bf16Compatible` bound (`ann-search-simd`'s `bf16` feature).
 - GPU indices also require `CubeclFloat` (re-exported from `cubecl-utils-rs`).
 
 ### Parallelism & SIMD
@@ -188,7 +197,7 @@ NSG is the exception: it builds from an existing kNN graph, so alongside `build_
 
 `utils::KnnValidation` is a trait for computing `Recall@k` against ground truth by running a small exhaustive search internally. Indices implement it, and the gridsearch examples rely on it. When adding a new index, wire it up too.
 
-### GPU / CubeCL specifics (`src/gpu/`)
+### GPU / CubeCL specifics (`ann-search-gpu`)
 
 - Everything runs on CubeCL with the wgpu backend, so kernels are cross-platform (Metal/Vulkan/DX12). There is no CPU runtime: cubecl-cpu caps cubes at `available_parallelism` units, and every kernel here launches 32- or 128-wide cubes, so they fail silently there.
 - **Tensors, device limits and dispatch geometry live in `cubecl-utils-rs`** (pinned to `0.2.0`), not here. Its prelude is the whole surface: `GpuTensor`, `GpuLimits`, `grid_2d`, `grid_2d_limited`, `checked_cube_count`, `fits_shared_memory`, `fits_binding`, `resolve_workgroup_size`, `resident_workgroups`, `plane_uniform`, `plane_partitions`, `pad_vectors`, `padded_dim`, `LINE_SIZE`, `CubeclFloat`, `CubeclUtilsErrors`. `bixverse-rs` and `manifolds-rs` consume the same crate. Changes to those primitives belong upstream there, not in a local copy here.
@@ -196,7 +205,7 @@ NSG is the exception: it builds from an existing kNN graph, so alongside `build_
 - `gpu/topk_gpu.rs` carries its own footprint function, `radix_select_smem_bytes`, next to the kernels it sizes. The exhaustive and IVF paths dispatch to radix select via `radix_select_usable`, and the exhaustive path additionally gates on `RADIX_SELECT_MIN_K`; both fall back to the insertion-sort reducers in `dist_gpu.rs` (`extract_topk`, `reduce_ivf_topk`) otherwise.
 - **Every device-limit decision is a pure function of `GpuLimits`.** Read the limits once per entry point with `GpuLimits::from_client(&client)` and pass them down; do not reach for `client.properties()` deeper in. That is what makes the smaller-device behaviour testable here, and every staging plan has host-only tests at synthetic budgets (16 KiB, 32 KiB, 48 KiB, 64 KiB against 4- and 8-byte elements).
 - `pick_wg_y(dim_padded, elem_bytes, &limits)` starts from a table tuned for 32 KiB and `f32` and **shrinks** until the staging fits the device. It never grows: the Apple result is a regression-tested invariant (`test_pick_wg_y_apple_table_is_unchanged`). If you retune the table, that test is the thing that has to change deliberately.
-- When touching kernels, be aware of the Metal/wgpu quirk fixed in `fb03735` and the IVF reducer variant in `3c657ee`. Divergence between Metal and other backends is real and needs cross-backend testing. The four distilled codegen rules (no `if` expressions for value selection, bit arithmetic over comparisons, `usize` counters plus `u32` sentinels in reducers, `Shared::new_slice` at kernel scope) are documented in the module header of `src/gpu/nndescent_gpu.rs`.
+- When touching kernels, be aware of the Metal/wgpu quirk fixed in `fb03735` and the IVF reducer variant in `3c657ee`. Divergence between Metal and other backends is real and needs cross-backend testing. The four distilled codegen rules (no `if` expressions for value selection, bit arithmetic over comparisons, `usize` counters plus `u32` sentinels in reducers, `Shared::new_slice` at kernel scope) are documented in the module header of `crates/ann-search-gpu/src/nndescent_gpu.rs`.
 - Every launch in the crate is `launch_unchecked`. A dispatch that busts a device limit does no work, returns zeros and reports **no error** (the panic happens on a cubecl background thread). Benches must checksum their output before reporting a timing; an implausible speedup is the signature of a kernel that did nothing.
 - Any new `Shared::new_slice` whose size depends on `k`, a graph degree or `dim` needs a plan function with a host-only test, not a constant. Any new grid dimension proportional to `n`, `nnz` or a cluster size goes through `grid_2d`, or through `checked_cube_count` when there is no free axis to flatten into.
 - `gpu/k_means_gpu.rs` holds the device-resident k-means: e-means (the default, `KMeansAlgorithm::EMeans`, shared with CPU and MLX) and Lloyd's loop (30 fixed iterations by default; FlashAssign, privatised counting-sort CSR, segmented centroid reduction, optional RAFT-style size balancing, Lloyd only). It is what `ivf_gpu.rs` trains *and* assigns with, and what the clustered NN-Descent partitions with. Its `KMeansGpuParams` is a separate struct from the CPU `KMeansTrainingParams`; the CSR rebuild is all `Atomic::fetch_add`, so on a runtime without u32 atomics the whole thing falls back to the CPU k-means rather than silently returning empty clusters.
@@ -206,7 +215,7 @@ NSG is the exception: it builds from an existing kNN graph, so alongside `build_
 
 ### Errors
 
-Single `AnnSearchErrors` enum in `src/errors.rs`, `thiserror`-derived and `#[non_exhaustive]` (variants come and go with the feature flags, so downstream matches need a `_` arm). Feature-gated variants carry `#[cfg(feature = "...")]`. `cubecl_utils_rs::CubeclUtilsErrors` and `cubecl::server::ServerError` both arrive through `#[from]` under `gpu`. When adding a new failure mode, add a variant with the appropriate `#[cfg]` rather than reaching for `anyhow` or `panic!`. The `0.4.2` bump was about replacing panics with typed errors, so keep that direction.
+Single `AnnSearchErrors` enum in `ann-search-core/src/errors.rs`, `thiserror`-derived and `#[non_exhaustive]`, so downstream matches need a `_` arm. Variants are not gated by family; only `cubecl_utils_rs::CubeclUtilsErrors` and `cubecl::server::ServerError` arrive through `#[from]` under core's `gpu` feature, which `ann-search-gpu` switches on. When adding a new failure mode, add a variant there rather than reaching for `anyhow` or `panic!`. The `0.4.2` bump was about replacing panics with typed errors, so keep that direction.
 
 ## Conventions & gotchas
 
@@ -215,7 +224,7 @@ Single `AnnSearchErrors` enum in `src/errors.rs`, `thiserror`-derived and `#[non
 - Printing goes through `utils/verbosity.rs`: `BuildLog` for the `Building <name> ...` / `... built <name> in` pair, `QueryProgress` for `Querying <name> ...`, the 100k progress lines and the end line. Stage lines are `Detailed`, one leading space and timed (`" Trained k-means (...) in {:.2?}"`); per-iteration lines get two spaces. A sub-component a parent calls (k-means in IVF, NN-Descent in NSG, Vamana in QG) gets `Verbosity::Quiet` and the parent prints one timed stage line, so indentation never depends on nesting. Stage helpers without start/end lines of their own (`nndescent_core`, the HNSW graph builder, PQ training, forest init) take the parent's verbosity. Counts use `separate_with_underscores()`, durations `{:.2?}`. Warnings (`[WARNING] ...`) print at every level.
 - The `#![allow(clippy::needless_range_loop)]` at the crate root is deliberate. Indexed loops are what you want in numeric kernels here, so don't rewrite them to iterators to appease clippy.
 - Matrix inputs are always `data: impl AnnMatrix<T>`, never a named `<T, M>` parameter. Partial turbofish does not exist for functions, so a named `M` breaks every turbofished call site (`build_clustered_knn_graph_gpu::<f32>`, the four `k_means_clusters_gpu::<f32>` in `gpu/k_means_gpu.rs`) with E0107. Argument-position `impl Trait` does not count towards the explicit generic argument list, so it keeps them all compiling.
-- The `lib.rs` shims must **flatten**, not forward: `Index::build(mat.into_row_major(), ...)`. `FlattenData<T>` implements `AnnMatrix` by identity, so this collapses the index constructors to one instantiation. Forwarding the input type instead re-monomorphises every constructor body per input type, and rustc does not run LLVM's `MergeFunctions` to dedupe them.
+- The `api.rs` shims must **flatten**, not forward: `Index::build(mat.into_row_major(), ...)`. `FlattenData<T>` implements `AnnMatrix` by identity, so this collapses the index constructors to one instantiation. Forwarding the input type instead re-monomorphises every constructor body per input type, and rustc does not run LLVM's `MergeFunctions` to dedupe them.
 - The trait method is `into_row_major`, not `into_flat`. `ndarray` has an inherent `into_flat` on `ArrayBase` and inherent methods beat trait methods, so `arr.into_flat()` would silently resolve to ndarray's and hand back a 1-D array.
 - CubeCL version is pinned to `0.11.0`. There is a commented-out git-dep block in `Cargo.toml` for when the main branch is needed. `0.11` dropped the runtime generic: `GpuTensor<T>`, `cubecl::client::Client` and a type-erased `cubecl::Device` (callers pass `WgpuDevice::default().into()`). Its compiler rejects a typed `let mut x: u32` in `#[cube]` code (write `0u32`) and comptime `as` casts inside a `&&`/`||` loop condition (hoist to a local).
 - `autobenches = false`: every target in `benches/` is declared in `Cargo.toml`. GPU kernel microbenches are `[[bench]]` with `harness = false` (CubeCL `Benchmark` trait, not criterion). Bench and profiling binaries that parse CLI args are `[[example]]` with `path = "benches/..."`, because `cargo bench` appends `--bench`, which clap rejects.
@@ -236,7 +245,7 @@ Single `AnnSearchErrors` enum in `src/errors.rs`, `thiserror`-derived and `#[non
 - `python/ann_search/`: the Python package (`ann-search` on PyPI). Index classes on top of `BaseAnnIndex` in `_base.py`, split into `indices.py`, `quantised.py`, `gpu.py` and `mlx.py`; `knn_graph.py`, `datasets.py`, input validation in `_validate.py`, `_ann_search.pyi` stubs.
 - `python/tests/`: pytest suite. `python/docs/` is the mkdocs site.
 - Versioned independently of the core crate. Changelog in `python/CHANGELOG.md`.
-- The core is built with `accelerate`, `binary`, `quantised`, `serialise` and `synthetic`. The default feature is `gpu`; `mlx` is optional and needs mlx-c at build time. CI also runs a `--no-default-features` lane.
+- The core is built with `accelerate`, `quantised`, `serialise` and `synthetic`. The default feature is `gpu`; `mlx` is optional and needs mlx-c at build time. CI also runs a `--no-default-features` lane.
 - Python 3.10 or newer. Runtime dependencies are numpy and beartype; `scipy` is the optional `sparse` extra, for sparse kNN graph output only.
 
 ```sh

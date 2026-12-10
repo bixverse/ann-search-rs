@@ -8,14 +8,14 @@ on:
     branches: [ main ]
     paths:
       - 'python/**'
-      - 'src/**'
+      - 'crates/**'
       - 'Cargo.toml'
       - '.github/workflows/python-test.yml'
   pull_request:
     branches: [ main ]
     paths:
       - 'python/**'
-      - 'src/**'
+      - 'crates/**'
       - 'Cargo.toml'
       - '.github/workflows/python-test.yml'
 
