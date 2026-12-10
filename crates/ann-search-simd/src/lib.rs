@@ -3107,6 +3107,103 @@ fn compute_l1_norm_f64_avx512(a: &[f64]) -> f64 {
 // so `X_simd(q, y[k])` and `X_simd_batch_4(q, y)[k]` agree to the bit. Change
 // one side and the other must follow.
 
+/// Horizontal sums of four `f32x4` at once.
+///
+/// Lane for lane the same as `reduce_add` on each: `wide` folds the array left
+/// to right from `-0.0`, which is `((x0 + x1) + x2) + x3`, and the transpose
+/// only moves lanes.
+///
+/// ### Params
+///
+/// * `s` - One vector per row
+///
+/// ### Returns
+///
+/// The four horizontal sums, in input order.
+#[inline(always)]
+fn reduce4_f32x4(s: [f32x4; 4]) -> [f32; 4] {
+    let [c0, c1, c2, c3] = f32x4::transpose(s);
+    (((c0 + c1) + c2) + c3).to_array()
+}
+
+/// Horizontal sums of four `f64x2` at once.
+///
+/// Lane for lane the same as `reduce_add` on each, which is `x0 + x1`.
+///
+/// ### Params
+///
+/// * `s` - One vector per row
+///
+/// ### Returns
+///
+/// The four horizontal sums, in input order.
+#[inline(always)]
+fn reduce4_f64x2(s: [f64x2; 4]) -> [f64; 4] {
+    let [a0, a1] = f64x2::transpose([s[0], s[1]]);
+    let [b0, b1] = f64x2::transpose([s[2], s[3]]);
+    let [r0, r1] = (a0 + a1).to_array();
+    let [r2, r3] = (b0 + b1).to_array();
+    [r0, r1, r2, r3]
+}
+
+/// Horizontal sums of four `__m256` at once, in the order of [`hsum_f32_avx2`].
+///
+/// That order is `w = lo + hi`, then `(w0 + w1) + (w2 + w3)`; transposing the
+/// four `w` puts each lane index in one register, so three vertical adds give
+/// all four sums.
+///
+/// ### Params
+///
+/// * `s` - One vector per row
+///
+/// ### Safety
+///
+/// Caller must be compiled with AVX2.
+///
+/// ### Returns
+///
+/// The four horizontal sums, in input order.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn hsum4_f32_avx2(s: [__m256; 4]) -> [f32; 4] {
+    let mut w0 = _mm_add_ps(_mm256_castps256_ps128(s[0]), _mm256_extractf128_ps(s[0], 1));
+    let mut w1 = _mm_add_ps(_mm256_castps256_ps128(s[1]), _mm256_extractf128_ps(s[1], 1));
+    let mut w2 = _mm_add_ps(_mm256_castps256_ps128(s[2]), _mm256_extractf128_ps(s[2], 1));
+    let mut w3 = _mm_add_ps(_mm256_castps256_ps128(s[3]), _mm256_extractf128_ps(s[3], 1));
+    _MM_TRANSPOSE4_PS(&mut w0, &mut w1, &mut w2, &mut w3);
+    let r = _mm_add_ps(_mm_add_ps(w0, w1), _mm_add_ps(w2, w3));
+    let mut out = [0.0f32; 4];
+    _mm_storeu_ps(out.as_mut_ptr(), r);
+    out
+}
+
+/// Horizontal sums of four `__m256d` at once, in the order of
+/// [`hsum_f64_avx2`]: `w = lo + hi`, then `w0 + w1`.
+///
+/// ### Params
+///
+/// * `s` - One vector per row
+///
+/// ### Safety
+///
+/// Caller must be compiled with AVX2.
+///
+/// ### Returns
+///
+/// The four horizontal sums, in input order.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn hsum4_f64_avx2(s: [__m256d; 4]) -> [f64; 4] {
+    let w0 = _mm_add_pd(_mm256_castpd256_pd128(s[0]), _mm256_extractf128_pd(s[0], 1));
+    let w1 = _mm_add_pd(_mm256_castpd256_pd128(s[1]), _mm256_extractf128_pd(s[1], 1));
+    let w2 = _mm_add_pd(_mm256_castpd256_pd128(s[2]), _mm256_extractf128_pd(s[2], 1));
+    let w3 = _mm_add_pd(_mm256_castpd256_pd128(s[3]), _mm256_extractf128_pd(s[3], 1));
+    let mut out = [0.0f64; 4];
+    _mm_storeu_pd(out.as_mut_ptr(), _mm_hadd_pd(w0, w1));
+    _mm_storeu_pd(out.as_mut_ptr().add(2), _mm_hadd_pd(w2, w3));
+    out
+}
+
 /// Squared Euclidean against four rows, scalar fallback.
 ///
 /// ### Params
@@ -3169,15 +3266,13 @@ fn euclidean_f32_batch4_sse(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
         }
     }
 
-    let mut out = [0.0f32; 4];
+    let [s0, s1, s2, s3] = acc.map(|[a0, a1, a2, a3]| (a0 + a1) + (a2 + a3));
+    let mut out = reduce4_f32x4([s0, s1, s2, s3]);
     for k in 0..4 {
-        let [a0, a1, a2, a3] = acc[k];
-        let mut sum = ((a0 + a1) + (a2 + a3)).reduce_add();
         for i in offset..len {
             let d = q[i] - y[k][i];
-            sum += d * d;
+            out[k] += d * d;
         }
-        out[k] = sum;
     }
     out
 }
@@ -3198,7 +3293,7 @@ fn euclidean_f32_batch4_avx2(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
     let len = q.len();
     let block = 8 * SIMD_ACCUMULATORS;
     let mut offset = 0;
-    let mut out = [0.0f32; 4];
+    let mut out: [f32; 4];
 
     unsafe {
         let qp = q.as_ptr();
@@ -3226,15 +3321,17 @@ fn euclidean_f32_batch4_avx2(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
             offset += 8;
         }
 
+        let mut s = [acc[0][0]; 4];
         for k in 0..4 {
             let [a0, a1, a2, a3] = acc[k];
-            let mut sum =
-                hsum_f32_avx2(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+            s[k] = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+        }
+        out = hsum4_f32_avx2(s);
+        for k in 0..4 {
             for i in offset..len {
                 let d = q[i] - y[k][i];
-                sum += d * d;
+                out[k] += d * d;
             }
-            out[k] = sum;
         }
     }
 
@@ -3360,14 +3457,12 @@ fn dot_f32_batch4_sse(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
         }
     }
 
-    let mut out = [0.0f32; 4];
+    let [s0, s1, s2, s3] = acc.map(|[a0, a1, a2, a3]| (a0 + a1) + (a2 + a3));
+    let mut out = reduce4_f32x4([s0, s1, s2, s3]);
     for k in 0..4 {
-        let [a0, a1, a2, a3] = acc[k];
-        let mut sum = ((a0 + a1) + (a2 + a3)).reduce_add();
         for i in offset..len {
-            sum += q[i] * y[k][i];
+            out[k] += q[i] * y[k][i];
         }
-        out[k] = sum;
     }
     out
 }
@@ -3388,7 +3483,7 @@ fn dot_f32_batch4_avx2(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
     let len = q.len();
     let block = 8 * SIMD_ACCUMULATORS;
     let mut offset = 0;
-    let mut out = [0.0f32; 4];
+    let mut out: [f32; 4];
 
     unsafe {
         let qp = q.as_ptr();
@@ -3414,14 +3509,16 @@ fn dot_f32_batch4_avx2(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
             offset += 8;
         }
 
+        let mut s = [acc[0][0]; 4];
         for k in 0..4 {
             let [a0, a1, a2, a3] = acc[k];
-            let mut sum =
-                hsum_f32_avx2(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+            s[k] = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+        }
+        out = hsum4_f32_avx2(s);
+        for k in 0..4 {
             for i in offset..len {
-                sum += q[i] * y[k][i];
+                out[k] += q[i] * y[k][i];
             }
-            out[k] = sum;
         }
     }
 
@@ -3731,15 +3828,13 @@ fn euclidean_f64_batch4_sse(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
         }
     }
 
-    let mut out = [0.0f64; 4];
+    let [s0, s1, s2, s3] = acc.map(|[a0, a1, a2, a3]| (a0 + a1) + (a2 + a3));
+    let mut out = reduce4_f64x2([s0, s1, s2, s3]);
     for k in 0..4 {
-        let [a0, a1, a2, a3] = acc[k];
-        let mut sum = ((a0 + a1) + (a2 + a3)).reduce_add();
         for i in offset..len {
             let d = q[i] - y[k][i];
-            sum += d * d;
+            out[k] += d * d;
         }
-        out[k] = sum;
     }
     out
 }
@@ -3760,7 +3855,7 @@ fn euclidean_f64_batch4_avx2(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
     let len = q.len();
     let block = 4 * SIMD_ACCUMULATORS;
     let mut offset = 0;
-    let mut out = [0.0f64; 4];
+    let mut out: [f64; 4];
 
     unsafe {
         let qp = q.as_ptr();
@@ -3788,15 +3883,17 @@ fn euclidean_f64_batch4_avx2(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
             offset += 4;
         }
 
+        let mut s = [acc[0][0]; 4];
         for k in 0..4 {
             let [a0, a1, a2, a3] = acc[k];
-            let mut sum =
-                hsum_f64_avx2(_mm256_add_pd(_mm256_add_pd(a0, a1), _mm256_add_pd(a2, a3)));
+            s[k] = _mm256_add_pd(_mm256_add_pd(a0, a1), _mm256_add_pd(a2, a3));
+        }
+        out = hsum4_f64_avx2(s);
+        for k in 0..4 {
             for i in offset..len {
                 let d = q[i] - y[k][i];
-                sum += d * d;
+                out[k] += d * d;
             }
-            out[k] = sum;
         }
     }
 
@@ -3922,14 +4019,12 @@ fn dot_f64_batch4_sse(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
         }
     }
 
-    let mut out = [0.0f64; 4];
+    let [s0, s1, s2, s3] = acc.map(|[a0, a1, a2, a3]| (a0 + a1) + (a2 + a3));
+    let mut out = reduce4_f64x2([s0, s1, s2, s3]);
     for k in 0..4 {
-        let [a0, a1, a2, a3] = acc[k];
-        let mut sum = ((a0 + a1) + (a2 + a3)).reduce_add();
         for i in offset..len {
-            sum += q[i] * y[k][i];
+            out[k] += q[i] * y[k][i];
         }
-        out[k] = sum;
     }
     out
 }
@@ -3950,7 +4045,7 @@ fn dot_f64_batch4_avx2(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
     let len = q.len();
     let block = 4 * SIMD_ACCUMULATORS;
     let mut offset = 0;
-    let mut out = [0.0f64; 4];
+    let mut out: [f64; 4];
 
     unsafe {
         let qp = q.as_ptr();
@@ -3976,14 +4071,16 @@ fn dot_f64_batch4_avx2(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
             offset += 4;
         }
 
+        let mut s = [acc[0][0]; 4];
         for k in 0..4 {
             let [a0, a1, a2, a3] = acc[k];
-            let mut sum =
-                hsum_f64_avx2(_mm256_add_pd(_mm256_add_pd(a0, a1), _mm256_add_pd(a2, a3)));
+            s[k] = _mm256_add_pd(_mm256_add_pd(a0, a1), _mm256_add_pd(a2, a3));
+        }
+        out = hsum4_f64_avx2(s);
+        for k in 0..4 {
             for i in offset..len {
-                sum += q[i] * y[k][i];
+                out[k] += q[i] * y[k][i];
             }
-            out[k] = sum;
         }
     }
 
