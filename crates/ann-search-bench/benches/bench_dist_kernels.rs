@@ -136,6 +136,23 @@ fn main() {
         });
         report("euclidean f32 batch4", secs, groups * 4, gb32);
 
+        let secs = best_pass(|| {
+            let mut acc = 0.0f32;
+            for g in 0..groups {
+                let b = g * 4 * dim;
+                let y = [
+                    &data32[b..b + dim],
+                    &data32[b + dim..b + 2 * dim],
+                    &data32[b + 2 * dim..b + 3 * dim],
+                    &data32[b + 3 * dim..b + 4 * dim],
+                ];
+                let out = f32::dot_simd_batch_4(q, y);
+                acc += out[0] + out[1] + out[2] + out[3];
+            }
+            acc as f64
+        });
+        report("dot f32 batch4", secs, groups * 4, gb32);
+
         let q = black_box(&query64[..]);
         let secs = best_pass(|| {
             let mut acc = 0.0f64;
