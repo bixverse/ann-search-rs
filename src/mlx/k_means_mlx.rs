@@ -1,4 +1,5 @@
-//! k-means on MLX: device-resident Lloyd's loop for the IVF MLX index.
+//! k-means on MLX: device-resident Lloyd's loop and e-means, for the IVF MLX
+//! index and the clustered NN-Descent partition.
 //!
 //! Assignment is a GEMM against the centroids plus a row argmin (the
 //! exhaustive index's top-k kernel at K = 1), tiled over the points so the
@@ -273,8 +274,9 @@ pub(crate) fn inertia(data: &[f32], dim: usize, centroids: &[f32], assignments: 
 /// * `n` - Number of training points
 /// * `n_centroids` - Number of centroids to train
 /// * `metric` - Distance metric; `Manhattan` is rejected
-/// * `params` - Optional [`KMeansTrainingParams`]. `iters`, `init` and
-///   `balanced` are honoured; `path` has no MLX meaning and is ignored.
+/// * `params` - Optional [`KMeansTrainingParams`]. `algorithm`, `iters`,
+///   `init` and `balanced` are honoured; `path` has no MLX meaning and is
+///   ignored.
 /// * `seed` - Seed for the initialisation and the balancing donor walk
 /// * `s` - Stream to run on
 /// * `verbosity` - `Normal` prints start and end, `Detailed` adds the
@@ -346,9 +348,10 @@ pub fn train_centroids_mlx(
     let k = n_centroids as i32;
     let d1 = dim as i32 + 1;
     let tile = score_tile_rows(n_centroids);
-    // Each update row carries a trailing 1, so one scatter yields both the
-    // coordinate sums and the counts. A separate scalar scatter of ones
-    // contends on `n_centroids` bins and cost more than the assignment.
+    // Each update row carries a trailing 1, so one pass of `add_to_clusters`
+    // yields both the coordinate sums and the counts. A separate scalar
+    // scatter of ones contends on `n_centroids` bins and cost more than the
+    // assignment.
     let tiles: Vec<(Array, usize, Array)> = upload_tiles(data, dim, tile)
         .into_iter()
         .zip(data.chunks(tile * dim))
@@ -427,7 +430,7 @@ pub fn train_centroids_mlx(
 /// e-means on MLX with the whole update kept lazy on the device.
 ///
 /// The data goes up once, each row carrying a trailing 1 so a single
-/// `scatter_add` yields the batch sums and counts. Per batch the rows are
+/// [`add_to_clusters`] yields the batch sums and counts. Per batch the rows are
 /// taken through this epoch's permutation (uploaded once per epoch), assigned
 /// through [`CentroidOperands`] in score tiles, and the EMA runs as elementwise
 /// ops on `[k, dim]` arrays. Nothing comes back to the host inside an epoch
@@ -634,8 +637,8 @@ pub fn assign_all_mlx(
 /// * `dist` - `"euclidean"` or `"cosine"`; an unknown string falls back to
 ///   squared Euclidean, `"manhattan"` is rejected
 /// * `n_centroids` - Number of centroids
-/// * `params` - Optional [`KMeansTrainingParams`]; `iters`, `init` and
-///   `balanced` are honoured, `path` is ignored
+/// * `params` - Optional [`KMeansTrainingParams`]; `algorithm`, `iters`,
+///   `init` and `balanced` are honoured, `path` is ignored
 /// * `seed` - Seed for the initialisation
 /// * `verbosity` - See [`train_centroids_mlx`]
 ///
@@ -712,14 +715,22 @@ mod tests {
     }
 
     /// MLX k-means against the CPU k-means at the same seed, init and
-    /// iteration count; both start from the same host initialisation.
+    /// iteration count; both start from the same host initialisation. Runs at
+    /// `k = 40` and `k = 80`, either side of `ONE_HOT_MAX_K`, so both the
+    /// one-hot GEMM and the scatter update are covered.
     ///
     /// ### Params
     ///
     /// * `metric` - Metric under test
     /// * `params` - Parameters under test
     fn check_inertia(metric: Dist, params: KMeansTrainingParams) {
-        let (n, dim, k) = (4_000, 16, 80);
+        for k in [40, 80] {
+            check_inertia_at(metric, params, k);
+        }
+    }
+
+    fn check_inertia_at(metric: Dist, params: KMeansTrainingParams, k: usize) {
+        let (n, dim) = (4_000, 16);
         let data = blobs(n, dim, 25, 11);
         let s = Stream::default_gpu();
 
@@ -757,7 +768,7 @@ mod tests {
             inertia(&data, dim, &cpu, &cpu_assign),
         );
         assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() / b < 0.02, "mlx {a} vs cpu {b}");
+        assert!((a - b).abs() / b < 0.02, "k {k}: mlx {a} vs cpu {b}");
     }
 
     #[test]

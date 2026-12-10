@@ -213,7 +213,8 @@ pub fn knn_graph_nndescent<'py>(
 /// kNN graph by NN-Descent on the wgpu device, without keeping an index.
 ///
 /// Datasets past the per-binding limit are split into overlapping k-means
-/// clusters and descended per cluster; below it the build runs in one piece.
+/// clusters and descended per cluster; below it the build runs in one piece
+/// unless `n_clusters` forces a split.
 ///
 /// ### Params
 ///
@@ -229,10 +230,10 @@ pub fn knn_graph_nndescent<'py>(
 /// * `rho` - Local-join sampling rate, or `None`
 /// * `refine_knn` - Two-hop refinement sweeps, or `None`
 /// * `n_clusters` - Clusters for the batched build, or `None` to plan from
-///   the device limits
+///   the device limits; a value is not checked against the device
 /// * `sample_frac` - Fraction of the data the cluster centroids train on, or
 ///   `None`
-/// * `n_assign` - Clusters each point joins, or `None`
+/// * `n_assign` - Clusters each point joins at most, or `None`
 /// * `seed` - Fixes the seed graph
 /// * `verbose` - `0` quiet, `1` normal, `2` detailed
 ///
@@ -316,7 +317,8 @@ pub fn knn_graph_nndescent_gpu<'py>(
 ///
 /// Runs on the calling thread, like every MLX path; see
 /// [`crate::mlx_handle`]. A dataset too large for one MLX buffer is built in
-/// overlapping k-means clusters; below that the build runs in one piece.
+/// overlapping k-means clusters; below that the build runs in one piece unless
+/// `n_clusters` forces a split.
 ///
 /// ### Params
 ///
@@ -332,10 +334,10 @@ pub fn knn_graph_nndescent_gpu<'py>(
 /// * `rho` - Local-join sampling rate, or `None`
 /// * `refine_knn` - Two-hop refinement sweeps, or `None`
 /// * `n_clusters` - Clusters for the batched build, or `None` to plan from
-///   the device's largest buffer
+///   the device's largest buffer; a value is not checked against the device
 /// * `sample_frac` - Fraction of the data the cluster centroids train on, or
 ///   `None`
-/// * `n_assign` - Clusters each point joins, or `None`
+/// * `n_assign` - Clusters each point joins at most, or `None`
 /// * `seed` - Fixes the seed graph
 /// * `verbose` - `0` quiet, `1` normal, `2` detailed
 ///

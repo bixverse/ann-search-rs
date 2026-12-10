@@ -2,8 +2,8 @@
 //! [`crate::gpu::clustered_nndescent_gpu`].
 //!
 //! k-means on a subsample gives the cluster centres, oversized clusters are
-//! split until each fits one device buffer, every point joins its nearest
-//! cluster and, while that cluster has room, its second nearest. NN-Descent
+//! split, every point joins its nearest cluster and, while that cluster has
+//! room, its second nearest. NN-Descent
 //! runs on one cluster at a time and the subgraphs merge on the host. The
 //! partition and the merge are shared with the wgpu path in
 //! [`crate::utils::knn_partition`].
@@ -36,13 +36,17 @@ use crate::utils::SEED_MIX_32;
 #[derive(Clone, Copy, Debug)]
 pub struct ClusteredBuildParamsMlx {
     /// Clusters to start the partition from. `None` derives it from the
-    /// device's largest buffer via [`plan_cluster_count_mlx`]. Oversized
-    /// clusters are split, so the build can end with more.
+    /// device's largest buffer via [`plan_cluster_count_mlx`] and splits any
+    /// cluster that outgrows it. `Some(c)` is taken as given: the membership
+    /// cap and the split target are sized from `c`, not from the device, so
+    /// the caller guarantees that `n_assign * n / c` points (plus headroom)
+    /// fit one buffer. `Some(1)` runs the unbatched build.
     pub n_clusters: Option<usize>,
     /// Fraction of the dataset (and of a split cluster) used to train the
     /// centroids.
     pub sample_frac: f32,
-    /// Clusters each point joins. 1 disables the overlap.
+    /// Clusters each point joins at most; a further membership is dropped
+    /// when that cluster is full. 1 disables the overlap.
     pub n_assign: usize,
     /// k-means parameters. `None` takes [`KMeansTrainingParams::default`]
     /// (e-means).
@@ -54,9 +58,10 @@ impl ClusteredBuildParamsMlx {
     ///
     /// ### Params
     ///
-    /// * `n_clusters` - Clusters to start from; `None` plans from the device
+    /// * `n_clusters` - Clusters to start from; `None` plans from the device,
+    ///   `Some` is the caller's guarantee that the clusters fit
     /// * `sample_frac` - Fraction of the dataset used to train the centroids
-    /// * `n_assign` - Clusters each point joins
+    /// * `n_assign` - Clusters each point joins at most
     /// * `kmeans` - Optional [`KMeansTrainingParams`]
     ///
     /// ### Returns
@@ -146,9 +151,12 @@ pub fn plan_cluster_count_mlx(
 
 /// Build a kNN graph with NN-Descent on MLX in batches.
 ///
-/// Partitions the dataset with k-means, runs NN-Descent on one cluster at a
-/// time and merges the subgraphs. Falls through to [`build_knn_graph_mlx`]
-/// when the planner returns one cluster, since the overlap is then pure cost.
+/// Partitions the dataset with k-means, splits oversized clusters, runs
+/// NN-Descent on one cluster at a time and merges the subgraphs. Falls through
+/// to [`build_knn_graph_mlx`] when `C` resolves to 1 (the planner's answer when
+/// the dataset fits), since the overlap is then pure cost. A caller-supplied
+/// `C` is not checked against the device; see
+/// [`ClusteredBuildParamsMlx::n_clusters`].
 ///
 /// ### Params
 ///
@@ -352,7 +360,7 @@ pub fn build_clustered_knn_graph_mlx(
             start.elapsed(),
             sizes.iter().min().copied().unwrap_or(0).separate_with_underscores(),
             sizes.iter().max().copied().unwrap_or(0).separate_with_underscores(),
-            ((n * n_assign) / n_clusters).separate_with_underscores(),
+            (offsets[n_clusters] as usize / n_clusters).separate_with_underscores(),
             dropped.separate_with_underscores(),
         );
     }
@@ -490,7 +498,9 @@ mod tests {
 
     #[test]
     fn test_clustered_mlx_matches_exhaustive_on_blobs() {
-        // Eight well-separated blobs of 250 points, forced into 4 clusters.
+        // Eight well-separated blobs of 250 points, forced into 4 clusters and
+        // into 12; at 12 cluster boundaries cut through blobs, so the overlap
+        // and the merge have to recover the neighbours across them.
         let (n, dim, k) = (2_000usize, 8usize, 10usize);
         let data: Vec<f32> = (0..n * dim)
             .map(|idx| {
@@ -501,23 +511,7 @@ mod tests {
             })
             .collect();
 
-        let graph = build_clustered_knn_graph_mlx(
-            (&data[..], n, dim),
-            Dist::SquaredEuclidean,
-            Some(k),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(ClusteredBuildParamsMlx::new(Some(4), 0.5, 2, None)),
-            7,
-            Verbosity::Quiet,
-        )
-        .unwrap();
-
-        let mut hits = 0usize;
+        let mut truth = Vec::with_capacity(n * k);
         for i in 0..n {
             let x = &data[i * dim..(i + 1) * dim];
             let mut d: Vec<(f32, u32)> = (0..n)
@@ -531,13 +525,37 @@ mod tests {
                 })
                 .collect();
             d.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-            let truth: Vec<u32> = d[..k].iter().map(|p| p.1).collect();
-            hits += graph.knn_graph[i * k..(i + 1) * k]
-                .iter()
-                .filter(|e| truth.contains(&e.0))
-                .count();
+            truth.extend(d[..k].iter().map(|p| p.1));
         }
-        let recall = hits as f64 / (n * k) as f64;
-        assert!(recall > 0.95, "recall {recall}");
+
+        for c in [4usize, 12] {
+            let graph = build_clustered_knn_graph_mlx(
+                (&data[..], n, dim),
+                Dist::SquaredEuclidean,
+                Some(k),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(ClusteredBuildParamsMlx::new(Some(c), 0.5, 2, None)),
+                7,
+                Verbosity::Quiet,
+            )
+            .unwrap();
+
+            let hits: usize = (0..n)
+                .map(|i| {
+                    let t = &truth[i * k..(i + 1) * k];
+                    graph.knn_graph[i * k..(i + 1) * k]
+                        .iter()
+                        .filter(|e| t.contains(&e.0))
+                        .count()
+                })
+                .sum();
+            let recall = hits as f64 / (n * k) as f64;
+            assert!(recall > 0.95, "C={c}: recall {recall}");
+        }
     }
 }

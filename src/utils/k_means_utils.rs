@@ -650,9 +650,18 @@ where
     let mut scores = weights.to_vec();
 
     for _ in 0..k {
-        // Every score zero: all candidates coincide with a chosen centroid,
-        // so any pick is as good as another.
-        let idx = weighted_draw(&scores, rng).unwrap_or_else(|| rng.random_range(0..n_cand));
+        // Every score zero: the remaining candidates either coincide with a
+        // chosen centroid or carry no weight. Prefer one not yet covered, so a
+        // zero-weight candidate beats a duplicate seed.
+        let idx = weighted_draw(&scores, rng)
+            .or_else(|| {
+                let fresh: Vec<f64> = min_dist
+                    .iter()
+                    .map(|&d| if d > T::zero() { 1.0 } else { 0.0 })
+                    .collect();
+                weighted_draw(&fresh, rng)
+            })
+            .unwrap_or_else(|| rng.random_range(0..n_cand));
         let latest = &cands[idx * dim..(idx + 1) * dim];
         centroids.extend_from_slice(latest);
         cent_norms.push(cand_norms[idx]);
@@ -4679,6 +4688,57 @@ mod tests {
 
         for (a, b) in pruned.iter().zip(&plain) {
             assert_relative_eq!(*a, *b, epsilon = 1e-9);
+        }
+    }
+
+    #[test]
+    fn test_candidate_weights_counts_nearest_points() {
+        assert_eq!(
+            candidate_weights(&[2, 0, 2, 2, 3], 5),
+            vec![1.0, 0.0, 3.0, 1.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn test_weighted_kmeans_plus_plus_never_draws_zero_weight_first() {
+        let cands = vec![0.0f64, 5.0, 10.0, 15.0];
+        let norms = vec![1.0f64; 4];
+        for seed in 0..50 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let got = weighted_kmeans_plus_plus(
+                &cands,
+                &norms,
+                &[0.0, 0.0, 7.0, 0.0],
+                1,
+                2,
+                &Dist::SquaredEuclidean,
+                &mut rng,
+            );
+            assert_eq!(got[0], 10.0, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn test_weighted_kmeans_plus_plus_fallback_avoids_duplicates() {
+        // Once the only weighted candidate is taken every score is zero; the
+        // fallback must still hand out distinct candidates.
+        let cands = vec![0.0f64, 5.0, 10.0, 15.0];
+        let norms = vec![1.0f64; 4];
+        for seed in 0..50 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut got = weighted_kmeans_plus_plus(
+                &cands,
+                &norms,
+                &[1.0, 0.0, 0.0, 0.0],
+                1,
+                3,
+                &Dist::SquaredEuclidean,
+                &mut rng,
+            );
+            assert_eq!(got[0], 0.0, "seed {seed}");
+            got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            got.dedup();
+            assert_eq!(got.len(), 3, "seed {seed}: duplicate seed drawn");
         }
     }
 }

@@ -389,6 +389,7 @@ pub fn mark_all_new(graph_idx: &mut Tensor<u32>, total_entries: u32) {
 /// * `use_cosine` - Whether to compute cosine distance instead of squared
 ///   Euclidean
 /// * `verbosity` - Prints one timed forest line at `Detailed`
+/// * `limits` - Device limits from `GpuLimits::from_client`
 /// * `client` - GPU compute client
 ///
 /// ### Returns
@@ -413,17 +414,17 @@ pub fn gpu_forest_init<T>(
     seed: usize,
     use_cosine: bool,
     verbosity: Verbosity,
+    limits: &GpuLimits,
     client: &Client,
 ) -> Result<ForestRouter<T>, AnnSearchErrors>
 where
     T: AnnSearchFloat + CubeclFloat,
 {
-    let limits = GpuLimits::from_client(client);
     let line = LINE_SIZE;
     let dim_vec = dim_padded / line;
-    let (grid_n_x, grid_n_y) = grid_2d((n as u32).div_ceil(WORKGROUP_SIZE_X), &limits)?;
+    let (grid_n_x, grid_n_y) = grid_2d((n as u32).div_ceil(WORKGROUP_SIZE_X), limits)?;
 
-    let max_leaf_size = compute_max_leaf_size(dim_padded, size_of::<T>(), &limits)?;
+    let max_leaf_size = compute_max_leaf_size(dim_padded, size_of::<T>(), limits)?;
 
     // Leaves of ~64, but never more than the leaf kernel can stage. At high
     // dim the capacity drops below 64 (10 points at dim 784 on 32 KiB) and the
@@ -445,7 +446,7 @@ where
     let mut merge_time = std::time::Duration::ZERO;
 
     let dot_grid = (n as u32).div_ceil(WORKGROUP_SIZE_X);
-    let (dot_grid_x, dot_grid_y) = grid_2d(dot_grid, &limits)?;
+    let (dot_grid_x, dot_grid_y) = grid_2d(dot_grid, limits)?;
 
     // Projections for the whole forest are tiny; their dot products are not.
     // Those go a batch of trees at a time: one upload, one launch and one
@@ -477,7 +478,7 @@ where
                 dot_grid_x,
                 dot_grid_y,
                 batch_trees as u32,
-                &limits,
+                limits,
             )?;
             unsafe {
                 compute_dot_products_multi::launch_unchecked::<T>(
@@ -572,7 +573,7 @@ where
             );
         }
 
-        let (cubes_x, cubes_y) = grid_2d(batch_leaves as u32, &limits)?;
+        let (cubes_x, cubes_y) = grid_2d(batch_leaves as u32, limits)?;
 
         for pass in 0..passes {
             unsafe {
@@ -601,7 +602,7 @@ where
 
             launch_merge_proposals::<T>(
                 client,
-                &limits,
+                limits,
                 graph_idx_gpu,
                 graph_dist_gpu,
                 prop_idx_gpu,
@@ -1294,6 +1295,7 @@ mod tests {
             42,
             false,
             Verbosity::Normal,
+            &GpuLimits::from_client(&client),
             &client,
         );
 

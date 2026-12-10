@@ -3147,6 +3147,7 @@ where
         seed,
         use_cosine,
         verbosity,
+        limits,
         client,
     )?;
 

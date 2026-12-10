@@ -43,12 +43,16 @@ use crate::utils::SEED_MIX_32;
 #[derive(Clone, Copy, Debug)]
 pub struct ClusteredBuildParams {
     /// Clusters to start the partition from. `None` derives it from the device
-    /// limits via [`plan_cluster_count`]. Oversized clusters are split, so the
-    /// build can end with more.
+    /// limits via [`plan_cluster_count`] and splits any cluster that outgrows
+    /// them. `Some(c)` is taken as given: the membership cap and the split
+    /// target are sized from `c`, not from the device, so the caller
+    /// guarantees that `n_assign * n / c` points (plus headroom) fit one
+    /// binding. `Some(1)` runs the unbatched build.
     pub n_clusters: Option<usize>,
     /// Fraction of the dataset used to train the centroids.
     pub sample_frac: f32,
-    /// Clusters each point joins. 1 disables the overlap.
+    /// Clusters each point joins at most; a further membership is dropped
+    /// when that cluster is full. 1 disables the overlap.
     pub n_assign: usize,
     /// GPU k-means parameters. `None` takes [`KMeansGpuParams::default`]
     /// (e-means).
@@ -60,10 +64,10 @@ impl ClusteredBuildParams {
     ///
     /// ### Params
     ///
-    /// * `n_clusters` - Clusters to partition into; `None` plans from the
-    ///   device limits
+    /// * `n_clusters` - Clusters to start from; `None` plans from the device
+    ///   limits, `Some` is the caller's guarantee that the clusters fit
     /// * `sample_frac` - Fraction of the dataset used to train the centroids
-    /// * `n_assign` - Clusters each point joins
+    /// * `n_assign` - Clusters each point joins at most
     /// * `kmeans` - Optional [`KMeansGpuParams`]
     ///
     /// ### Returns
@@ -173,14 +177,17 @@ pub fn plan_cluster_count(
 // Main //
 //////////
 
-/// Build a kNN graph on the GPU in balanced batches.
+/// Build a kNN graph on the GPU in batches.
 ///
-/// Partitions the dataset with k-means, runs NN-Descent on one cluster
-/// at a time and merges the subgraphs. Only one cluster is device-resident at
-/// a time, so the per-binding limit applies to `overlap * n / C` points rather
-/// than to `n`. Falls through to
-/// [`build_knn_graph_gpu`](crate::gpu::nndescent_gpu::build_knn_graph_gpu) when
-/// the dataset already fits, since the batching is a pure cost in that case.
+/// Partitions the dataset with k-means, splits oversized clusters, runs
+/// NN-Descent on one cluster at a time and merges the subgraphs. Only one
+/// cluster is device-resident at a time, so the per-binding limit applies to
+/// `overlap * n / C` points rather than to `n`. Falls through to
+/// [`build_knn_graph_gpu`](crate::gpu::nndescent_gpu::build_knn_graph_gpu)
+/// when `C` resolves to 1 (the planner's answer when the dataset already
+/// fits), since the batching is a pure cost in that case. A caller-supplied
+/// `C` is not checked against the device; see
+/// [`ClusteredBuildParams::n_clusters`].
 ///
 /// ### Params
 ///
@@ -428,7 +435,7 @@ where
                 .copied()
                 .unwrap_or(0)
                 .separate_with_underscores(),
-            ((n * n_assign) / n_clusters).separate_with_underscores(),
+            (offsets[n_clusters] as usize / n_clusters).separate_with_underscores(),
             dropped.separate_with_underscores(),
         );
     }
@@ -959,7 +966,7 @@ mod device_tests {
             n,
             2,
             &Dist::SquaredEuclidean,
-            Some(KMeansGpuParams::default().with_balancing(true)),
+            None,
             7,
             &client,
             Verbosity::Quiet,
@@ -998,9 +1005,12 @@ mod device_tests {
 
     /// A binding limit small enough to force three proposal passes must give
     /// the quality of one pass: every node receives the same proposals either
-    /// way. Uniform data, one tree and three iterations keep recall well short
-    /// of 1, so a pass that skips nodes shows. Two-hop refinement is on so its
-    /// pass path runs too.
+    /// way. Uniform data, one tree and three iterations keep recall short of
+    /// 1, so a pass that skips nodes shows. Two-hop refinement is on so its
+    /// pass path runs too. The raw device graph is also checked for repeated
+    /// ids and for distances that do not belong to their id, which is what a
+    /// later pass writing stale slots would leave behind and recall alone
+    /// barely sees.
     #[test]
     fn test_proposal_passes_match_one_pass() {
         let Some(device) = try_device() else { return };
@@ -1044,6 +1054,31 @@ mod device_tests {
                 ..
             } = nndescent_core::<f32>(&flat, n, dim, dim, &cfg, &client, limits, Verbosity::Quiet)
                 .unwrap();
+            for i in 0..n {
+                let mut ids = Vec::with_capacity(build_k);
+                for j in 0..build_k {
+                    let id = graph_idx[i * build_k + j] & 0x7FFF_FFFF;
+                    if id == 0x7FFF_FFFF {
+                        continue;
+                    }
+                    ids.push(id);
+                    let true_d: f32 = (0..dim)
+                        .map(|c| {
+                            let diff = flat[i * dim + c] - flat[id as usize * dim + c];
+                            diff * diff
+                        })
+                        .sum();
+                    let d = graph_dist[i * build_k + j];
+                    assert!(
+                        (true_d - d).abs() <= 1e-3 * true_d.max(1.0),
+                        "row {i} slot {j}: id {id} carries {d}, true {true_d}"
+                    );
+                }
+                let before = ids.len();
+                ids.sort_unstable();
+                ids.dedup();
+                assert_eq!(ids.len(), before, "row {i} repeats a neighbour");
+            }
             let members: Vec<u32> = (0..n as u32).collect();
             let mut global = vec![(SENTINEL, f32::MAX); n * k];
             merge_cluster_into_global(&mut global, k, &members, &graph_idx, &graph_dist, build_k);
@@ -1057,6 +1092,7 @@ mod device_tests {
         let one = recall(&real);
         let three = recall(&forced);
         println!("  one pass {one:.4} vs three passes {three:.4}");
+        assert!(one > 0.95, "one pass recall {one:.4} too low");
         assert!(
             (one - three).abs() < 0.02,
             "three passes {three:.4} diverged from one {one:.4}"
@@ -1088,7 +1124,9 @@ mod device_tests {
         let base_recall = recall_at_k(&baseline.knn_graph, &truth, n, k);
         println!("  direct baseline recall {base_recall:.3}");
 
-        for &c in &[2usize, 4, 8] {
+        // 12 is more clusters than blobs, so boundaries cut through blobs and
+        // the overlap and the merge have to recover the neighbours across them.
+        for &c in &[2usize, 4, 8, 12] {
             let params = ClusteredBuildParams::new(Some(c), 0.5, 2, None);
             let graph = build_clustered_knn_graph_gpu::<f32>(
                 mat.as_ref(),

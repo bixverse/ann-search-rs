@@ -306,6 +306,7 @@ impl Benchmark for LocalJoinBench {
             42,
             use_cosine,
             Verbosity::Quiet,
+            &GpuLimits::from_client(&self.client),
             &self.client,
         )
         .expect("forest init failed");

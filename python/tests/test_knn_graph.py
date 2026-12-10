@@ -68,10 +68,22 @@ def test_self_only_row_is_rejected(build, floor, clustered):
 
 @pytest.mark.parametrize(("build", "floor"), BUILDERS[1:])
 def test_forced_cluster_split(build, floor, clustered, truth):
-    dist, ind = build(clustered, 10, n_clusters=3)
+    # More clusters than blobs, so cluster boundaries cut through blobs and the
+    # overlap and the merge have to recover the neighbours across them.
+    dist, ind = build(clustered, 10, n_clusters=5)
     assert ind.shape == dist.shape == (len(clustered), 10)
     assert (ind[:, 0] == np.arange(len(clustered))).all()
     assert recall(ind, truth) >= floor
+
+
+@pytest.mark.parametrize(("build", "floor"), BUILDERS[1:])
+@pytest.mark.parametrize(
+    "knobs",
+    [{"n_clusters": 0}, {"sample_frac": 0.0}, {"sample_frac": 1.5}, {"n_assign": 0}],
+)
+def test_bad_cluster_knobs_are_rejected(build, floor, clustered, knobs):
+    with pytest.raises(ValueError, match="must be"):
+        build(clustered, 10, **knobs)
 
 
 def test_cpu_keeps_float64(clustered):

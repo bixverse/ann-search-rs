@@ -26,9 +26,11 @@ pub(crate) const SENTINEL: u32 = SENTINEL_PID as u32;
 // Consts //
 ////////////
 
-/// Headroom left on the per-cluster device footprint when choosing `C`.
+/// Headroom left on the per-cluster device footprint.
 ///
-/// `0.6` tolerates a largest cluster two thirds above the mean before anything
+/// The planner sizes `C` so a cluster of the mean size uses this fraction of
+/// the budget, and the membership cap is the mean size divided by it. `0.6`
+/// tolerates a largest cluster two thirds above the mean before anything
 /// busts.
 pub(crate) const CLUSTER_BUDGET_FRACTION: f64 = 0.6;
 
@@ -91,9 +93,10 @@ pub(crate) const MIN_TRAIN_PER_CLUSTER: usize = 256;
 /// ### Returns
 ///
 /// `(centroids, n_split)`: the grown centroid set and how many clusters were
-/// split. Stops early, with a warning, when a round fails to shrink the largest
-/// cluster (duplicated points no k-means can separate) or the set reaches
-/// `MAX_CLUSTERS`; the oversized cluster then fails at allocation.
+/// split. Stops with a warning when a round fails to shrink the largest
+/// cluster (duplicated points no k-means can separate), when the set reaches
+/// `MAX_CLUSTERS` or after `MAX_SPLIT_ROUNDS` rounds; the oversized cluster
+/// then fails at allocation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn split_oversized_clusters<T, F>(
     data: &[T],
@@ -116,7 +119,9 @@ where
     let mut n_split = 0;
     let mut prev_max = usize::MAX;
 
-    for round in 0..MAX_SPLIT_ROUNDS {
+    // One round more than the split budget: the last only checks the sizes the
+    // final split left, so running out of rounds warns like any other stop.
+    for round in 0..=MAX_SPLIT_ROUNDS {
         let c_now = centroids.len() / dim;
         let centroid_norms: Vec<T> = if *metric == Dist::Cosine {
             centroids
@@ -145,7 +150,7 @@ where
         if max_count <= target {
             break;
         }
-        if max_count >= prev_max || c_now >= MAX_CLUSTERS {
+        if max_count >= prev_max || c_now >= MAX_CLUSTERS || round == MAX_SPLIT_ROUNDS {
             println!(
                 "[WARNING] Clustered NNDescent: largest cluster still holds {} points against a target of {}; stopping the split at {} clusters",
                 max_count.separate_with_underscores(),
@@ -470,10 +475,12 @@ unsafe impl<T> Sync for UnsafeRowPtr<T> {}
 /// row is rebuilt as the best `k` of its existing entries plus the cluster's
 /// `build_k` candidates.
 ///
-/// Deduplication is by sort rather than by membership scan: concatenating and
-/// sorting by `(distance, id)` puts any repeat of the same neighbour adjacent,
-/// so one linear pass removes it. A point that joined two clusters really does
-/// produce repeats.
+/// Deduplication is by sort rather than by membership scan: sorting by
+/// `(id, distance)` puts every repeat of the same neighbour adjacent with the
+/// smallest distance first, so one linear pass keeps the best copy, and a
+/// second sort ranks by distance. Sorting by distance first would not do:
+/// copies from two subgraphs can carry slightly different `f32` distances. A
+/// point that joined two clusters really does produce repeats.
 ///
 /// ### Params
 ///
@@ -858,5 +865,148 @@ mod tests {
             counts.iter().all(|&x| x <= target),
             "cluster sizes {counts:?} over target {target}"
         );
+    }
+
+    #[test]
+    fn test_smallest_cluster_count_edges() {
+        let bytes = |m: usize| m;
+        assert_eq!(smallest_cluster_count(0, 2, 0, bytes), 1);
+        assert_eq!(smallest_cluster_count(100, 2, 100, bytes), 1);
+        // 202 memberships: 101 per cluster at C = 2 is one over the budget.
+        assert_eq!(smallest_cluster_count(101, 2, 100, bytes), 3);
+        // Overlap 0 counts as 1.
+        assert_eq!(smallest_cluster_count(101, 0, 100, bytes), 2);
+        assert_eq!(smallest_cluster_count(101, 2, 0, bytes), MAX_CLUSTERS);
+    }
+
+    #[test]
+    fn test_partition_memberships_matches_capped_memberships() {
+        // Leaf ordering permutes within a cluster only: member sets and
+        // offsets must equal the unordered partition.
+        let (n, dim, c, m) = (300usize, 2usize, 3usize, 2usize);
+        let data: Vec<f32> = (0..n * dim)
+            .map(|idx| ((idx * 7919 + 13) % 997) as f32 * 0.1)
+            .collect();
+        let centroids = data[..c * dim].to_vec();
+        let ones = vec![1.0f32; c];
+        let assign = assign_all_parallel_top_m(
+            &data,
+            &[],
+            dim,
+            n,
+            &centroids,
+            &ones,
+            c,
+            m,
+            &Dist::SquaredEuclidean,
+        );
+        let cap = 180;
+        let (ref_members, ref_offsets, ref_dropped) = capped_memberships(
+            &data,
+            &[],
+            dim,
+            &centroids,
+            &ones,
+            &assign,
+            m,
+            c,
+            cap,
+            &Dist::SquaredEuclidean,
+        );
+        let (members, offsets, dropped) = partition_memberships(
+            &data,
+            &[],
+            dim,
+            n,
+            &centroids,
+            m,
+            cap,
+            Dist::SquaredEuclidean,
+            3,
+        );
+        assert_eq!(offsets, ref_offsets);
+        assert_eq!(dropped, ref_dropped);
+        for cl in 0..c {
+            let range = offsets[cl] as usize..offsets[cl + 1] as usize;
+            let mut a = members[range.clone()].to_vec();
+            let mut b = ref_members[range].to_vec();
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b, "cluster {cl}");
+        }
+    }
+
+    #[test]
+    fn test_split_stops_on_identical_points() {
+        let (n, dim) = (50usize, 2usize);
+        let data = vec![1.0f32; n * dim];
+        let (centroids, n_split) = split_oversized_clusters(
+            &data,
+            &[],
+            dim,
+            n,
+            data[..dim].to_vec(),
+            10,
+            &Dist::SquaredEuclidean,
+            1.0,
+            usize::MAX,
+            7,
+            |rows, _, pieces, _| Ok(rows[..dim].repeat(pieces)),
+        )
+        .unwrap();
+        // One split that could not shrink anything, then the stop.
+        assert_eq!(n_split, 1);
+        assert_eq!(centroids.len() / dim, n.div_ceil(10));
+    }
+
+    #[test]
+    fn test_split_stops_at_max_clusters() {
+        let (n, dim) = (5_000usize, 1usize);
+        let data = line_points(n);
+        let (centroids, n_split) = split_oversized_clusters(
+            &data,
+            &[],
+            dim,
+            n,
+            vec![0.0],
+            1,
+            &Dist::SquaredEuclidean,
+            1.0,
+            usize::MAX,
+            7,
+            |rows, _, pieces, _| Ok(rows[..pieces * dim].to_vec()),
+        )
+        .unwrap();
+        assert_eq!(n_split, 1);
+        assert_eq!(centroids.len() / dim, MAX_CLUSTERS);
+    }
+
+    #[test]
+    fn test_split_stops_after_max_split_rounds() {
+        // Each split peels off only the largest point, so the big cluster
+        // shrinks by one per round and never reaches the target.
+        let (n, dim) = (100usize, 1usize);
+        let data = line_points(n);
+        let (centroids, n_split) = split_oversized_clusters(
+            &data,
+            &[],
+            dim,
+            n,
+            vec![0.0],
+            90,
+            &Dist::SquaredEuclidean,
+            1.0,
+            usize::MAX,
+            7,
+            |rows, _, _, _| {
+                let mut sorted = rows.to_vec();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let top = sorted.len();
+                Ok(vec![sorted[top - 2], sorted[top - 1]])
+            },
+        )
+        .unwrap();
+        assert_eq!(n_split, MAX_SPLIT_ROUNDS);
+        assert_eq!(centroids.len() / dim, 1 + MAX_SPLIT_ROUNDS);
     }
 }

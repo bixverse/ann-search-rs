@@ -4104,12 +4104,12 @@ pub fn build_knn_graph_mlx(
 /// Build a raw kNN graph with NN-Descent on MLX in batches (experimental,
 /// Apple Silicon, f32 only). Counterpart of `build_clustered_knn_graph_gpu`.
 ///
-/// Partitions with k-means on a subsample and splits any cluster too large for
-/// one device buffer with a sub-k-means on its members. Every point joins its
-/// nearest cluster and, while that cluster has room, its second nearest.
-/// NN-Descent then runs one cluster at a time and the subgraphs merge into a
-/// global graph. Falls through to [`build_knn_graph_mlx`] when the dataset
-/// already fits.
+/// Partitions with k-means on a subsample and splits any oversized cluster
+/// with a sub-k-means on its members. Every point joins its nearest cluster
+/// and, while that cluster has room, its second nearest. NN-Descent then runs
+/// one cluster at a time and the subgraphs merge into a global graph. Falls
+/// through to [`build_knn_graph_mlx`] when the cluster count resolves to 1,
+/// which the planner returns when the dataset fits one buffer.
 ///
 /// ### Params
 ///
@@ -4126,7 +4126,9 @@ pub fn build_knn_graph_mlx(
 /// * `refine_knn` - 2-hop refinement sweeps per cluster (default 0)
 /// * `cluster_params` - Optional
 ///   [`crate::mlx::clustered_nndescent_mlx::ClusteredBuildParamsMlx`]; `None`
-///   plans the cluster count from the device's largest buffer
+///   plans the cluster count from the device's largest buffer. A
+///   caller-supplied `n_clusters` is not checked against the device: the
+///   caller guarantees its clusters fit
 /// * `seed` - Random seed
 /// * `verbosity` - See [`Verbosity`]
 ///
@@ -4883,12 +4885,12 @@ where
 }
 
 #[cfg(feature = "gpu")]
-/// Build a raw kNN graph on the GPU in balanced batches.
+/// Build a raw kNN graph on the GPU in batches.
 ///
 /// Batched counterpart to [`build_knn_graph_gpu`], for datasets whose working
 /// set does not fit a single GPU binding. Partitions with k-means on a
-/// subsample and splits any cluster too large for the device with a
-/// sub-k-means on its members. Every point joins its nearest cluster and, while
+/// subsample and splits any oversized cluster with a sub-k-means on its
+/// members. Every point joins its nearest cluster and, while
 /// that cluster has room, its second nearest. NN-Descent then runs one cluster
 /// at a time and the subgraphs merge into a global graph. Only one cluster is
 /// device-resident at a time.
@@ -4907,7 +4909,9 @@ where
 /// * `rho` - Local-join sampling rate (default 1.0, meaning no sampling)
 /// * `refine_knn` - 2-hop refinement sweeps per cluster (default 0)
 /// * `cluster_params` - Optional [`crate::gpu::clustered_nndescent_gpu::ClusteredBuildParams`];
-///   `None` plans the cluster count from the device limits
+///   `None` plans the cluster count from the device limits. A caller-supplied
+///   `n_clusters` is not checked against the device: the caller guarantees its
+///   clusters fit
 /// * `seed` - Random seed
 /// * `verbosity` - See [`Verbosity`]
 /// * `device` - CubeCL runtime device
@@ -4921,8 +4925,9 @@ where
 ///
 /// This trades speed for reach. NN-Descent is roughly `O(n^1.14)`, so `C`
 /// clusters with 2x overlap do more total distance work than one graph would,
-/// around 2x at `C = 2`. Whenever the dataset already fits, this falls through
-/// to [`build_knn_graph_gpu`] rather than paying that for nothing.
+/// around 2x at `C = 2`. When the cluster count resolves to 1, which the
+/// planner returns whenever the dataset already fits, this falls through to
+/// [`build_knn_graph_gpu`] rather than paying that for nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn build_clustered_knn_graph_gpu<T>(
     mat: impl AnnMatrix<T>,
@@ -4970,8 +4975,8 @@ where
 /// Build a kNN graph with NN-Descent on the GPU and return only the graph.
 ///
 /// Matrix in, graph out. Goes through [`build_clustered_knn_graph_gpu`], so a
-/// dataset past the device's per-binding limit is built in balanced batches
-/// and one that fits takes the unbatched path. Nothing but the graph is
+/// dataset past the device's per-binding limit is built in batches and one
+/// that fits takes the unbatched path. Nothing but the graph is
 /// returned.
 ///
 /// ### Params
@@ -5081,7 +5086,7 @@ where
 ///
 /// Matrix in, NSG out. The kNN graph goes through
 /// [`build_clustered_knn_graph_gpu`], so a dataset past the device's
-/// per-binding limit is built in balanced batches. The vectors move from the
+/// per-binding limit is built in batches. The vectors move from the
 /// kNN handoff into the NSG rather than being copied, and the kNN graph is
 /// dropped once the NSG is built. To sweep NSG parameters over one kNN graph,
 /// build it once and use [`build_nsg_from_gpu_knn`] instead.

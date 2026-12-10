@@ -594,9 +594,9 @@ impl IvfIndexMlx {
     /// * `data` - Database vectors, samples x features
     /// * `metric` - Distance metric. Manhattan is not supported.
     /// * `nlist` - Number of clusters (defaults to `sqrt(n)`)
-    /// * `k_means_params` - Optional [`KMeansTrainingParams`]; `iters`,
-    ///   `init` and `balanced` are honoured, `path` is ignored. Every
-    ///   iteration runs (no early stop).
+    /// * `k_means_params` - Optional [`KMeansTrainingParams`]; `algorithm`,
+    ///   `iters`, `init` and `balanced` are honoured, `path` is ignored.
+    ///   Every Lloyd iteration runs (no early stop).
     /// * `seed` - Random seed
     /// * `verbosity` - `Normal` prints start and end, `Detailed` adds the
     ///   k-means and the assignment
