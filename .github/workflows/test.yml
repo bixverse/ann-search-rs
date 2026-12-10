@@ -39,7 +39,9 @@ jobs:
       gpu-runs: |
         --release -p ann-search-gpu --features gpu-tests
         --release -p ann-search-rs --features gpu-tests,quantised,ndarray,serialise
-        -p ann-search-bench --all-features --examples --benches --no-run
+        -p ann-search-bench --features quantised,gpu,synthetic,serialise --examples --benches --no-run
+      # The bench line leaves out `mlx`: the runners have no mlx-c, so the MLX
+      # examples would find no MLX code to call.
       # Under lavapipe a kernel writing past its shared memory is a real heap
       # overflow; this makes it abort instead of passing.
       gpu-malloc-check: true
