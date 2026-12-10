@@ -5,6 +5,9 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
 ## 0.14.1
 
+- New `build_clustered_knn_graph_mlx()` (experimental): clustered NN-Descent
+  on MLX for datasets past one device buffer. Falls through to
+  `build_knn_graph_mlx()` when the data fits.
 - GPU NN-Descent (`build_knn_graph_gpu()`, `build_knn_graph_nndescent_gpu()`,
   the NN-Descent GPU index) builds past ~8.4M points on wgpu instead of failing
   on the 4 GiB buffer limit. Unchanged below that.
