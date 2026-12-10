@@ -17,6 +17,10 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
   `compute_norm_row()` to `utils`. Both are still in the prelude.
 - `AnnSearchErrors` variants no longer depend on features, except the two
   cubecl ones under `gpu`.
+- The batch-4 distance kernels now match the single-pair kernels to the bit
+  on every platform; before, the same pair could score a few ulps apart
+  depending on the entry point. Results can differ by ulps at the same seed.
+- AVX-512 machines get their own batch-4 kernels instead of the AVX2 ones.
 
 ### Folded in from the unreleased 0.14.1
 
