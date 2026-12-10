@@ -5,24 +5,33 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
 ## 0.15.0
 
-- Split into a workspace of sub-crates; `ann-search-rs` re-exports them under
-  the old paths. Results unchanged at the same seed.
+### Breaking
+
 - The `binary` feature is gone: `quantised` covers the binary indices.
 - `NsgIndex::build_from_gpu_knn()` is now `KnnGraphGpu::build_nsg()`.
 - `VectorDistanceAdc` moved to `ann-search-quantised`, `compute_norm_row()` to
   `utils`; both still in the prelude.
 - `AnnSearchErrors` variants no longer depend on features, bar the cubecl ones.
 - `gpu_forest_init()` takes the device limits as an argument.
-- Batch-4 distance kernels match the single-pair ones to the bit; results can
-  differ by ulps at the same seed. AVX-512 gets its own batch-4 kernels.
+
+### Features
+
+- Split into a workspace of sub-crates; `ann-search-rs` re-exports them under
+  the old paths. Results unchanged at the same seed.
 - New `build_clustered_knn_graph_mlx()` (experimental).
 - GPU NN-Descent builds past ~8.4M points on wgpu. Unchanged below that.
+- MLX k-means is faster at up to 64 centroids. Lloyd unchanged; e-means can
+  differ slightly at the same seed.
+- AVX-512 gets its own batch-4 distance kernels.
+
+### Changes
+
+- Batch-4 distance kernels match the single-pair ones to the bit; results can
+  differ by ulps at the same seed.
 - Clustered GPU NN-Descent partitions with e-means and caps cluster size.
   Results differ at the same seed when the data is split.
 - k-means|| seeding weights candidates by cluster size. k-means and IVF
   indices with up to 200 centroids differ at the same seed.
-- MLX k-means is faster at up to 64 centroids. Lloyd unchanged; e-means can
-  differ slightly at the same seed.
 
 ## 0.14.0
 

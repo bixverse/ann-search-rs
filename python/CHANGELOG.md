@@ -5,13 +5,13 @@ Changes to the `ann-search` Python package. The Rust crate it wraps,
 
 ## 0.8.1
 
-Requires `ann-search-rs` 0.14.1
+Requires `ann-search-rs` 0.15.0
 
 - GPU NN-Descent on wgpu (`knn_graph_nndescent_gpu()`, the `CagraGpuIndex`
   build) builds past ~8.4M points instead of failing on the 4 GiB buffer
-  limit, from `ann-search-rs` 0.14.1. Unchanged below that.
+  limit, from `ann-search-rs` 0.15.0. Unchanged below that.
 - `knn_graph_nndescent_gpu()` gives different results at the same seed when
-  it splits the data, from the new partition in `ann-search-rs` 0.14.1.
+  it splits the data, from the new partition in `ann-search-rs` 0.15.0.
 - `knn_graph_nndescent_gpu()` and `knn_graph_nndescent_mlx()` reject
   `n_clusters < 1`, `n_assign < 1` and `sample_frac` outside `(0, 1]`.
 - `knn_graph_nndescent_mlx()` splits a dataset too large for one MLX buffer
@@ -19,8 +19,9 @@ Requires `ann-search-rs` 0.14.1
   `sample_frac` and `n_assign` knobs of `knn_graph_nndescent_gpu()`.
   Unchanged below the limit.
 - IVF-family indices with up to 200 centroids give different results at the
-  same seed, from the k-means|| change in `ann-search-rs`
-  0.14.1.
+  same seed, from the k-means|| change in `ann-search-rs` 0.15.0.
+- Distances can differ by ulps at the same seed, from the batch-4 kernel fix
+  in `ann-search-rs` 0.15.0.
 
 ## 0.8.0
 
