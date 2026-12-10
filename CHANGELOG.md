@@ -3,7 +3,22 @@
 Changes to the `ann-search-rs` crate. The Python package `ann-search` has its
 own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
-## 0.14.1
+## 0.15.0
+
+- The crate is now a workspace: `ann-search-simd`, `ann-search-core`,
+  `ann-search-cpu`, `ann-search-quantised`, `ann-search-gpu`,
+  `ann-search-mlx` and `ann-search-synthetic`. `ann-search-rs` re-exports
+  them under the old module paths; depend on a sub-crate to pull in less.
+  Results unchanged at the same seed.
+- The `binary` feature is gone: `quantised` now covers the binary indices.
+- `NsgIndex::build_from_gpu_knn()` is now `KnnGraphGpu::build_nsg()`;
+  `build_nsg_from_gpu_knn()` is unchanged.
+- `VectorDistanceAdc` moved to `ann-search-quantised` and
+  `compute_norm_row()` to `utils`. Both are still in the prelude.
+- `AnnSearchErrors` variants no longer depend on features, except the two
+  cubecl ones under `gpu`.
+
+### Folded in from the unreleased 0.14.1
 
 - New `build_clustered_knn_graph_mlx()` (experimental): clustered NN-Descent
   on MLX for datasets past one device buffer. Falls through to
