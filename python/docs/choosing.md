@@ -247,7 +247,7 @@ numbers for build time, query time, recall and index size:
 
 Those runs use the same generators and seeds as
 [`ann_search.datasets`](api/datasets.md), so a Python measurement and a
-`cargo run --example gridsearch_hnsw` run see identical points.
+`cargo run -p ann-search-bench --example gridsearch_hnsw` run see identical points.
 
 Mind what they cover. The standard tables are 150k samples at 32 and 128
 dimensions, on one M1 Max, one run each. 128 dimensions only ever appears as

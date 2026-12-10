@@ -4,20 +4,20 @@ Below are benchmarks shown for the GPU-accelerated code. If you wish to run
 the version with GPU-accelerated exhaustive and IVF script, please use:
 
 ```bash
-cargo run --example gridsearch_gpu --features gpu --release
+cargo run -p ann-search-bench --example gridsearch_gpu --features gpu --release
 ```
 
 For the CAGRA style search, use:
 
 ```bash
-cargo run --example gridsearch_cagra --features gpu --release
+cargo run -p ann-search-bench --example gridsearch_cagra --features gpu --release
 ```
 
 If you wish to run the Navigating Spread-out Graph (NSG) version where the
 initial kNN is generated on the GPU, you can test this via:
 
 ```bash
-cargo run --example gridsearch_nsg_gpu --features gpu --release
+cargo run -p ann-search-bench --example gridsearch_nsg_gpu --features gpu --release
 ```
 
 As with the other benchmarks: index build, query against a 10% subsample with

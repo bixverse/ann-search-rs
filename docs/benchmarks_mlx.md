@@ -6,13 +6,13 @@ this is Apple Silicon only, f32 only, and needs the `mlx` feature plus an
 installed mlx-c (`brew install mlx-c`). Exhaustive and IVF:
 
 ```bash
-cargo run --example gridsearch_mlx --features mlx --release
+cargo run -p ann-search-bench --example gridsearch_mlx --features mlx --release
 ```
 
 For the CAGRA style search:
 
 ```bash
-cargo run --example gridsearch_cagra_mlx --features mlx --release
+cargo run -p ann-search-bench --example gridsearch_cagra_mlx --features mlx --release
 ```
 
 The parameters and data match the wgpu runs one to one, so the tables can be
@@ -22,7 +22,7 @@ NSG path.
 For the bare kNN graph, MLX against wgpu on the same data:
 
 ```bash
-cargo run --example bench_mlx_nndescent --features gpu,mlx --release
+cargo run -p ann-search-bench --example bench_mlx_nndescent --features gpu,mlx --release
 ```
 
 ## Table of Contents

@@ -7,38 +7,38 @@ integer kernels beat float ones. Below is how to run each example.
 **BF16:**
 
 ```bash
-cargo run --example gridsearch_bf16 --release --features quantised
+cargo run -p ann-search-bench --example gridsearch_bf16 --release --features quantised
 ```
 
 **SQ8:**
 
 ```bash
-cargo run --example gridsearch_sq8 --release --features quantised
+cargo run -p ann-search-bench --example gridsearch_sq8 --release --features quantised
 ```
 
 **Product quantisation (PQ):**
 
 ```bash
-cargo run --example gridsearch_pq --release --features quantised -- --dim 512 --data embedding --n-samples 50000
+cargo run -p ann-search-bench --example gridsearch_pq --release --features quantised -- --dim 512 --data embedding --n-samples 50000
 ```
 
 **Optimised product quantisation (OPQ):**
 
 ```bash
-cargo run --example gridsearch_opq --release --features quantised -- --dim 512 --data embedding --n-samples 50000
+cargo run -p ann-search-bench --example gridsearch_opq --release --features quantised -- --dim 512 --data embedding --n-samples 50000
 ```
 
 **HNSW on SQ8 codes:**
 
 ```bash
-cargo run --example gridsearch_hnsw_quantised --release --features quantised -- --dim 128 --data cell
+cargo run -p ann-search-bench --example gridsearch_hnsw_quantised --release --features quantised -- --dim 128 --data cell
 ```
 
 **SOAR-PQ and SOAR-OPQ:**
 
 ```bash
-cargo run --example gridsearch_soar_pq  --release --features quantised -- --dim 512 --data embedding --n-samples 50000
-cargo run --example gridsearch_soar_opq --release --features quantised -- --dim 512 --data embedding --n-samples 50000
+cargo run -p ann-search-bench --example gridsearch_soar_pq  --release --features quantised -- --dim 512 --data embedding --n-samples 50000
+cargo run -p ann-search-bench --example gridsearch_soar_opq --release --features quantised -- --dim 512 --data embedding --n-samples 50000
 ```
 
 As with the other benchmarks: index build, query against a 10% subsample with

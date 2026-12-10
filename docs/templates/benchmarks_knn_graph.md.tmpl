@@ -8,13 +8,13 @@ those paths and the searched ones they compete against.
 
 ```bash
 # CPU NN-Descent: build, self-beam and raw extract in one table
-cargo run --example gridsearch_nndescent --release
+cargo run -p ann-search-bench --example gridsearch_nndescent --release
 
 # GPU NN-Descent: the raw kNN graph across build_k and refinement
-cargo run --example knn_comparison_gpu --features gpu --release
+cargo run -p ann-search-bench --example knn_comparison_gpu --features gpu --release
 
 # Clustered GPU NN-Descent: cluster-count sweep for datasets past the binding limit
-cargo run --example gridsearch_clustered_nndescent --features gpu --release
+cargo run -p ann-search-bench --example gridsearch_clustered_nndescent --features gpu --release
 ```
 
 ## Table of Contents

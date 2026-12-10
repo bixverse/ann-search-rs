@@ -5,10 +5,10 @@ are run via:
 
 ```bash
 # Run with default parameters
-cargo run --example gridsearch_<INDEX> --release -- --distance euclidean
+cargo run -p ann-search-bench --example gridsearch_<INDEX> --release -- --distance euclidean
 
 # Override specific parameters
-cargo run --example gridsearch_<INDEX> --release -- --distance cosine
+cargo run -p ann-search-bench --example gridsearch_<INDEX> --release -- --distance cosine
 
 # Available parameters with their defaults:
 # --n-samples 150_000

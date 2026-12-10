@@ -220,7 +220,7 @@ Each returns `(X, labels)`, so ground-truth cluster labels come free. Output is
 float32.
 
 These are the same generators, same seeds, behind the benchmark tables in the
-Rust crate's `docs/`. A Python benchmark and a `cargo run --example
+Rust crate's `docs/`. A Python benchmark and a `cargo run -p ann-search-bench --example
 gridsearch_hnsw` run see identical points, and the Python test suite pins
 checksums taken from the Rust side to keep it that way.
 
