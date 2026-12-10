@@ -11,9 +11,13 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 - GPU NN-Descent (`build_knn_graph_gpu()`, `build_knn_graph_nndescent_gpu()`,
   the NN-Descent GPU index) builds past ~8.4M points on wgpu instead of failing
   on the 4 GiB buffer limit. Unchanged below that.
-- The clustered GPU NN-Descent caps each cluster's size, so one cluster no
-  longer takes almost every point. Results can differ at the same seed when
-  the cap applies.
+- The clustered GPU NN-Descent partitions with e-means instead of balanced
+  Lloyd, splits clusters that are too large, and caps each cluster's size, so
+  one cluster no longer takes almost every point. Results differ at the same
+  seed whenever the data is split.
+- A caller-supplied `n_clusters` on the clustered builds is not checked
+  against the device: the caller guarantees the clusters fit.
+- `gpu_forest_init()` takes the device limits as an argument.
 - k-means|| initialisation (the default up to 200 centroids, CPU, wgpu and
   MLX) weights its candidates by how many points they are nearest to before
   picking the seeds. k-means and IVF-family indices with up to 200 centroids

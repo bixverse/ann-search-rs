@@ -29,7 +29,7 @@ the [CHANGELOG](https://github.com/bixverse/ann-search-rs/blob/main/CHANGELOG.md
 | Quantised | BF16, SQ8 (exhaustive, IVF, HNSW), ZoomSQ8 (IVF, HNSW), PQ, OPQ, SOAR-PQ, SOAR-OPQ | `quantised` |
 | Binary | Bitwise (SimHash, PCA hashing, sign), RaBitQ (exhaustive, IVF, HNSW), SAQ (exhaustive, IVF, HNSW), TurboQuant, Quantised Graph | `binary` |
 | GPU (wgpu) | Exhaustive, IVF, CAGRA-style, NN-Descent and clustered NN-Descent kNN graphs | `gpu` |
-| GPU (MLX) | Exhaustive, IVF, CAGRA-style, NN-Descent | `mlx`, experimental |
+| GPU (MLX) | Exhaustive, IVF, CAGRA-style, NN-Descent and clustered NN-Descent kNN graphs | `mlx`, experimental |
 
 Distances: squared Euclidean, cosine, and Manhattan on a subset of the indices.
 
@@ -82,7 +82,7 @@ let row = graph.row(0); // k + 1 ids, the point itself first
 
 ```toml
 [dependencies]
-ann-search-rs = { version = "0.13", features = ["quantised", "binary"] }
+ann-search-rs = { version = "0.14", features = ["quantised", "binary"] }
 ```
 
 Optional features:
@@ -211,12 +211,16 @@ hand-written Metal kernels for top-k, the IVF cluster scan and the CAGRA beam
 search. On an M1 Max at 500k x 128, exhaustive self-kNN goes 47.7 s to 15.4 s
 against wgpu and the CAGRA build 6.2 s to 4.4 s. f32 only.
 
+`build_knn_graph_mlx` and `build_clustered_knn_graph_mlx` mirror their wgpu
+counterparts: a raw kNN graph, with the clustered one splitting a dataset too
+large for one MLX buffer into overlapping k-means clusters first.
+
 ```bash
 brew install mlx-c
 ```
 
 ```toml
-ann-search-rs = { version = "0.13", features = ["mlx"] }
+ann-search-rs = { version = "0.14", features = ["mlx"] }
 ```
 
 If mlx-c lives somewhere other than `/opt/homebrew`, set `MLX_C_PREFIX`. If it

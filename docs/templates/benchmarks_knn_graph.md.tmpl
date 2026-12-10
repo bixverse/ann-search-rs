@@ -204,21 +204,23 @@ gap widens accordingly.
 
 The whole dataset goes onto the device as one tensor for the plain GPU path, so
 it is bounded by the per-binding limit. Past that, `build_clustered_knn_graph_gpu`
-runs balanced k-means on a subsample, has every point join its two nearest
-clusters, runs NN-Descent per cluster against a shared client, and merges the
-subgraphs on the host. The overlap is what stitches the batch boundaries back
-together. `C = 1` dispatches straight to `build_knn_graph_gpu`, since the
+runs k-means (e-means by default) on a subsample, splits any cluster too large
+for its share of the budget, has every point join its nearest cluster and,
+while that cluster has room, its second nearest, runs NN-Descent per cluster
+against a shared client, and merges the subgraphs on the host. The overlap is
+what stitches the batch boundaries back together. `C = 1` dispatches straight to `build_knn_graph_gpu`, since the
 overlap is pure cost when the data already fits.
 
 **Tunable parameters:**
 
 - *Cluster count (C)*: How many batches to split into. `plan_cluster_count`
-  picks one from the device limits if you do not. The sweep runs 1, 2, 4, 8 and
+  picks one from the device limits if you do not; a count you give is not
+  checked against the device, so it is on you that the clusters fit. The sweep runs 1, 2, 4, 8 and
   16, with `C = 1` as the unbatched baseline.
 - *Sample fraction*: Fraction of the data used to train the batching centroids.
   10% here.
-- *Assignments per point*: Clusters each point joins. Two here; one is the
-  pessimistic case rather than the sane one.
+- *Assignments per point*: Clusters each point joins at most. Two here; one is
+  the pessimistic case rather than the sane one.
 
 Ground truth here is a CPU exhaustive self-query rather than the GPU one the
 unbatched comparison uses, which is why the sizes stop lower on this table.

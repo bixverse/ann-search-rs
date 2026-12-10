@@ -97,7 +97,7 @@ Release profile in `Cargo.toml` sets `lto = true` and `codegen-units = 1`. Relea
 - `ndarray`: accept `ndarray` 2-D arrays as input alongside faer matrices. Pulls in `ndarray` (range dep, `>=0.16, <0.18`). This makes `ndarray` a *public* dependency, which is why it is off by default: a downstream on a different major gets two incompatible `ArrayView2` types. The `(&[T], n, dim)` input works on any version without the feature.
 - `mimalloc`: swaps in `mimalloc` as the global allocator.
 - `accelerate` (default): routes dense GEMM through Apple Accelerate on macOS, no effect elsewhere.
-- `mlx`: experimental, Apple Silicon only. MLX backend via mlx-c (exhaustive, IVF, NN-Descent/CAGRA), f32 only. Without mlx-c the build warns and leaves `src/mlx/` out; `MLX_AVAILABLE` and `cfg(mlx_available)` say which.
+- `mlx`: experimental, Apple Silicon only. MLX backend via mlx-c (exhaustive, IVF, NN-Descent/CAGRA, clustered NN-Descent), f32 only. Without mlx-c the build warns and leaves `src/mlx/` out; `MLX_AVAILABLE` and `cfg(mlx_available)` say which.
 - `synthetic`: dataset generators (`src/synthetic/`) behind the gridsearch examples and benchmark tables.
 
 Every code path under `src/quantised/`, `src/binary/`, `src/gpu/`, `src/mlx/`, `src/serialise/` is behind its cfg. When editing, keep new items behind the correct `#[cfg(feature = "...")]`. The crate must still compile with default features off.
@@ -112,6 +112,7 @@ src/
   prelude.rs       # user-facing re-exports (Dist, KMeansTrainingParams, KnnResult, ...)
   errors.rs        # single AnnSearchErrors enum, thiserror-backed
   utils/           # SIMD dist, heaps, k-means and e-means (e_means.rs), tree/graph/nndescent helpers,
+                   # clustered NN-Descent partition and merge (knn_partition.rs),
                    # traits, input conversion (input.rs), striped locks
                    # (parallelism.rs), file staging
   cpu/             # CPU indices: annoy, ball_tree, exhaustive, hnsw, ivf,
@@ -127,7 +128,8 @@ src/
   gpu/             # exhaustive_gpu, ivf_gpu, nndescent_gpu, cagra_gpu_search,
                    # clustered_nndescent_gpu, forest_gpu, k_means_gpu,
                    # dist_gpu, topk_gpu
-  mlx/             # MLX backend: exhaustive, ivf, cagra, forest, nndescent, k_means
+  mlx/             # MLX backend: exhaustive, ivf, cagra, forest, nndescent,
+                   # clustered_nndescent, k_means
   synthetic/       # dataset generators (`synthetic` feature)
   serialise/       # IndexIo trait, save_index / load_index, bundle header
 benches/           # gpu_*_kernels.rs: GPU kernel microbenches (CubeCL Benchmark trait);
@@ -151,7 +153,7 @@ Every index follows the same pattern in `src/lib.rs`:
 
 NSG is the exception: it builds from an existing kNN graph, so alongside `build_nsg_index` (CPU kNN) and `build_nsg_index_gpu` (GPU kNN) there are `build_nsg_from_knn_index` and `build_nsg_from_gpu_knn`. The two matrix-in builders run the descent graph-only and move the vectors into the NSG.
 
-`build_knn_graph_gpu` and `build_clustered_knn_graph_gpu` are also exceptions: they return a bare `KnnGraphGpu` handoff with no query functions, for feeding NSG or unpacking raw kNN.
+`build_knn_graph_gpu` and `build_clustered_knn_graph_gpu` are also exceptions: they return a bare `KnnGraphGpu` handoff with no query functions, for feeding NSG or unpacking raw kNN. `build_knn_graph_mlx` and `build_clustered_knn_graph_mlx` do the same on MLX with `KnnGraphMlx`.
 
 `build_knn_graph_nndescent` and `build_knn_graph_nndescent_gpu` are the matrix-in, graph-out paths: they return a flat `KnnGraph<T>` (`n * k` `u32` ids, optional distances, `KNN_GRAPH_EMPTY` padding) and keep nothing else.
 
@@ -176,7 +178,7 @@ NSG is the exception: it builds from an existing kNN graph, so alongside `build_
 
 ### k-means and batched queries
 
-- Every IVF-family index trains with `KMeansTrainingParams` (CPU) or `KMeansGpuParams` (wgpu, MLX), whose `algorithm` is `KMeansAlgorithm::EMeans(EMeansParams)` by default; `Lloyd` is opt-in, and `iters` and balancing only apply to it. Both seed through `init`: k-means|| up to 200 centroids, random rows above. e-means revival only resets starved clusters, so it cannot repair a bad seed (one centroid across two blobs, two centroids in one).
+- Every IVF-family index trains with `KMeansTrainingParams` (CPU, MLX) or `KMeansGpuParams` (wgpu), whose `algorithm` is `KMeansAlgorithm::EMeans(EMeansParams)` by default; `Lloyd` is opt-in, and `iters` and balancing only apply to it. Both seed through `init`: k-means|| up to 200 centroids, random rows above. e-means revival only resets starved clusters, so it cannot repair a bad seed (one centroid across two blobs, two centroids in one).
 - `query_batch` on CPU IVF, IVF-ZoomSQ8, kMkNN and all six PQ/OPQ indices (exhaustive, IVF, SOAR) takes a cell-grouped or tiled batched path from a minimum query count up and falls back to per-query search below it. IVF-ZoomSQ8 widens each i8 code tile to `T` and scores residual queries with the same f32 GEMM; its self-kNN always takes the batched path.
 - The GEMM output rows of the IVF, IVF-ZoomSQ8 and kMkNN batched paths go through `push_l2_from_dots` / `push_cosine_from_dots` in `utils/heap_structs.rs`. They test eight scores at a time against the heap threshold so the miss path vectorises, and are `#[inline(never)]` on purpose: inlined into the batched-search closure the loop compiled scalar. New batched paths should use them rather than a per-element `if dist < heap.threshold()` loop.
 - IVF and SOAR PQ/OPQ precompute a per-cell lookup-table term, `nlist * m * 256 * sizeof(T)` bytes, skipped above 256 MiB. It is rebuilt on load and not serialised.
@@ -198,7 +200,7 @@ NSG is the exception: it builds from an existing kNN graph, so alongside `build_
 - Any new `Shared::new_slice` whose size depends on `k`, a graph degree or `dim` needs a plan function with a host-only test, not a constant. Any new grid dimension proportional to `n`, `nnz` or a cluster size goes through `grid_2d`, or through `checked_cube_count` when there is no free axis to flatten into.
 - `gpu/k_means_gpu.rs` holds the device-resident k-means: e-means (the default, `KMeansAlgorithm::EMeans`, shared with CPU and MLX) and Lloyd's loop (30 fixed iterations by default; FlashAssign, privatised counting-sort CSR, segmented centroid reduction, optional RAFT-style size balancing, Lloyd only). It is what `ivf_gpu.rs` trains *and* assigns with, and what the clustered NN-Descent partitions with. Its `KMeansGpuParams` is a separate struct from the CPU `KMeansTrainingParams`; the CSR rebuild is all `Atomic::fetch_add`, so on a runtime without u32 atomics the whole thing falls back to the CPU k-means rather than silently returning empty clusters.
 - `nndescent_core` splits the `[n, MAX_PROPOSALS]` proposal buffers into passes when they would bust one binding (`plan_proposal_passes`, a pure function of `GpuLimits`): pass `p` keeps only proposals whose receiver is `p` mod `passes`, in a `[ceil(n / passes), MAX_PROPOSALS]` buffer, and merges before the next. Every node gets the same proposals, so results match one pass; the cost is one extra local join per pass. Later passes read a per-iteration snapshot of `graph_idx` and only pass 0 clears the is-new flags, otherwise each pass would join a different graph. Shrinking `MAX_PROPOSALS` or merging between sender blocks instead both cost recall (measured).
-- `gpu/clustered_nndescent_gpu.rs` is the batched NN-Descent path for datasets past the per-binding limit even after `MAX_PROPOSAL_PASSES` proposal passes: balanced Lloyd's k-means on a subsample, every point joins its nearest cluster and, while that cluster has room, its second (`capped_memberships`, smallest margin first; plain top-2 overlap puts nearly every point into the most central cluster), `nndescent_core` runs per cluster against a shared client, subgraphs merge on the host. `plan_cluster_count` is a pure function of `GpuLimits` with host-only tests, like the other staging plans. `C = 1` dispatches straight to `build_knn_graph_gpu`, since the overlap is pure cost when the dataset already fits.
+- `gpu/clustered_nndescent_gpu.rs` is the batched NN-Descent path for datasets past the per-binding limit even after `MAX_PROPOSAL_PASSES` proposal passes, and `mlx/clustered_nndescent_mlx.rs` its MLX twin. Both share the host side in `utils/knn_partition.rs`: k-means (e-means by default) on a subsample, `split_oversized_clusters` breaks any cluster over the cap up with a sub-k-means on its members, every point joins its nearest cluster and, while that cluster has room, its second (`capped_memberships`, smallest margin first; plain top-2 overlap puts nearly every point into the most central cluster), then NN-Descent runs per cluster and `merge_cluster_into_global` folds the subgraphs together on the host. `plan_cluster_count` (wgpu) and `plan_cluster_count_mlx` are pure functions of the device limits with host-only tests, like the other staging plans. The cap and the split target derive from the cluster count, so a caller-supplied `n_clusters` is the caller's guarantee that the clusters fit; only the planner's count is sized from the device. `C = 1` dispatches straight to `build_knn_graph_gpu` / `build_knn_graph_mlx`, since the overlap is pure cost when the dataset already fits.
 - `WORKGROUP_SIZE_X` is 32, which matches Apple Silicon's plane size by coincidence rather than by design: **this crate uses no plane primitives**, every cross-thread reduction goes through `sync_cube()` plus shared memory. If you do add one, gate it on `plane_uniform(wg_size, &limits)` from `cubecl-utils-rs` and keep the existing kernel as the fallback arm, because a workgroup straddling two planes gives silently wrong answers.
 
 ### Errors
