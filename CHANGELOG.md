@@ -11,6 +11,9 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 - The clustered GPU NN-Descent caps each cluster's size, so one cluster no
   longer takes almost every point. Results can differ at the same seed when
   the cap applies.
+- MLX k-means (`k_means_clusters_mlx()`, the IVF MLX index) is much faster at
+  up to 64 centroids. Lloyd results are unchanged; e-means results can differ
+  slightly at the same seed.
 
 ## 0.14.0
 
