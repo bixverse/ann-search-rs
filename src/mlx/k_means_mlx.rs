@@ -3,7 +3,8 @@
 //! Assignment is a GEMM against the centroids plus a row argmin (the
 //! exhaustive index's top-k kernel at K = 1), tiled over the points so the
 //! `points x centroids` score matrix stays bounded. The
-//! centroid update is two `scatter_add`s (coordinate sums and counts) and a
+//! centroid update is one pass of coordinate sums and counts (a one-hot GEMM
+//! at small `k`, a `scatter_add` above it, see [`add_to_clusters`]) and a
 //! divide, so the whole loop stays lazy on the device and only the final
 //! centroids come back. Initialisation reuses the host [`fast_random_init`] /
 //! [`kmeans_parallel_init`], so the MLX and CPU k-means start from the same
@@ -38,6 +39,10 @@ const KMEANS_SCORE_TILE_BYTES: usize = 256 * 1024 * 1024;
 /// Floor on a centroid's squared norm before the cosine rescale, so an
 /// all-zero centroid does not turn into NaNs.
 const MIN_CENTROID_SQ_NORM: f32 = 1e-24;
+
+/// Largest centroid count whose cluster sums use the one-hot GEMM rather than
+/// `scatter_add`. The GEMM grows with `k`, the scatter's contention shrinks.
+const ONE_HOT_MAX_K: usize = 64;
 
 /////////////
 // Helpers //
@@ -134,6 +139,64 @@ impl CentroidOperands {
         let scores = Array::addmm(&self.add, x, &self.ct, self.alpha, 1.0, s)?;
         let (idx, _) = argmin.apply(&scores, rows, n_centroids, 1, s)?;
         idx.reshape(&[rows as i32], s)
+    }
+}
+
+/// The `0..k` column [`add_to_clusters`] builds its one-hot from, or `None`
+/// above [`ONE_HOT_MAX_K`], where it scatters instead.
+///
+/// ### Params
+///
+/// * `k` - Number of centroids
+/// * `s` - Stream to run on
+///
+/// ### Returns
+///
+/// `0..k` as a u32 `[k, 1]` column, or `None`
+fn one_hot_ids(k: usize, s: &Stream) -> Result<Option<Array>, AnnSearchErrors> {
+    if k > ONE_HOT_MAX_K {
+        return Ok(None);
+    }
+    Ok(Some(
+        Array::arange(k, MLX_UINT32, s)?.reshape(&[k as i32, 1], s)?,
+    ))
+}
+
+/// Add each row of `upd` into the accumulator row its assignment names.
+///
+/// At small `k` a `scatter_add` puts every row's atomics on a handful of
+/// addresses and serialises, so there the sums come from a one-hot GEMM.
+///
+/// ### Params
+///
+/// * `acc` - `[k, d1]` accumulator
+/// * `a` - u32 assignments, `[m]`
+/// * `upd` - Rows to add, `[m, d1]`
+/// * `m` - Rows in `upd`
+/// * `d1` - Row length of `upd`
+/// * `ids` - From [`one_hot_ids`]
+/// * `s` - Stream to run on
+///
+/// ### Returns
+///
+/// The (lazy) updated accumulator
+fn add_to_clusters(
+    acc: &Array,
+    a: &Array,
+    upd: &Array,
+    m: i32,
+    d1: i32,
+    ids: &Option<Array>,
+    s: &Stream,
+) -> Result<Array, AnnSearchErrors> {
+    match ids {
+        Some(ids) => {
+            let onehot = ids
+                .equal(&a.reshape(&[1, m], s)?, s)?
+                .astype(MLX_FLOAT32, s)?;
+            acc.add(&onehot.matmul(upd, s)?, s)
+        }
+        None => acc.scatter_add_rows(a, &upd.reshape(&[m, 1, d1], s)?, s),
     }
 }
 
@@ -295,10 +358,11 @@ pub fn train_centroids_mlx(
                 aug.extend_from_slice(row);
                 aug.push(1.0);
             }
-            (x, rows, Array::from_f32(&aug, &[rows as i32, 1, d1]))
+            (x, rows, Array::from_f32(&aug, &[rows as i32, d1]))
         })
         .collect();
     let argmin = argmin_kernel();
+    let ids = one_hot_ids(n_centroids, s)?;
 
     let zero = Array::scalar_f32(0.0);
     let one = Array::scalar_f32(1.0);
@@ -310,7 +374,7 @@ pub fn train_centroids_mlx(
         let mut assigns = Vec::with_capacity(tiles.len());
         for (x, rows, upd) in &tiles {
             let a = ops.assign(x, *rows, n_centroids, &argmin, s)?;
-            acc = acc.scatter_add_rows(&a, upd, s)?;
+            acc = add_to_clusters(&acc, &a, upd, *rows as i32, d1, &ids, s)?;
             assigns.push(a);
         }
         let sums = acc.slice(&[0, 0], &[k, dim as i32], s)?;
@@ -411,6 +475,7 @@ fn e_means_mlx(
     let argmin = argmin_kernel();
     let zero = Array::scalar_f32(0.0);
     let one = Array::scalar_f32(1.0);
+    let ids = one_hot_ids(n_centroids, s)?;
 
     let mut aug = Vec::with_capacity(n * (dim + 1));
     for row in data.chunks_exact(dim) {
@@ -444,7 +509,7 @@ fn e_means_mlx(
                 let xb = xa.take_rows(&idx, s)?;
                 let x = xb.slice(&[0, 0], &[m, d], s)?;
                 let a = ops.assign(&x, m as usize, n_centroids, &argmin, s)?;
-                acc = acc.scatter_add_rows(&a, &xb.reshape(&[m, 1, d1], s)?, s)?;
+                acc = add_to_clusters(&acc, &a, &xb, m, d1, &ids, s)?;
             }
 
             // EMA (Algorithm 1, line 8); untouched clusters keep their position

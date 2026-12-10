@@ -585,6 +585,16 @@ unsafe extern "C" {
     fn mlx_divide(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> c_int;
     fn mlx_maximum(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> c_int;
     fn mlx_greater(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> c_int;
+    fn mlx_equal(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> c_int;
+    fn mlx_matmul(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> c_int;
+    fn mlx_arange(
+        res: *mut mlx_array,
+        start: f64,
+        stop: f64,
+        step: f64,
+        dtype: mlx_dtype,
+        s: mlx_stream,
+    ) -> c_int;
     fn mlx_where(
         res: *mut mlx_array,
         condition: mlx_array,
@@ -793,6 +803,55 @@ impl Array {
     pub fn maximum(&self, b: &Array, s: &Stream) -> Result<Array, AnnSearchErrors> {
         op_into("mlx_maximum", |out| unsafe {
             mlx_maximum(out, self.raw, b.raw, s.raw)
+        })
+    }
+
+    /// Elementwise `self == b` as a bool array, broadcasting.
+    ///
+    /// ### Params
+    ///
+    /// * `b` - Right operand
+    /// * `s` - Stream to run on
+    ///
+    /// ### Returns
+    ///
+    /// The (lazy) result
+    pub fn equal(&self, b: &Array, s: &Stream) -> Result<Array, AnnSearchErrors> {
+        op_into("mlx_equal", |out| unsafe {
+            mlx_equal(out, self.raw, b.raw, s.raw)
+        })
+    }
+
+    /// Matrix product `self @ b`.
+    ///
+    /// ### Params
+    ///
+    /// * `b` - Right matrix
+    /// * `s` - Stream to run on
+    ///
+    /// ### Returns
+    ///
+    /// The (lazy) product
+    pub fn matmul(&self, b: &Array, s: &Stream) -> Result<Array, AnnSearchErrors> {
+        op_into("mlx_matmul", |out| unsafe {
+            mlx_matmul(out, self.raw, b.raw, s.raw)
+        })
+    }
+
+    /// `0, 1, ..., n - 1` as a 1-D array.
+    ///
+    /// ### Params
+    ///
+    /// * `n` - Length
+    /// * `dtype` - Element type
+    /// * `s` - Stream to run on
+    ///
+    /// ### Returns
+    ///
+    /// The (lazy) array
+    pub fn arange(n: usize, dtype: mlx_dtype, s: &Stream) -> Result<Array, AnnSearchErrors> {
+        op_into("mlx_arange", |out| unsafe {
+            mlx_arange(out, 0.0, n as f64, 1.0, dtype, s.raw)
         })
     }
 
