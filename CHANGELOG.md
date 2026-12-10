@@ -5,7 +5,29 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
 ## 0.15.0
 
+<<<<<<< HEAD
 **Breaking**
+=======
+- The crate is now a workspace: `ann-search-simd`, `ann-search-core`,
+  `ann-search-cpu`, `ann-search-quantised`, `ann-search-gpu`,
+  `ann-search-mlx` and `ann-search-synthetic`. `ann-search-rs` re-exports
+  them under the old module paths; depend on a sub-crate to pull in less.
+  Results unchanged at the same seed.
+- The `binary` feature is gone: `quantised` now covers the binary indices.
+- `NsgIndex::build_from_gpu_knn()` is now `KnnGraphGpu::build_nsg()`;
+  `build_nsg_from_gpu_knn()` is unchanged.
+- `utils::dist::VectorDistanceAdc` moved to
+  `quantised::pq_search::VectorDistanceAdc`, and `utils::knn_partition` to
+  `cpu::knn_partition`. `compute_norm_row()` moved to `utils`.
+  `VectorDistanceAdc` and `compute_norm_row()` are still in the prelude.
+- Every sub-crate has its own `accelerate` (default) and `ndarray` feature.
+- `AnnSearchErrors` variants no longer depend on features, except the two
+  cubecl ones under `gpu`.
+- The batch-4 distance kernels now match the single-pair kernels to the bit
+  on every platform; before, the same pair could score a few ulps apart
+  depending on the entry point. Results can differ by ulps at the same seed.
+- AVX-512 machines get their own batch-4 kernels instead of the AVX2 ones.
+>>>>>>> worktree-proud-painting-hamster
 
 - The `binary` feature is gone: `quantised` covers the binary indices.
 - `NsgIndex::build_from_gpu_knn()` is now `KnnGraphGpu::build_nsg()`.

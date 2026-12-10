@@ -10,6 +10,11 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
+default = ["accelerate"]
+## Routes the GEMM through Apple Accelerate on macOS (no effect elsewhere).
+accelerate = ["ann-search-core/accelerate"]
+## Accept `ndarray` 2-D arrays wherever a faer matrix is accepted.
+ndarray = ["ann-search-core/ndarray"]
 ## Enables GPU integration tests (requires a GPU on the machine). For CI.
 gpu-tests = []
 

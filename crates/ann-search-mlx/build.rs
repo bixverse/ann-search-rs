@@ -16,6 +16,10 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=MLX_C_PREFIX");
     println!("cargo::rustc-check-cfg=cfg(mlx_available)");
+    // MLX is Apple only: elsewhere the crate builds empty without a warning.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
     let prefix = PathBuf::from(
         std::env::var("MLX_C_PREFIX").unwrap_or_else(|_| DEFAULT_MLX_C_PREFIX.to_string()),
     );
