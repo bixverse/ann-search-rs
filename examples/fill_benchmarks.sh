@@ -298,6 +298,9 @@ case "$KIND" in
             "mlx_knn:euclidean:lowrank:64:500000|cargo run --example bench_mlx_nndescent --release --features gpu,mlx -- --distance euclidean --data lowrank --n-samples 500000 --dim 64"
             "mlx_knn:euclidean:lowrank:32:1000000|cargo run --example bench_mlx_nndescent --release --features gpu,mlx -- --distance euclidean --data lowrank --n-samples 1000000 --dim 32"
             "mlx_knn:euclidean:lowrank:64:1000000|cargo run --example bench_mlx_nndescent --release --features gpu,mlx -- --distance euclidean --data lowrank --n-samples 1000000 --dim 64"
+            "clustered_nnd_mlx:euclidean:lowrank:32:250000|cargo run --example gridsearch_clustered_nndescent_mlx --release --features mlx -- --distance euclidean --data lowrank --n-samples 250000"
+            "clustered_nnd_mlx:euclidean:lowrank:64:250000|cargo run --example gridsearch_clustered_nndescent_mlx --release --features mlx -- --distance euclidean --data lowrank --n-samples 250000 --dim 64"
+            "clustered_nnd_mlx:euclidean:lowrank:32:500000|cargo run --example gridsearch_clustered_nndescent_mlx --release --features mlx -- --distance euclidean --data lowrank --n-samples 500000"
         )
         ;;
     binary)

@@ -356,3 +356,7 @@ required-features = ["mlx"]
 [[example]]
 name = "gridsearch_cagra_mlx"
 required-features = ["mlx"]
+
+[[example]]
+name = "gridsearch_clustered_nndescent_mlx"
+required-features = ["mlx"]
