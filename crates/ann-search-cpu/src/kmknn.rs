@@ -825,7 +825,7 @@ where
 
     /// Query the index with a batch of vectors
     ///
-    /// From [`BATCH_MIN_QUERIES`] queries up, runs the batched search,
+    /// From `BATCH_MIN_QUERIES` queries up, runs the batched search,
     /// otherwise one [`KmknnIndex::query`] per query in parallel.
     ///
     /// ### Params
@@ -1020,7 +1020,7 @@ where
     /// Sort each cell's rows by distance to its centroid if they are not.
     ///
     /// Indices saved before the rows were sorted decode under the same
-    /// format, and [`KmknnIndex::annulus`] would silently cut neighbours from
+    /// format, and `KmknnIndex::annulus` would silently cut neighbours from
     /// them. Sorting on load keeps those files usable; a file already sorted
     /// only pays the check.
     ///

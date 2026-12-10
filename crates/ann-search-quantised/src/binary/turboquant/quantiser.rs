@@ -116,7 +116,7 @@ where
 
     /// Encode a single vector, allocating the output buffer.
     ///
-    /// Convenience wrapper around [`encode_vector_into`] that allocates and
+    /// Convenience wrapper around [`Self::encode_vector_into`] that allocates and
     /// returns the packed code buffer.
     ///
     /// ### Params

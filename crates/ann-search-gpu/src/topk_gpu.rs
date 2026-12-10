@@ -101,8 +101,8 @@ pub const RADIX_SELECT_MIN_K: usize = 80;
 /// * `k` - Neighbours per query
 /// * `wg` - Workgroup width
 /// * `surv_arrays` - Per-survivor `u32` arrays the kernel stages: two for
-///   [`radix_select_ivf_topk`] (key and position), three for
-///   [`radix_select_topk`], which also stages the id because its output buffer
+///   [`radix_select_ivf_topk()`] (key and position), three for
+///   [`radix_select_topk()`], which also stages the id because its output buffer
 ///   aliases its input
 ///
 /// ### Returns
@@ -112,10 +112,10 @@ pub fn radix_select_smem_bytes(k: usize, wg: usize, surv_arrays: usize) -> usize
     RADIX_BINS * 4 + wg * 4 + 2 * 4 + ST_SLOTS * 4 + surv_arrays * k * 4 + 4
 }
 
-/// Survivor arrays staged by [`radix_select_ivf_topk`].
+/// Survivor arrays staged by [`radix_select_ivf_topk()`].
 pub const SURV_ARRAYS_IVF: usize = 2;
 
-/// Survivor arrays staged by [`radix_select_topk`].
+/// Survivor arrays staged by [`radix_select_topk()`].
 pub const SURV_ARRAYS_DENSE: usize = 3;
 
 /// Whether the runtime implements the `u32` shared-memory atomics the histogram
@@ -247,7 +247,7 @@ pub fn radix_key<F: Float>(x: F) -> u32 {
     b ^ mask
 }
 
-/// Invert [`radix_key`], recovering the float from its sort key.
+/// Invert [`radix_key()`], recovering the float from its sort key.
 ///
 /// The chunk-accumulating exhaustive reducer reads the running top-k out of the
 /// same buffer it later writes, so re-reading a selected distance during the
@@ -256,7 +256,7 @@ pub fn radix_key<F: Float>(x: F) -> u32 {
 ///
 /// ### Params
 ///
-/// * `key` - Sort key produced by [`radix_key`]
+/// * `key` - Sort key produced by [`radix_key()`]
 ///
 /// ### Returns
 ///
@@ -270,7 +270,7 @@ pub fn radix_key_inv<F: Float>(key: u32) -> F {
     F::reinterpret(key ^ mask)
 }
 
-/// Host mirror of [`radix_key`], used to assert the kernel agrees.
+/// Host mirror of [`radix_key()`], used to assert the kernel agrees.
 ///
 /// ### Params
 ///

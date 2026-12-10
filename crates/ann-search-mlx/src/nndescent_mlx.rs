@@ -2,7 +2,7 @@
 //! optimisation that turns it into a navigational graph.
 //!
 //! A port of `ann_search_gpu::nndescent_gpu`: random init, random-projection
-//! forest init ([`crate::forest_mlx`]), then reverse candidates, local
+//! forest init (`crate::forest_mlx`), then reverse candidates, local
 //! join and proposal merge per iteration. Everything except the forest's
 //! projection GEMM is a custom Metal kernel; MLX has no op for graph work.
 //!

@@ -76,8 +76,8 @@ impl BlockedLayout {
 
 /// Re-pack a `TurboQuantStorage` into the blocked SIMD layout.
 ///
-/// Dispatches to [`repack_standard`] for 2-bit and 4-bit codes, and to
-/// [`repack_3bit`] for 3-bit codes. The resulting layout is consumed by
+/// Dispatches to `repack_standard` for 2-bit and 4-bit codes, and to
+/// `repack_3bit` for 3-bit codes. The resulting layout is consumed by
 /// the platform-specific SIMD scoring kernels.
 ///
 /// ### Params

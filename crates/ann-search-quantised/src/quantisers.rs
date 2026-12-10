@@ -403,7 +403,7 @@ where
         }
     }
 
-    /// Encode many vectors in parallel tiles of [`ENCODE_ROW_TILE`] rows
+    /// Encode many vectors in parallel tiles of `ENCODE_ROW_TILE` rows
     ///
     /// ### Params
     ///

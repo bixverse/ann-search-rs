@@ -694,7 +694,7 @@ const PLANE_MID_MIN_SMEM_BYTES: usize = 11 * 1024;
 /// walk.
 const PLANE_RERANK_MIN: usize = 32;
 
-/// Shared memory of [`cagra_beam_search_plane`] without its occupancy
+/// Shared memory of [`cagra_beam_search_plane()`] without its occupancy
 /// reserve: staged query, visited table, candidate list, parents and the
 /// merge staging.
 ///
@@ -967,7 +967,7 @@ fn row_dist<F: Float, S: Float, N: Size>(
 /// Each iteration claims the `expand_per_iter` best unexpanded entries,
 /// compacts their unvisited neighbours, scores them `lpn` lanes per row and
 /// merges the improvers. Same stopping rule and table reset as
-/// [`cagra_beam_search`].
+/// [`cagra_beam_search()`].
 ///
 /// With `r_trees > 0` the query also descends each router tree greedily to
 /// one leaf (right when its projection is above the partition median) and

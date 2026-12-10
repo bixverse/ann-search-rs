@@ -1543,7 +1543,7 @@ where
 
     /// Build only the kNN graph: matrix in, graph out, nothing retained.
     ///
-    /// See [`Self::build_graph_only`]; this flattens its graph and drops the
+    /// See `Self::build_graph_only`; this flattens its graph and drops the
     /// rest.
     ///
     /// ### Params

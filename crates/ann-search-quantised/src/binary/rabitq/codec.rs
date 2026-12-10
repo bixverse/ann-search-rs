@@ -1,7 +1,7 @@
 //! RaBitQ+ codec for the quantised graph index.
 //!
 //! Implements [`GraphCodec`] over multi-bit RaBitQ codes, so
-//! [`HnswQuantisedIndex`](crate::hnsw_quantised::index::HnswQuantisedIndex)
+//! [`HnswQuantisedIndex`]
 //! serves RaBitQ the same way it already serves uniform scalar quantisation.
 //! The index holds no float vectors: a vertex is its sign bits, its magnitude
 //! bits and three factors, which is what the RaBitQ reference's HNSW does and

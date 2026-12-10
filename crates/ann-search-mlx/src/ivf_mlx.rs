@@ -11,7 +11,7 @@
 //! 3. The queries are ordered by their nearest cluster (MLX `argsort`), so
 //!    neighbouring SIMD groups scan the same clusters and share cache.
 //! 4. The scan, one of three (see [`IvfScanMlx`]):
-//!    - Query-major ([`IVF_SCAN_BODY`]): one SIMD group per query walks its
+//!    - Query-major (`IVF_SCAN_BODY`): one SIMD group per query walks its
 //!      probed clusters and keeps a SIMD-cooperative top k. No task list and no
 //!      candidate buffer, but members are re-read for every query probing
 //!      them.
@@ -22,8 +22,8 @@
 //!      per-(query, probe) top k. Like the wgpu layout but with the task
 //!      list built on the device and a candidate buffer of k per probe
 //!      rather than every member. The dot products run either on registers
-//!      ([`IVF_CLUSTER_TILED_BODY`]) or on `simdgroup_matrix` tiles
-//!      ([`IVF_CLUSTER_MMA_BODY`]).
+//!      (`IVF_CLUSTER_TILED_BODY`) or on `simdgroup_matrix` tiles
+//!      (`IVF_CLUSTER_MMA_BODY`).
 //!
 //! The query-major and register-tiled scans compute distances directly, so
 //! there is no cancellation; the `simdgroup_matrix` one expands Euclidean.
@@ -387,12 +387,12 @@ pub enum IvfScanMlx {
     /// probe) lack when k approaches the cluster size.
     QueryMajor,
     /// The probe lists are inverted on the device into per-cluster task lists
-    /// and each member is scored against up to [`CLUSTER_SCAN_QT`] queries
-    /// with register accumulators, see [`IVF_CLUSTER_TILED_BODY`];
+    /// and each member is scored against up to `CLUSTER_SCAN_QT` queries
+    /// with register accumulators, see `IVF_CLUSTER_TILED_BODY`;
     /// per-(query, probe) top-k are merged after.
     ClusterMajor,
     /// Cluster-major with the dot products on `simdgroup_matrix` 8x8 tiles,
-    /// see [`IVF_CLUSTER_MMA_BODY`]. Euclidean goes through the
+    /// see `IVF_CLUSTER_MMA_BODY`. Euclidean goes through the
     /// `|x|^2 - 2 q.x + |q|^2` expansion, so near-ties can swap.
     ClusterMatrix,
     /// `ClusterMajor` while `k <= dim`, else `QueryMajor`. Cluster-major

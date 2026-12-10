@@ -1,7 +1,7 @@
 //! Annoy implementation in ann-search-rs. This is an in-memory implementation
 //! of Annoy in Rust.
 //!
-//! The trees ([`AnnoyTrees`]) are kept apart from the vectors so NN-Descent
+//! The trees (`AnnoyTrees`) are kept apart from the vectors so NN-Descent
 //! can route queries through them without holding a second copy of the data.
 //! Each tree is built by partitioning one `u32` permutation in place, so its
 //! leaves are contiguous ranges of that permutation and the build makes no

@@ -5,7 +5,7 @@
 //! vector is coded as its residual to the nearest of `nlist` k-means
 //! centroids in PCA space, as in IVF-SAQ.
 //!
-//! The block-scanned layout of [`crate::binary::saq::scan`] splits each code
+//! The block-scanned layout of `crate::binary::saq::scan` splits each code
 //! into a sign plane interleaved across 32 vectors and the packed low bits.
 //! A graph walk reads one vector at a time, where that layout touches a line
 //! per few dimensions, so here every vector's full-width codes sit in one

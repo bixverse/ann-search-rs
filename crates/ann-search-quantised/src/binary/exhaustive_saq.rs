@@ -4,7 +4,7 @@
 //!
 //! The PCA mean is the only centre: every vector is coded against it and the
 //! whole dataset is one cell, block-scanned as in
-//! [`crate::binary::saq::scan`]. An optional vector store reranks the best
+//! `crate::binary::saq::scan`. An optional vector store reranks the best
 //! estimates exactly.
 
 use bytemuck::Pod;
@@ -283,7 +283,7 @@ where
 
     /// Query a batch on the tiled path
     ///
-    /// Per tile of [`QUERY_TILE`] queries, the PCA projection and the segment
+    /// Per tile of `QUERY_TILE` queries, the PCA projection and the segment
     /// rotations are one GEMM each, then the queries scan in parallel. Same
     /// results as [`Self::query`] and [`Self::query_reranking`] up to float
     /// rounding.

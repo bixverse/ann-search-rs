@@ -1220,7 +1220,7 @@ pub fn merge_proposals<F: Float>(
     }
 }
 
-/// Cube-cooperative variant of [`merge_proposals`]: one cube per node.
+/// Cube-cooperative variant of [`merge_proposals()`]: one cube per node.
 ///
 /// The serial merge holds the whole `build_k` row in per-thread arrays and
 /// inserts proposals one at a time, which spills once `build_k` is large. Here
@@ -1246,7 +1246,7 @@ pub fn merge_proposals<F: Float>(
 /// * `prop_idx` - Proposal indices `[ceil(n / passes), max_proposals]`
 /// * `prop_dist` - Proposal distances, matching layout to `prop_idx`
 /// * `prop_count` - Proposals received per row, may exceed `max_proposals`;
-///   zeroed on read, as in [`merge_proposals`]
+///   zeroed on read, as in [`merge_proposals()`]
 /// * `update_counter` - Global improvement counter `[1]`
 /// * `n` - Number of nodes
 /// * `pass` - Proposal pass; row `r` belongs to node `r * passes + pass`
@@ -1429,7 +1429,7 @@ pub fn merge_proposals_coop<F: Float>(
     }
 }
 
-/// Shared-memory footprint of [`merge_proposals_coop`], in bytes.
+/// Shared-memory footprint of [`merge_proposals_coop()`], in bytes.
 ///
 /// Row and merged row (`build_k` ids and distances each), the proposals with
 /// their keep flags, and one counter per lane.
@@ -1451,8 +1451,8 @@ pub fn merge_coop_smem_bytes(build_k: usize, max_proposals: usize, elem_bytes: u
 
 /// Merge the proposal buffer into the graph with whichever kernel fits.
 ///
-/// [`merge_proposals_coop`] when its shared memory fits the device, the serial
-/// [`merge_proposals`] otherwise.
+/// [`merge_proposals_coop()`] when its shared memory fits the device, the serial
+/// [`merge_proposals()`] otherwise.
 ///
 /// ### Params
 ///

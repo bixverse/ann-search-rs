@@ -12,7 +12,7 @@
 //! Nothing new is needed on the kernel side. Taking four coordinates per nibble
 //! with levels `[-1, +1]` makes each 16-entry sub-table the signed sum of those
 //! four coordinates, which is exactly the shape
-//! [`build_query_lut`](crate::binary::turboquant::search::build_query_lut)
+//! [`build_query_lut`]
 //! already builds and the shape the scoring kernels already scan. The only
 //! adaptation is bit order: RaBitQ packs coordinate `d` into bit `d % 8`, and
 //! the blocked layout wants the lowest-indexed coordinate in the most

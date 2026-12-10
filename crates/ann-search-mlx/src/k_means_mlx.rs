@@ -5,7 +5,7 @@
 //! exhaustive index's top-k kernel at K = 1), tiled over the points so the
 //! `points x centroids` score matrix stays bounded. The
 //! centroid update is one pass of coordinate sums and counts (a one-hot GEMM
-//! at small `k`, a `scatter_add` above it, see [`add_to_clusters`]) and a
+//! at small `k`, a `scatter_add` above it, see `add_to_clusters`) and a
 //! divide, so the whole loop stays lazy on the device and only the final
 //! centroids come back. Initialisation reuses the host [`fast_random_init`] /
 //! [`kmeans_parallel_init`], so the MLX and CPU k-means start from the same
@@ -626,7 +626,7 @@ pub fn assign_all_mlx(
 /// k-means on MLX: train the centroids and assign every point.
 ///
 /// The MLX counterpart of `k_means_clusters_gpu`, for callers outside this
-/// crate: it runs on the default GPU stream, so no [`Stream`] crosses the
+/// crate: it runs on the default GPU stream, so no `Stream` crosses the
 /// API, and clears the MLX buffer cache before returning.
 ///
 /// ### Params

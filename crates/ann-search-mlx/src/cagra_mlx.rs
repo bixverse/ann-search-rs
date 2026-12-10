@@ -2,7 +2,7 @@
 //! navigational graph.
 //!
 //! Port of `ann_search_gpu::cagra_gpu_search` as one custom Metal kernel
-//! ([`BEAM_SOURCE`]). There is no dense algebra to hand to MLX here: the whole
+//! (`BEAM_SOURCE`). There is no dense algebra to hand to MLX here: the whole
 //! search is gathers and selection, so MLX only holds the buffers and
 //! dispatches. One SIMD group per query. The beam lives in registers, sorted,
 //! slot `b * 32 + lane` in lane `lane`; an insert is a `simd_sum` rank plus a

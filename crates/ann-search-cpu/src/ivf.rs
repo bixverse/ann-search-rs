@@ -469,7 +469,7 @@ where
 
     /// Query the index with a batch of vectors
     ///
-    /// From [`BATCH_MIN_QUERIES`] queries up, runs the cell-grouped batched
+    /// From `BATCH_MIN_QUERIES` queries up, runs the cell-grouped batched
     /// search, otherwise one [`IvfIndex::query`] per query in parallel.
     ///
     /// ### Params

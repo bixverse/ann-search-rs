@@ -861,7 +861,7 @@ fn encode_sign_based_into<T: Float>(vec: &[T], out: &mut [u8]) {
 ///
 /// - **SimHash**: Random orthogonalised projections
 /// - **PcaHashing**: Signs of the principal components that clear
-///   [`PCA_VARIANCE_EXPLAINED`], rotated by ITQ so variance is spread evenly across
+///   `PCA_VARIANCE_EXPLAINED`, rotated by ITQ so variance is spread evenly across
 ///   the bits, with every remaining bit filled by a random orthogonal
 ///   direction. The padding is the common case, not an edge case: on real data
 ///   only a few dozen components typically clear the floor.

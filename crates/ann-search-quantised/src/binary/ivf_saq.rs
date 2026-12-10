@@ -2,7 +2,7 @@
 //! splits them into segments with their own code widths, and encodes each
 //! IVF residual segment with CAQ. See [`crate::binary::saq`].
 //!
-//! The scan follows the reference, see [`crate::binary::saq::scan`]. Unlike
+//! The scan follows the reference, see `crate::binary::saq::scan`. Unlike
 //! the reference, an optional vector store reranks the best estimates exactly.
 
 use bytemuck::Pod;
@@ -422,7 +422,7 @@ where
 
     /// Query a batch on the tiled path
     ///
-    /// Per tile of [`QUERY_TILE`] queries, the PCA projection, the segment
+    /// Per tile of `QUERY_TILE` queries, the PCA projection, the segment
     /// rotations and the centroid distances are one GEMM each, then the
     /// queries scan in parallel. Same results as [`Self::query`] and
     /// [`Self::query_reranking`] up to float rounding.

@@ -508,7 +508,7 @@ where
     /// * `r` - Maximum out-degree
     /// * `l_build` - Beam width for the second pass
     /// * `l_build_pass1` - Beam width for the first pass, capped at `l_build`.
-    ///   `None` uses [`DEFAULT_L_BUILD_PASS1`], which is what you want: a wide
+    ///   `None` uses `DEFAULT_L_BUILD_PASS1`, which is what you want: a wide
     ///   first pass is both slower and worse. Pass `Some(l_build)` for the old
     ///   symmetric behaviour.
     /// * `alpha_pass1` - Pruning alpha for pass 1

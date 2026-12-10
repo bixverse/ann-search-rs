@@ -325,7 +325,7 @@ where
     /// * `k` - Number of neighbours to return
     /// * `use_gemm` - Force the GEMM path on or off. `None` picks by batch
     ///   size relative to the thread count, see
-    ///   [`GEMM_MIN_QUERIES_PER_THREAD`]. Both paths return exact distances,
+    ///   `GEMM_MIN_QUERIES_PER_THREAD`. Both paths return exact distances,
     ///   so this is a performance knob only.
     /// * `verbosity` - Prints start, progress and end at `Normal`
     ///

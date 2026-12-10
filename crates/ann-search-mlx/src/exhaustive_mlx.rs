@@ -1,7 +1,7 @@
 //! Exhaustive (flat) index on MLX.
 //!
 //! Per query tile MLX's GEMM materialises the `tile x n` distance matrix, then
-//! a custom Metal kernel ([`RowTopK`]) pulls the k smallest per row.
+//! a custom Metal kernel (`RowTopK`) pulls the k smallest per row.
 //! MLX's own `argpartition` was far too slow on 100k-wide rows, even split
 //! into blocks. Tiles are queued asynchronously so the host never waits
 //! between them.

@@ -4,7 +4,7 @@
 //! search. Each tree splits along coordinate axes selected randomly from
 //! the top highest-spread dimensions, providing diversity across trees.
 //!
-//! As with Annoy, the trees ([`KdTrees`]) are kept apart from the vectors and
+//! As with Annoy, the trees (`KdTrees`) are kept apart from the vectors and
 //! each tree partitions one `u32` permutation in place.
 
 use faer::RowRef;

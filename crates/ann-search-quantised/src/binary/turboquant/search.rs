@@ -586,7 +586,7 @@ pub fn ip_to_key(
 /// Reconstruct the metric distance from a ranking key.
 ///
 /// Inverse of [`ip_to_key`] composed with the distance definition; agrees with
-/// [`crate::binary::tq_dists::reconstruct_distance()`] for the same inputs.
+/// [`super::dists::reconstruct_distance()`] for the same inputs.
 ///
 /// ### Params
 ///

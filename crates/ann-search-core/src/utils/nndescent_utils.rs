@@ -333,7 +333,7 @@ where
 ///
 /// Safety rests on the caller partitioning the buffer: the graph writes are
 /// grouped by target node so no two threads touch the same `target * k` block,
-/// and the counting-sort scatter in [`UpdateGrouper::group`] hands out each
+/// and the counting-sort scatter in [`UpdateGrouper::group_counted`] hands out each
 /// slot exactly once.
 ///
 /// ### Fields
@@ -438,7 +438,7 @@ impl<T: Copy + Send + Sync> UpdateGrouper<T> {
     ///
     /// ### Returns
     ///
-    /// Grouper holding no scratch; the first [`UpdateGrouper::group`] sizes it.
+    /// Grouper holding no scratch; the first [`UpdateGrouper::group_counted`] sizes it.
     pub fn new() -> Self {
         Self {
             cursors: Vec::new(),

@@ -423,7 +423,7 @@ where
 
     /// Query a batch of vectors.
     ///
-    /// From [`BATCH_MIN_QUERIES`] queries up, runs the cell-grouped batched
+    /// From `BATCH_MIN_QUERIES` queries up, runs the cell-grouped batched
     /// search, otherwise one [`IvfZoomSq8Index::query`] per query in parallel.
     ///
     /// ### Params
