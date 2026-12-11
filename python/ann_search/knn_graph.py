@@ -53,6 +53,28 @@ def core_k(n_neighbors: int, include_self: bool) -> int:
 
 
 @beartype
+def check_cluster_knobs(
+    n_clusters: int | None, sample_frac: float | None, n_assign: int | None
+) -> None:
+    """Reject cluster knobs the batched GPU and MLX builds would silently clamp.
+
+    Args:
+        n_clusters: Clusters for the split build, or ``None``.
+        sample_frac: Fraction of the data the centroids train on, or ``None``.
+        n_assign: Clusters each point joins, or ``None``.
+
+    Raises:
+        ValueError: If any given knob is out of range.
+    """
+    if n_clusters is not None and n_clusters < 1:
+        raise ValueError(f"n_clusters must be >= 1, got {n_clusters}")
+    if sample_frac is not None and not 0.0 < sample_frac <= 1.0:
+        raise ValueError(f"sample_frac must be in (0, 1], got {sample_frac}")
+    if n_assign is not None and n_assign < 1:
+        raise ValueError(f"n_assign must be >= 1, got {n_assign}")
+
+
+@beartype
 def finish(
     out: tuple[np.ndarray, np.ndarray | None], sqrt: bool
 ) -> tuple[np.ndarray, np.ndarray] | np.ndarray:

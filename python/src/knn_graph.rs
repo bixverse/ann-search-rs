@@ -28,7 +28,9 @@ use ann_search_rs::gpu::clustered_nndescent_gpu::ClusteredBuildParams;
 use ann_search_rs::gpu::nndescent_gpu::NNDescentGpuKnnParams;
 
 #[cfg(mlx_available)]
-use ann_search_rs::build_knn_graph_mlx;
+use ann_search_rs::build_clustered_knn_graph_mlx;
+#[cfg(mlx_available)]
+use ann_search_rs::mlx::clustered_nndescent_mlx::ClusteredBuildParamsMlx;
 
 /////////////
 // Packing //
@@ -211,7 +213,8 @@ pub fn knn_graph_nndescent<'py>(
 /// kNN graph by NN-Descent on the wgpu device, without keeping an index.
 ///
 /// Datasets past the per-binding limit are split into overlapping k-means
-/// clusters and descended per cluster; below it the build runs in one piece.
+/// clusters and descended per cluster; below it the build runs in one piece
+/// unless `n_clusters` forces a split.
 ///
 /// ### Params
 ///
@@ -227,10 +230,10 @@ pub fn knn_graph_nndescent<'py>(
 /// * `rho` - Local-join sampling rate, or `None`
 /// * `refine_knn` - Two-hop refinement sweeps, or `None`
 /// * `n_clusters` - Clusters for the batched build, or `None` to plan from
-///   the device limits
+///   the device limits; a value is not checked against the device
 /// * `sample_frac` - Fraction of the data the cluster centroids train on, or
 ///   `None`
-/// * `n_assign` - Clusters each point joins, or `None`
+/// * `n_assign` - Clusters each point joins at most, or `None`
 /// * `seed` - Fixes the seed graph
 /// * `verbose` - `0` quiet, `1` normal, `2` detailed
 ///
@@ -313,7 +316,9 @@ pub fn knn_graph_nndescent_gpu<'py>(
 /// kNN graph by NN-Descent on MLX, without keeping an index.
 ///
 /// Runs on the calling thread, like every MLX path; see
-/// [`crate::mlx_handle`].
+/// [`crate::mlx_handle`]. A dataset too large for one MLX buffer is built in
+/// overlapping k-means clusters; below that the build runs in one piece unless
+/// `n_clusters` forces a split.
 ///
 /// ### Params
 ///
@@ -328,6 +333,11 @@ pub fn knn_graph_nndescent_gpu<'py>(
 /// * `delta` - Convergence threshold, or `None`
 /// * `rho` - Local-join sampling rate, or `None`
 /// * `refine_knn` - Two-hop refinement sweeps, or `None`
+/// * `n_clusters` - Clusters for the batched build, or `None` to plan from
+///   the device's largest buffer; a value is not checked against the device
+/// * `sample_frac` - Fraction of the data the cluster centroids train on, or
+///   `None`
+/// * `n_assign` - Clusters each point joins at most, or `None`
 /// * `seed` - Fixes the seed graph
 /// * `verbose` - `0` quiet, `1` normal, `2` detailed
 ///
@@ -338,7 +348,8 @@ pub fn knn_graph_nndescent_gpu<'py>(
 #[pyfunction]
 #[pyo3(signature = (
     x, *, metric, k, include_self, return_distance, build_k = None, max_iters = None,
-    n_trees = None, delta = None, rho = None, refine_knn = None, seed = 42, verbose = 0
+    n_trees = None, delta = None, rho = None, refine_knn = None, n_clusters = None,
+    sample_frac = None, n_assign = None, seed = 42, verbose = 0
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn knn_graph_nndescent_mlx<'py>(
@@ -354,13 +365,26 @@ pub fn knn_graph_nndescent_mlx<'py>(
     delta: Option<f32>,
     rho: Option<f32>,
     refine_knn: Option<usize>,
+    n_clusters: Option<usize>,
+    sample_frac: Option<f32>,
+    n_assign: Option<usize>,
     seed: usize,
     verbose: usize,
 ) -> PyResult<QueryOut<'py>> {
     let a = crate::mlx_handle::f32_array(x)?;
     let (data, n, dim) = crate::convert::flat(&a)?;
+    let cluster =
+        (n_clusters.is_some() || sample_frac.is_some() || n_assign.is_some()).then(|| {
+            let d = ClusteredBuildParamsMlx::default();
+            ClusteredBuildParamsMlx {
+                n_clusters,
+                sample_frac: sample_frac.unwrap_or(d.sample_frac),
+                n_assign: n_assign.unwrap_or(d.n_assign),
+                ..d
+            }
+        });
     let g = crate::mlx_handle::detach(py, || {
-        build_knn_graph_mlx(
+        build_clustered_knn_graph_mlx(
             (data, n, dim),
             &metric,
             Some(k),
@@ -370,6 +394,7 @@ pub fn knn_graph_nndescent_mlx<'py>(
             delta,
             rho,
             refine_knn,
+            cluster,
             seed,
             parse_annsearch_verbosity(verbose),
         )

@@ -27,9 +27,9 @@ the [CHANGELOG](https://github.com/bixverse/ann-search-rs/blob/main/CHANGELOG.md
 | Graphs | HNSW, NN-Descent, Vamana, NSG, RNN-Descent, PiPNN | default |
 | Clustered | IVF, SOAR | default |
 | Quantised | BF16, SQ8 (exhaustive, IVF, HNSW), ZoomSQ8 (IVF, HNSW), PQ, OPQ, SOAR-PQ, SOAR-OPQ | `quantised` |
-| Binary | Bitwise (SimHash, PCA hashing, sign), RaBitQ (exhaustive, IVF, HNSW), SAQ (exhaustive, IVF, HNSW), TurboQuant, Quantised Graph | `binary` |
+| Binary | Bitwise (SimHash, PCA hashing, sign), RaBitQ (exhaustive, IVF, HNSW), SAQ (exhaustive, IVF, HNSW), TurboQuant, Quantised Graph | `quantised` |
 | GPU (wgpu) | Exhaustive, IVF, CAGRA-style, NN-Descent and clustered NN-Descent kNN graphs | `gpu` |
-| GPU (MLX) | Exhaustive, IVF, CAGRA-style, NN-Descent | `mlx`, experimental |
+| GPU (MLX) | Exhaustive, IVF, CAGRA-style, NN-Descent and clustered NN-Descent kNN graphs | `mlx`, experimental |
 
 Distances: squared Euclidean, cosine, and Manhattan on a subset of the indices.
 
@@ -44,7 +44,7 @@ SAQ (Li et al., SIGMOD 2026) spends an average bit budget per dimension
 unevenly: the data are rotated into their principal components, and a
 dynamic programme gives the high-variance segments wider codes than the
 tail. Exhaustive and IVF SAQ re-rank from the same optional store; the HNSW
-variant needs `quantised` as well and answers from the codes alone.
+variant answers from the codes alone.
 
 ZoomSQ8 is SQ8 for the low-dimensional embeddings single cell lives on (PCA,
 scVI, Harmony). Each vector is coded as its residual to a k-means cell
@@ -82,12 +82,13 @@ let row = graph.row(0); // k + 1 ids, the point itself first
 
 ```toml
 [dependencies]
-ann-search-rs = { version = "0.13", features = ["quantised", "binary"] }
+ann-search-rs = { version = "0.15", features = ["quantised"] }
 ```
 
 Optional features:
 
-- `quantised`, `binary`, `gpu`, `mlx`: the index families above.
+- `quantised`, `gpu`, `mlx`: the index families above. `quantised` covers the
+  binary indices too.
 - `serialise`: save indices to disk and load them back.
 - `ndarray`: accept `ndarray` 2-D arrays. Off by default, since it makes
   `ndarray` a public dependency.
@@ -95,6 +96,20 @@ Optional features:
 - `mimalloc`: mimalloc as the global allocator.
 - `accelerate` (default): routes dense GEMM through Apple Accelerate on macOS.
   No effect elsewhere. Turn it off with `default-features = false`.
+
+`ann-search-rs` is a meta crate over a workspace. To pull in less, depend on
+the part you need; the module paths match (`ann_search_rs::cpu::hnsw` is
+`ann_search_cpu::hnsw`):
+
+| Crate | What | Pulls in |
+|---|---|---|
+| `ann-search-simd` | SIMD distance kernels, runtime-dispatched (scalar, SSE, AVX2, AVX-512, NEON) | `wide`, `num-traits` |
+| `ann-search-core` | Traits, errors, input conversion, k-means and e-means, GEMM, heaps, graph helpers | faer, rayon |
+| `ann-search-cpu` | The default CPU indices | core |
+| `ann-search-quantised` | Quantised and binary indices | cpu |
+| `ann-search-gpu` | wgpu indices and kNN graphs | cpu, CubeCL |
+| `ann-search-mlx` | MLX indices and kNN graphs | cpu, mlx-c |
+| `ann-search-synthetic` | The dataset generators | faer, rand |
 
 ## Usage
 
@@ -128,10 +143,11 @@ row-major slice with its shape. Rows are samples, columns are features, always:
 let index = build_hnsw_index((flat.as_slice(), 10_000, 32), 16, 100, "euclidean", 42, Verbosity::Quiet)?;
 ```
 
-The `examples/gridsearch_*.rs` scripts run every index across a parameter grid.
-Quickest way to see how one behaves on your kind of data. The microbenches and
-profiling drivers live in `benches/` (`bench_*.rs`, `profile_*.rs`) but still run
-as examples, e.g. `cargo run --example profile_hnsw --release`. Moreover, every build
+The `gridsearch_*` examples in `crates/ann-search-bench/examples/` run every
+index across a parameter grid. Quickest way to see how one behaves on your kind
+of data. The microbenches and profiling drivers live in
+`crates/ann-search-bench/benches/` (`bench_*.rs`, `profile_*.rs`) but still run
+as examples, e.g. `cargo run -p ann-search-bench --example profile_hnsw --release`. Moreover, every build
 and query takes a `Verbosity`. `Quiet` prints nothing but warnings. `Normal`
 prints one line at the start and end of a build or query, plus a progress line
 every 100_000 queried samples. `Detailed` adds the timed build stages and
@@ -180,9 +196,9 @@ PQ), low-rank manifolds with lineage trajectories, and a mock of
 foundation-model cell embeddings. To rerun one:
 
 ```bash
-cargo run --example gridsearch_hnsw --release
-cargo run --example gridsearch_ivf --release -- --n-samples 500000 --dim 128 --distance cosine
-cargo run --example gridsearch_pq --release --features quantised
+cargo run -p ann-search-bench --example gridsearch_hnsw --release
+cargo run -p ann-search-bench --example gridsearch_ivf --release -- --n-samples 500000 --dim 128 --distance cosine
+cargo run -p ann-search-bench --example gridsearch_pq --release --features quantised
 ```
 
 The tables are generated without Accelerate, so they show what Linux and
@@ -211,12 +227,16 @@ hand-written Metal kernels for top-k, the IVF cluster scan and the CAGRA beam
 search. On an M1 Max at 500k x 128, exhaustive self-kNN goes 47.7 s to 15.4 s
 against wgpu and the CAGRA build 6.2 s to 4.4 s. f32 only.
 
+`build_knn_graph_mlx` and `build_clustered_knn_graph_mlx` mirror their wgpu
+counterparts: a raw kNN graph, with the clustered one splitting a dataset too
+large for one MLX buffer into overlapping k-means clusters first.
+
 ```bash
 brew install mlx-c
 ```
 
 ```toml
-ann-search-rs = { version = "0.13", features = ["mlx"] }
+ann-search-rs = { version = "0.15", features = ["mlx"] }
 ```
 
 If mlx-c lives somewhere other than `/opt/homebrew`, set `MLX_C_PREFIX`. If it

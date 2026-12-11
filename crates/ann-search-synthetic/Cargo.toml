@@ -1,0 +1,16 @@
+[package]
+name = "ann-search-synthetic"
+description = "Synthetic dataset generators with realistic single-cell structure, used by the ann-search-rs benchmarks."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+faer.workspace = true
+num-traits.workspace = true
+rand.workspace = true
+rand_distr.workspace = true

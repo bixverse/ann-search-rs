@@ -1,6 +1,6 @@
 [package]
 name = "ann-search-py"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 authors = ["Gregor Lueg <gregorlueg@me.com>"]
 license = "MIT"
@@ -21,7 +21,7 @@ gpu = ["ann-search-rs/gpu", "dep:cubecl"]
 mlx = ["ann-search-rs/mlx"]
 
 [dependencies]
-ann-search-rs = { path = "..", default-features = false, features = ["accelerate", "binary", "quantised", "serialise", "synthetic"] }
+ann-search-rs = { path = "../crates/ann-search-rs", default-features = false, features = ["accelerate", "quantised", "serialise", "synthetic"] }
 cubecl = { version = "0.11.0", features = ["wgpu"], optional = true }
 num-traits = "0.2"
 faer = { version = "0.24.4", default-features = false, features = ["std", "rayon", "sparse-linalg", "rand"] }

@@ -3,8 +3,20 @@ name: Test the package
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'python/**'
+      - 'docs/**'
+      - '**/*.md'
+      - '.claude/**'
+      - '.github/workflows/python-*.yml'
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - 'python/**'
+      - 'docs/**'
+      - '**/*.md'
+      - '.claude/**'
+      - '.github/workflows/python-*.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -12,12 +24,25 @@ concurrency:
 
 jobs:
   test:
-    uses: bixverse/actions/.github/workflows/rust-test.yml@v1
+    uses: bixverse/actions/.github/workflows/rust-workspace-test.yml@v1
     with:
-      cpu-args: '--release --features binary,quantised,gpu,ndarray,serialise'
-      # Windows drops gpu.
-      windows-cpu-args: '--release --features binary,ndarray,quantised,serialise'
+      cpu-runs: |
+        --release -p ann-search-simd --all-features
+        --release -p ann-search-synthetic
+        --release -p ann-search-core --features ndarray,serialise
+        --release -p ann-search-cpu --features serialise
+        --release -p ann-search-quantised --features serialise
+        --release -p ann-search-rs --features quantised,ndarray,serialise
       # gpu-tests uses GPU backends for shared memory, which does not behave on
-      # Windows, so the GPU lane is Linux and macOS only.
-      gpu-args: '--release --features binary,gpu,gpu-tests,ndarray,quantised,serialise'
+      # Windows, so the GPU lane is Linux and macOS only. It also runs
+      # cpu-runs, so the CPU lane is Windows only.
+      gpu-runs: |
+        --release -p ann-search-gpu --features gpu-tests
+        --release -p ann-search-rs --features gpu-tests,quantised,ndarray,serialise
+        -p ann-search-bench --features quantised,gpu,synthetic,serialise --examples --benches --no-run
+      # The bench line leaves out `mlx`: the runners have no mlx-c, so the MLX
+      # examples would find no MLX code to call.
+      # Under lavapipe a kernel writing past its shared memory is a real heap
+      # overflow; this makes it abort instead of passing.
+      gpu-malloc-check: true
     secrets: inherit

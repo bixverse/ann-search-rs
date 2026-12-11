@@ -6,13 +6,13 @@ this is Apple Silicon only, f32 only, and needs the `mlx` feature plus an
 installed mlx-c (`brew install mlx-c`). Exhaustive and IVF:
 
 ```bash
-cargo run --example gridsearch_mlx --features mlx --release
+cargo run -p ann-search-bench --example gridsearch_mlx --features mlx --release
 ```
 
 For the CAGRA style search:
 
 ```bash
-cargo run --example gridsearch_cagra_mlx --features mlx --release
+cargo run -p ann-search-bench --example gridsearch_cagra_mlx --features mlx --release
 ```
 
 The parameters and data match the wgpu runs one to one, so the tables can be
@@ -22,7 +22,7 @@ NSG path.
 For the bare kNN graph, MLX against wgpu on the same data:
 
 ```bash
-cargo run --example bench_mlx_nndescent --features gpu,mlx --release
+cargo run -p ann-search-bench --example bench_mlx_nndescent --features gpu,mlx --release
 ```
 
 ## Table of Contents
@@ -32,6 +32,7 @@ cargo run --example bench_mlx_nndescent --features gpu,mlx --release
 - [CAGRA style index](#cagra-type-querying)
 - [CAGRA index on larger data](#cagra-on-larger-data-sets)
 - [kNN graph generation](#knn-graph-generation)
+- [Clustered NN-Descent](#clustered-nn-descent)
 
 ### MLX exhaustive and IVF vs CPU exhaustive
 
@@ -264,5 +265,45 @@ exhaustive self-kNN.
 <summary><b>kNN generation (1m samples; 64 dimensions)</b>:</summary>
 <pre><code>
 <!-- BENCH:mlx_knn:euclidean:lowrank:64:1000000 -->
+</code></pre>
+</details>
+
+---
+
+### Clustered NN-Descent
+
+`build_clustered_knn_graph_mlx` is the MLX twin of the
+[clustered wgpu build](benchmarks_knn_graph.md#clustered-gpu-nn-descent): k-means
+(e-means by default) on a subsample, oversized clusters split, every point in
+its nearest cluster and, while that cluster has room, its second nearest,
+NN-Descent per cluster and a host-side merge. It exists for datasets past one
+MLX buffer; here the cluster count is forced so the cost of batching shows on
+data that would fit. The sweep runs 1, 2, 4, 8 and 16 clusters with a 10%
+training sample and two assignments per point, `C = 1` being the unbatched
+path. Recall is against a CPU exhaustive self-kNN; read the fill column before
+the timings.
+
+<details>
+<summary><b>Clustered MLX NN-Descent (250k samples; 32 dimensions)</b>:</summary>
+<pre><code>
+<!-- BENCH:clustered_nnd_mlx:euclidean:lowrank:32:250000 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Clustered MLX NN-Descent (250k samples; 64 dimensions)</b>:</summary>
+<pre><code>
+<!-- BENCH:clustered_nnd_mlx:euclidean:lowrank:64:250000 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Clustered MLX NN-Descent (500k samples; 32 dimensions)</b>:</summary>
+<pre><code>
+<!-- BENCH:clustered_nnd_mlx:euclidean:lowrank:32:500000 -->
 </code></pre>
 </details>

@@ -16,8 +16,10 @@ Beyond that:
   building an approximate index starts paying for itself is further out than
   you'd guess. Measure it on your data rather than assuming.
 - **You want the full self-kNN graph**, as for UMAP or a scanpy neighbourhood
-  graph: `knn_graph_nndescent()`, or `knn_graph_nndescent_gpu()` on a GPU. They
-  run NN-Descent's graph-only build and keep no index. If you also want to
+  graph: `knn_graph_nndescent()`, or `knn_graph_nndescent_gpu()` on a GPU
+  (`knn_graph_nndescent_mlx()` on Apple Silicon). They run NN-Descent's
+  graph-only build and keep no index. The device builders split a dataset too
+  large for one buffer into overlapping k-means clusters. If you also want to
   query the graph later, `NNDescentIndex` and then `extract_knn()`.
 - **You need exactness but brute force is too slow**: `KmknnIndex`. Recall is 1
   by construction. The triangle-inequality bounds go slack as the
@@ -245,7 +247,7 @@ numbers for build time, query time, recall and index size:
 
 Those runs use the same generators and seeds as
 [`ann_search.datasets`](api/datasets.md), so a Python measurement and a
-`cargo run --example gridsearch_hnsw` run see identical points.
+`cargo run -p ann-search-bench --example gridsearch_hnsw` run see identical points.
 
 Mind what they cover. The standard tables are 150k samples at 32 and 128
 dimensions, on one M1 Max, one run each. 128 dimensions only ever appears as

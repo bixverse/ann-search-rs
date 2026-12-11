@@ -8,13 +8,13 @@ those paths and the searched ones they compete against.
 
 ```bash
 # CPU NN-Descent: build, self-beam and raw extract in one table
-cargo run --example gridsearch_nndescent --release
+cargo run -p ann-search-bench --example gridsearch_nndescent --release
 
 # GPU NN-Descent: the raw kNN graph across build_k and refinement
-cargo run --example knn_comparison_gpu --features gpu --release
+cargo run -p ann-search-bench --example knn_comparison_gpu --features gpu --release
 
 # Clustered GPU NN-Descent: cluster-count sweep for datasets past the binding limit
-cargo run --example gridsearch_clustered_nndescent --features gpu --release
+cargo run -p ann-search-bench --example gridsearch_clustered_nndescent --features gpu --release
 ```
 
 ## Table of Contents
@@ -407,21 +407,23 @@ GPU-kNN bk=3x refine=2                                16_664.49         0.00    
 
 The whole dataset goes onto the device as one tensor for the plain GPU path, so
 it is bounded by the per-binding limit. Past that, `build_clustered_knn_graph_gpu`
-runs balanced k-means on a subsample, has every point join its two nearest
-clusters, runs NN-Descent per cluster against a shared client, and merges the
-subgraphs on the host. The overlap is what stitches the batch boundaries back
-together. `C = 1` dispatches straight to `build_knn_graph_gpu`, since the
+runs k-means (e-means by default) on a subsample, splits any cluster too large
+for its share of the budget, has every point join its nearest cluster and,
+while that cluster has room, its second nearest, runs NN-Descent per cluster
+against a shared client, and merges the subgraphs on the host. The overlap is
+what stitches the batch boundaries back together. `C = 1` dispatches straight to `build_knn_graph_gpu`, since the
 overlap is pure cost when the data already fits.
 
 **Tunable parameters:**
 
 - *Cluster count (C)*: How many batches to split into. `plan_cluster_count`
-  picks one from the device limits if you do not. The sweep runs 1, 2, 4, 8 and
+  picks one from the device limits if you do not; a count you give is not
+  checked against the device, so it is on you that the clusters fit. The sweep runs 1, 2, 4, 8 and
   16, with `C = 1` as the unbatched baseline.
 - *Sample fraction*: Fraction of the data used to train the batching centroids.
   10% here.
-- *Assignments per point*: Clusters each point joins. Two here; one is the
-  pessimistic case rather than the sane one.
+- *Assignments per point*: Clusters each point joins at most. Two here; one is
+  the pessimistic case rather than the sane one.
 
 Ground truth here is a CPU exhaustive self-query rather than the GPU one the
 unbatched comparison uses, which is why the sizes stop lower on this table.
@@ -436,18 +438,18 @@ speed-up. The timings only mean something once the fill count is at 100%.
 <summary><b>Clustered GPU NN-Descent (250k samples; 32 dimensions)</b>:</summary>
 </br>
 <pre><code>
-ann-search-rs 0.14.0 (commit v0.14.0-3-g3c737f8), run on 2026-12-05
+ann-search-rs 0.14.1 (commit v0.14.0-21-g8b63357-dirty), run on 2026-12-10
 ===================================================================================================================
 Benchmark: 250k samples, 32D, k=15 (clustered vs unbatched GPU NN-Descent)
 ===================================================================================================================
 Method                             Clusters     Build (ms)     Recall@k                       Filled   Fill (%)
 -------------------------------------------------------------------------------------------------------------------
-NNDescent-GPU (unbatched)                 -         667.99       0.9957        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=1)            1         493.43       0.9956        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=2)            2        1091.91       0.9995        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=4)            4        1058.94       0.9994        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=8)            8        1066.11       0.9994        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=16)          16        1174.35       0.9993        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (unbatched)                 -         802.09       0.9957        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=1)            1         475.04       0.9957        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=2)            2        1133.28       0.9995        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=4)            4        1039.41       0.9993        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=8)            8        1084.12       0.9994        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=16)          16        1273.83       0.9993        3_750_000 / 3_750_000     100.00
 -------------------------------------------------------------------------------------------------------------------
 </code></pre>
 </details>
@@ -458,18 +460,18 @@ NNDescent-GPU (clustered, c=16)          16        1174.35       0.9993        3
 <summary><b>Clustered GPU NN-Descent (250k samples; 64 dimensions)</b>:</summary>
 </br>
 <pre><code>
-ann-search-rs 0.14.0 (commit v0.14.0-3-g3c737f8), run on 2026-12-05
+ann-search-rs 0.14.1 (commit v0.14.0-21-g8b63357-dirty), run on 2026-12-10
 ===================================================================================================================
 Benchmark: 250k samples, 64D, k=15 (clustered vs unbatched GPU NN-Descent)
 ===================================================================================================================
 Method                             Clusters     Build (ms)     Recall@k                       Filled   Fill (%)
 -------------------------------------------------------------------------------------------------------------------
-NNDescent-GPU (unbatched)                 -         995.72       0.9955        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=1)            1         815.33       0.9955        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=2)            2        1598.08       0.9995        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=4)            4        1607.93       0.9994        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=8)            8        1680.67       0.9994        3_750_000 / 3_750_000     100.00
-NNDescent-GPU (clustered, c=16)          16        1788.14       0.9993        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (unbatched)                 -        1076.31       0.9955        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=1)            1         791.02       0.9955        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=2)            2        1606.41       0.9995        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=4)            4        1565.04       0.9993        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=8)            8        1604.75       0.9993        3_750_000 / 3_750_000     100.00
+NNDescent-GPU (clustered, c=16)          16        1695.83       0.9993        3_750_000 / 3_750_000     100.00
 -------------------------------------------------------------------------------------------------------------------
 </code></pre>
 </details>
@@ -480,18 +482,18 @@ NNDescent-GPU (clustered, c=16)          16        1788.14       0.9993        3
 <summary><b>Clustered GPU NN-Descent (500k samples; 32 dimensions)</b>:</summary>
 </br>
 <pre><code>
-ann-search-rs 0.14.0 (commit v0.14.0-3-g3c737f8), run on 2026-12-05
+ann-search-rs 0.14.1 (commit v0.14.0-21-g8b63357-dirty), run on 2026-12-10
 ===================================================================================================================
 Benchmark: 500k samples, 32D, k=15 (clustered vs unbatched GPU NN-Descent)
 ===================================================================================================================
 Method                             Clusters     Build (ms)     Recall@k                       Filled   Fill (%)
 -------------------------------------------------------------------------------------------------------------------
-NNDescent-GPU (unbatched)                 -        1242.78       0.9932        7_500_000 / 7_500_000     100.00
-NNDescent-GPU (clustered, c=1)            1        1044.12       0.9931        7_500_000 / 7_500_000     100.00
-NNDescent-GPU (clustered, c=2)            2        2070.44       0.9991        7_500_000 / 7_500_000     100.00
-NNDescent-GPU (clustered, c=4)            4        2149.91       0.9988        7_500_000 / 7_500_000     100.00
-NNDescent-GPU (clustered, c=8)            8        2076.84       0.9989        7_500_000 / 7_500_000     100.00
-NNDescent-GPU (clustered, c=16)          16        2128.06       0.9989        7_500_000 / 7_500_000     100.00
+NNDescent-GPU (unbatched)                 -        1243.98       0.9932        7_500_000 / 7_500_000     100.00
+NNDescent-GPU (clustered, c=1)            1        1024.30       0.9931        7_500_000 / 7_500_000     100.00
+NNDescent-GPU (clustered, c=2)            2        2009.97       0.9991        7_500_000 / 7_500_000     100.00
+NNDescent-GPU (clustered, c=4)            4        2017.06       0.9989        7_500_000 / 7_500_000     100.00
+NNDescent-GPU (clustered, c=8)            8        2051.47       0.9990        7_500_000 / 7_500_000     100.00
+NNDescent-GPU (clustered, c=16)          16        2252.58       0.9988        7_500_000 / 7_500_000     100.00
 -------------------------------------------------------------------------------------------------------------------
 </code></pre>
 </details>

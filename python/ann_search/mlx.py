@@ -31,7 +31,7 @@ from . import _ann_search as _core
 from ._base import BaseAnnIndex, ExtractKnnMixin
 from ._metrics import NO_MANHATTAN, resolve_metric
 from ._validate import check_matrix
-from .knn_graph import core_k, finish
+from .knn_graph import check_cluster_knobs, core_k, finish
 
 if TYPE_CHECKING:
     from ._ann_search import _GpuHandle
@@ -404,6 +404,9 @@ def knn_graph_nndescent_mlx(
     delta: float | None = None,
     rho: float | None = None,
     refine_knn: int | None = None,
+    n_clusters: int | None = None,
+    sample_frac: float | None = None,
+    n_assign: int | None = None,
     seed: int = 42,
     verbose: int = 0,
 ) -> tuple[np.ndarray, np.ndarray] | np.ndarray:
@@ -411,7 +414,11 @@ def knn_graph_nndescent_mlx(
 
     The graph-only counterpart of `CagraMlxIndex`: no CAGRA prune, and
     nothing is kept on the device, so unlike the estimators there is no
-    thread to stay on afterwards.
+    thread to stay on afterwards. A dataset too large for one MLX buffer is
+    split into overlapping k-means clusters, each descended on its own and
+    merged on the host. Below that limit the build runs in one piece and
+    `sample_frac` and `n_assign` do nothing, unless `n_clusters` forces a
+    split.
 
     Args:
         X: Samples by features. Cast to float32.
@@ -428,6 +435,16 @@ def knn_graph_nndescent_mlx(
         delta: Convergence threshold. ``None`` defaults to 0.001.
         rho: Local-join sampling rate. ``None`` defaults to 1.0, no sampling.
         refine_knn: Two-hop refinement sweeps. ``None`` defaults to 0.
+        n_clusters: Clusters for the split build. ``None`` plans the count
+            from the device's largest buffer and splits any cluster that
+            outgrows it. A value forces that split as given and is not checked
+            against the device: you guarantee that ``n_assign * n /
+            n_clusters`` points fit. ``1`` builds in one piece.
+        sample_frac: Fraction of the data the cluster centroids train on.
+            ``None`` defaults to 0.1.
+        n_assign: Clusters each point joins at most; a further one is
+            skipped when that cluster is full. ``None`` defaults to 2; 1
+            removes the overlap.
         seed: Fixes the seed graph and the sampling.
         verbose: ``0`` quiet, ``1`` normal, ``2`` detailed. Prints to the
             process stdout, not ``sys.stdout``.
@@ -437,6 +454,7 @@ def knn_graph_nndescent_mlx(
         ``indices`` when `return_distance` is False.
     """
     core_metric, sqrt = resolve_metric(metric, NO_MANHATTAN)
+    check_cluster_knobs(n_clusters, sample_frac, n_assign)
     out = _core.knn_graph_nndescent_mlx(
         check_matrix(X, dtype=np.dtype(np.float32)),
         metric=core_metric,
@@ -449,6 +467,9 @@ def knn_graph_nndescent_mlx(
         delta=delta,
         rho=rho,
         refine_knn=refine_knn,
+        n_clusters=n_clusters,
+        sample_frac=sample_frac,
+        n_assign=n_assign,
         seed=seed,
         verbose=verbose,
     )

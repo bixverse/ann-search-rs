@@ -18,31 +18,31 @@ The benchmarks below show both, with and without re-ranking. For the simple
 binary versions use:
 
 ```bash
-cargo run --example gridsearch_binary --release --features binary -- --dim 512 --n-samples 50000 --data embedding
+cargo run -p ann-search-bench --example gridsearch_binary --release --features quantised -- --dim 512 --n-samples 50000 --data embedding
 ```
 
 For RaBitQ:
 
 ```bash
-cargo run --example gridsearch_rabitq --release --features binary -- --dim 512 --n-samples 50000 --data embedding
+cargo run -p ann-search-bench --example gridsearch_rabitq --release --features quantised -- --dim 512 --n-samples 50000 --data embedding
 ```
 
 For the two RaBitQ graph indices, which need both feature flags:
 
 ```bash
-cargo run --example gridsearch_rabitq_graphs --release --features binary,quantised -- --dim 512 --n-samples 50000 --data embedding
+cargo run -p ann-search-bench --example gridsearch_rabitq_graphs --release --features quantised -- --dim 512 --n-samples 50000 --data embedding
 ```
 
 For TurboQuantisation
 
 ```bash
-cargo run --example gridsearch_tq --release --features binary -- --dim 512 --n-samples 50000 --data embedding
+cargo run -p ann-search-bench --example gridsearch_tq --release --features quantised -- --dim 512 --n-samples 50000 --data embedding
 ```
 
 For SAQ, whose example also covers its graph index and so needs both flags:
 
 ```bash
-cargo run --example gridsearch_saq --release --features binary,quantised -- --dim 512 --n-samples 50000 --data embedding
+cargo run -p ann-search-bench --example gridsearch_saq --release --features quantised -- --dim 512 --n-samples 50000 --data embedding
 ```
 
 As with the other benchmarks: index build, query against a 10% subsample with
@@ -368,7 +368,7 @@ width is what buys the accuracy back. The column to read across the two is
 Both run from one example:
 
 ```bash
-cargo run --example gridsearch_rabitq_graphs --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 512
+cargo run -p ann-search-bench --example gridsearch_rabitq_graphs --release --features quantised -- --data embedding --n-samples 50000 --dim 512
 ```
 
 Euclidean and cosine only for both, no Manhattan.
@@ -673,7 +673,7 @@ codes however the plan splits them.
 All three indices run from one example:
 
 ```bash
-cargo run --example gridsearch_saq --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 512
+cargo run -p ann-search-bench --example gridsearch_saq --release --features quantised -- --data embedding --n-samples 50000 --dim 512
 ```
 
 - **Exhaustive-SAQ** codes every vector against the PCA mean and scans all of
