@@ -2357,8 +2357,9 @@ fall back to flat constants. If you touch one, set <code>beam_width</code> too.<
 <p>The graph-only counterpart of <code>CagraGpuIndex</code>: no CAGRA prune, no
 navigational graph, nothing left on the device afterwards. A dataset too
 large for one device binding is split into overlapping k-means clusters,
-each descended on its own and merged on the host; below that limit the
-build runs in one piece and the three cluster knobs do nothing.</p>
+each descended on its own and merged on the host. Below that limit the
+build runs in one piece and <code>sample_frac</code> and <code>n_assign</code> do nothing,
+unless <code>n_clusters</code> forces a split.</p>
 
 
 <p><span class="doc-section-title">Parameters:</span></p>
@@ -2561,7 +2562,10 @@ the forest from <code>n</code>.</p>
             <td>
               <div class="doc-md-description">
                 <p>Clusters for the split build. <code>None</code> plans the count
-from the device limits.</p>
+from the device limits and splits any cluster that outgrows them. A
+value forces that split as given and is not checked against the
+device: you guarantee that <code>n_assign * n / n_clusters</code> points
+fit. <code>1</code> builds in one piece.</p>
               </div>
             </td>
             <td>
@@ -2594,7 +2598,8 @@ from the device limits.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Clusters each point joins. <code>None</code> defaults to 2; 1
+                <p>Clusters each point joins at most; a further one is
+skipped when that cluster is full. <code>None</code> defaults to 2; 1
 removes the overlap.</p>
               </div>
             </td>
