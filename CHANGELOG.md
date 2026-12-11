@@ -5,9 +5,7 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
 ## 0.15.0
 
-<<<<<<< HEAD
 **Breaking**
-=======
 - The crate is now a workspace: `ann-search-simd`, `ann-search-core`,
   `ann-search-cpu`, `ann-search-quantised`, `ann-search-gpu`,
   `ann-search-mlx` and `ann-search-synthetic`. `ann-search-rs` re-exports
@@ -27,8 +25,6 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
   on every platform; before, the same pair could score a few ulps apart
   depending on the entry point. Results can differ by ulps at the same seed.
 - AVX-512 machines get their own batch-4 kernels instead of the AVX2 ones.
->>>>>>> worktree-proud-painting-hamster
-
 - The `binary` feature is gone: `quantised` covers the binary indices.
 - `NsgIndex::build_from_gpu_knn()` is now `KnnGraphGpu::build_nsg()`.
 - `VectorDistanceAdc` moved to `ann-search-quantised`, `compute_norm_row()` to
