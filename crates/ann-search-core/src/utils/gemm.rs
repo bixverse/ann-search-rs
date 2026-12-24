@@ -198,7 +198,8 @@ const FAER_PAR_THRESHOLD: usize = 4096;
 /// ### References
 ///
 /// <https://github.com/sarah-quinones/gemm-x64-v2/issues/3>
-#[inline]
+// Out of line so that `gemm` stays small at its call sites.
+#[inline(never)]
 pub fn clear_upper_vector_state(par: Par) {
     #[cfg(target_arch = "x86_64")]
     {
