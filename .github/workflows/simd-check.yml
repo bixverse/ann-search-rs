@@ -21,6 +21,10 @@ on:
         description: Run the kernel microbenchmark as well as the codegen count.
         type: boolean
         default: true
+      gemm-base:
+        description: Tag or commit to compare the post-GEMM benchmark against. Empty skips it.
+        type: string
+        default: ''
   pull_request:
     # `labeled` is not in the default set, so without it adding `simd-bench`
     # changes nothing: the job condition is only ever evaluated on a run, and
@@ -114,3 +118,69 @@ jobs:
         run: cargo run --release -p ann-search-bench --example bench_dist_kernels
         env:
           ANN_SEARCH_SIMD: avx2
+
+  # What faer's missing `vzeroupper` costs, before and after a change. Both
+  # versions are built apart and then alternated on one runner, since timings
+  # do not carry over between runners. Several runners, because GitHub hands
+  # out different CPUs and the penalty depends on the CPU.
+  gemm-build:
+    name: post-GEMM build (${{ matrix.side }})
+    if: inputs.gemm-base != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        include:
+          - side: base
+            ref: ${{ inputs.gemm-base }}
+          - side: head
+            ref: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: head
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: src
+      - uses: dtolnay/rust-toolchain@stable
+      # The benchmark postdates the base, where cargo finds it in `examples/`.
+      - name: Add the benchmark to the base
+        if: matrix.side == 'base'
+        run: |
+          [ -e src/crates/ann-search-bench/benches/bench_gemm_state.rs ] ||
+            cp head/crates/ann-search-bench/benches/bench_gemm_state.rs src/crates/ann-search-bench/examples/
+      - name: Build
+        working-directory: src
+        run: cargo build --release -p ann-search-bench --example bench_gemm_state --features quantised
+      - run: cp src/target/release/examples/bench_gemm_state bench-${{ matrix.side }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.side }}
+          path: bench-${{ matrix.side }}
+
+  gemm-bench:
+    name: post-GEMM timing (${{ matrix.runner }})
+    needs: gemm-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ 1, 2, 3, 4 ]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Alternate base and head
+        run: |
+          chmod +x bench-base bench-head
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          grep -o -m1 avx512f /proc/cpuinfo || echo 'no avx512f'
+          for round in 1 2 3; do
+            for side in base head; do
+              echo "== $side round $round"
+              ./bench-$side
+            done
+          done
