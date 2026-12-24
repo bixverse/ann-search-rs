@@ -1,7 +1,7 @@
 //! Contains the binarisers for pure binary indices, i.e., RandomProjections,
 //! ITQ-PCA hashing and sign-based binarisation.
 
-use ann_search_core::utils::gemm::gemm;
+use ann_search_core::utils::gemm::{clear_upper_vector_state, gemm};
 use ann_search_core::utils::SEED_MIX_32;
 use faer::{Accum, Col, ColRef, Mat, MatRef, Par, Side};
 use num_traits::{Float, FromPrimitive};
@@ -511,7 +511,9 @@ fn itq_rotate_projections<T>(
             T::one(),
             Par::Seq,
         );
-        let svd = match m.as_ref().thin_svd() {
+        let svd = m.as_ref().thin_svd();
+        clear_upper_vector_state(faer::get_global_parallelism());
+        let svd = match svd {
             Ok(svd) => svd,
             // A degenerate cross-product leaves the current rotation in place;
             // the codes stay valid, they just miss the balancing.
@@ -620,7 +622,9 @@ where
     let sample: &[T] = gathered.as_deref().unwrap_or(&data[..n_samples * dim]);
     let gram = gram_matrix(sample, &mean, dim);
 
-    let eigen = match gram.as_ref().self_adjoint_eigen(Side::Lower) {
+    let eigen = gram.as_ref().self_adjoint_eigen(Side::Lower);
+    clear_upper_vector_state(faer::get_global_parallelism());
+    let eigen = match eigen {
         Ok(eigen) => eigen,
         Err(_) => return (prepare_simhash_projections(dim, n_bits, seed), mean),
     };

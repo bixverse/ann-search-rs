@@ -171,13 +171,63 @@ fn try_cblas<T: ComplexField>(
     }
 }
 
+/// faer runs a product on the calling thread while `m * n * k` is below this
+/// times the element size, so no worker needs clearing after it. Mirrors
+/// faer's own cut-off; if that drifts, only speed is affected.
+#[cfg(target_arch = "x86_64")]
+const FAER_PAR_THRESHOLD: usize = 4096;
+
+/// Clear the upper halves of the vector registers on the threads faer used
+///
+/// faer's x86 GEMM kernels are hand-written asm that return without
+/// `vzeroupper`. Baseline SSE code that runs on such a thread afterwards pays
+/// for it on every instruction or transition, so the scoring loops behind a
+/// product slow down. [`gemm`] calls this itself; call it by hand after
+/// anything else in faer that multiplies matrices: the `*` operator, QR, SVD
+/// and eigendecompositions.
+///
+/// The workers are not waited for. Each runs its clear before it steals other
+/// work, so a parallel loop that follows starts clean, and calling this from
+/// inside a parallel loop cannot stall. No-op off x86-64.
+///
+/// ### Params
+///
+/// * `par` - Parallelism the faer call ran with; `Par::Seq` clears the calling
+///   thread only
+///
+/// ### References
+///
+/// <https://github.com/sarah-quinones/gemm-x64-v2/issues/3>
+#[inline]
+pub fn clear_upper_vector_state(par: Par) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx")]
+        fn zero_upper() {
+            std::arch::x86_64::_mm256_zeroupper()
+        }
+
+        if !std::arch::is_x86_feature_detected!("avx") {
+            return;
+        }
+        if par.degree() > 1 {
+            // SAFETY: AVX was detected above.
+            rayon::spawn_broadcast(|_| unsafe { zero_upper() });
+        }
+        // SAFETY: AVX was detected above.
+        unsafe { zero_upper() }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = par;
+}
+
 /// Dense GEMM: `dst = alpha * lhs * rhs`, or `dst += ...` for `Accum::Add`
 ///
 /// Same contract as faer's `matmul`. Under the `accelerate` feature on macOS
 /// f32 and f64 products whose operands are plain strided buffers go to
 /// Accelerate's cblas, which ignores `par` and runs on its own threads;
 /// anything else (other types, exotic strides, empty dimensions) goes to
-/// faer with the given `par`.
+/// faer with the given `par`, followed by [`clear_upper_vector_state`].
 ///
 /// ### Params
 ///
@@ -213,7 +263,20 @@ pub fn gemm<T: ComplexField>(
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    let clear_par = {
+        let work = dst.nrows() * dst.ncols() * lhs.ncols();
+        if work < FAER_PAR_THRESHOLD * std::mem::size_of::<T>() {
+            Par::Seq
+        } else {
+            par
+        }
+    };
+
     faer_matmul(dst, accum, lhs, rhs, alpha, par);
+
+    #[cfg(target_arch = "x86_64")]
+    clear_upper_vector_state(clear_par);
 }
 
 #[cfg(test)]
@@ -309,5 +372,68 @@ mod tests {
     fn gemm_matches_faer() {
         check::<f32>(1e-4);
         check::<f64>(1e-12);
+    }
+
+    /// Whether any of ymm0 to ymm15 has a non-zero upper half on this thread
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn upper_is_dirty() -> bool {
+        let mut b = [0u64; 64];
+        // SAFETY: only called with AVX present; writes 16 * 32 bytes to `b`.
+        unsafe {
+            std::arch::asm!(
+                "vmovups [{p}], ymm0",
+                "vmovups [{p} + 32], ymm1",
+                "vmovups [{p} + 64], ymm2",
+                "vmovups [{p} + 96], ymm3",
+                "vmovups [{p} + 128], ymm4",
+                "vmovups [{p} + 160], ymm5",
+                "vmovups [{p} + 192], ymm6",
+                "vmovups [{p} + 224], ymm7",
+                "vmovups [{p} + 256], ymm8",
+                "vmovups [{p} + 288], ymm9",
+                "vmovups [{p} + 320], ymm10",
+                "vmovups [{p} + 352], ymm11",
+                "vmovups [{p} + 384], ymm12",
+                "vmovups [{p} + 416], ymm13",
+                "vmovups [{p} + 448], ymm14",
+                "vmovups [{p} + 480], ymm15",
+                p = in(reg) b.as_mut_ptr(),
+                options(nostack, preserves_flags),
+            );
+        }
+        b.chunks_exact(4).any(|r| (r[2] | r[3]) != 0)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn gemm_leaves_no_thread_dirty() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // An own pool: other tests run products on the global one
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let (l, r) = (fill::<f32>(512, 64, 0.1), fill::<f32>(64, 512, 0.2));
+            let mut dst = Mat::<f32>::zeros(512, 512);
+            for par in [Par::Seq, Par::rayon(4)] {
+                for _ in 0..20 {
+                    gemm(
+                        dst.as_mut(),
+                        Accum::Replace,
+                        l.as_ref(),
+                        r.as_ref(),
+                        1.0,
+                        par,
+                    );
+                    assert!(!upper_is_dirty(), "caller, {par:?}");
+                    let workers = rayon::broadcast(|_| upper_is_dirty());
+                    assert!(workers.iter().all(|&d| !d), "workers, {par:?}");
+                }
+            }
+        });
     }
 }
