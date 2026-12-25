@@ -7,7 +7,7 @@ use std::time::Instant;
 use crate::binary::binariser::{feature_mean, gram_matrix, training_sample_indices};
 use crate::binary::saq::plan::*;
 use crate::prelude::*;
-use ann_search_core::utils::gemm::gemm;
+use ann_search_core::utils::gemm::{clear_upper_vector_state, gemm};
 
 /// Rows projected per GEMM tile in the PCA transform.
 const PROJECT_TILE: usize = 4096;
@@ -208,7 +208,9 @@ pub(crate) fn fit_pca<T: AnnSearchFloat>(
     // An eigendecomposition failure leaves the identity: the plan then runs
     // on the raw coordinates, which is still a valid (if unordered) basis.
     let mut components = vec![T::zero(); dim * dim];
-    match gram.as_ref().self_adjoint_eigen(Side::Lower) {
+    let eigen = gram.as_ref().self_adjoint_eigen(Side::Lower);
+    clear_upper_vector_state(faer::get_global_parallelism());
+    match eigen {
         Ok(eigen) => {
             let u = eigen.U();
             for j in 0..dim {

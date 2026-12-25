@@ -3,6 +3,14 @@
 Changes to the `ann-search` Python package. The Rust crate it wraps,
 `ann-search-rs`, has its own changelog at [`../CHANGELOG.md`](../CHANGELOG.md).
 
+## 0.8.2
+
+Requires `ann-search-rs` 0.15.1
+
+- On x86-64, index builds and queries no longer slow down after a matrix
+  product, from the fix in `ann-search-rs` 0.15.1. Results unchanged at the
+  same seed.
+
 ## 0.8.1
 
 Requires `ann-search-rs` 0.15.0

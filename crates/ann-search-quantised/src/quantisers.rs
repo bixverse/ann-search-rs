@@ -4,7 +4,7 @@
 //! shares one scale across every dimension, which is what lets a code-to-code
 //! distance stay faithful to the metric the caller asked for.
 
-use ann_search_core::utils::gemm::gemm;
+use ann_search_core::utils::gemm::{clear_upper_vector_state, gemm};
 use faer::{Accum, Mat, MatMut, MatRef, Par};
 use half::bf16;
 use num_traits::{Float, FromPrimitive, ToPrimitive};
@@ -711,6 +711,7 @@ where
 
         let svd = c.as_ref().thin_svd().unwrap();
         let r = svd.V() * svd.U().transpose();
+        clear_upper_vector_state(faer::get_global_parallelism());
 
         let mut rotation = vec![T::zero(); dim * dim];
         for i in 0..dim {

@@ -18,7 +18,7 @@ default-members = [
 exclude = ["python"]
 
 [workspace.package]
-version = "0.15.0"
+version = "0.15.1"
 edition = "2021"
 authors = ["Gregor Lueg <gregorlueg@me.com>"]
 license = "MIT"
@@ -38,14 +38,14 @@ codegen-units = 1
 [workspace.dependencies]
 # Workspace crates. Internal dependencies drop default features, so a feature
 # switched off at the top cannot be switched back on underneath.
-ann-search-simd = { path = "crates/ann-search-simd", version = "0.15.0", default-features = false }
-ann-search-synthetic = { path = "crates/ann-search-synthetic", version = "0.15.0", default-features = false }
-ann-search-core = { path = "crates/ann-search-core", version = "0.15.0", default-features = false }
-ann-search-cpu = { path = "crates/ann-search-cpu", version = "0.15.0", default-features = false }
-ann-search-quantised = { path = "crates/ann-search-quantised", version = "0.15.0", default-features = false }
-ann-search-gpu = { path = "crates/ann-search-gpu", version = "0.15.0", default-features = false }
-ann-search-mlx = { path = "crates/ann-search-mlx", version = "0.15.0", default-features = false }
-ann-search-rs = { path = "crates/ann-search-rs", version = "0.15.0", default-features = false }
+ann-search-simd = { path = "crates/ann-search-simd", version = "0.15.1", default-features = false }
+ann-search-synthetic = { path = "crates/ann-search-synthetic", version = "0.15.1", default-features = false }
+ann-search-core = { path = "crates/ann-search-core", version = "0.15.1", default-features = false }
+ann-search-cpu = { path = "crates/ann-search-cpu", version = "0.15.1", default-features = false }
+ann-search-quantised = { path = "crates/ann-search-quantised", version = "0.15.1", default-features = false }
+ann-search-gpu = { path = "crates/ann-search-gpu", version = "0.15.1", default-features = false }
+ann-search-mlx = { path = "crates/ann-search-mlx", version = "0.15.1", default-features = false }
+ann-search-rs = { path = "crates/ann-search-rs", version = "0.15.1", default-features = false }
 
 # External
 approx = "0.5.1"
