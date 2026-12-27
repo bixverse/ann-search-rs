@@ -87,7 +87,8 @@ const REG_TOPK_STORE: &str = r#"
 /// Metal prelude of the SIMD-cooperative top-K. The list is spread over the
 /// SIMD group: `SPL = ceil(K / 32)` slots per lane, slot `b` on lane `j`
 /// holding element `b * 32 + j`, ascending. `thr` is the K-th value,
-/// uniform across the group. Needs `lane` in scope and uniform control flow
+/// uniform across the group. Slots start at `bound`, which must be uniform
+/// too. Needs `lane` in scope and uniform control flow
 /// at every `SG_OFFER`.
 ///
 /// `SG_OFFER(OK, D, ID)` offers one candidate per lane: a ballot keeps the
@@ -100,8 +101,8 @@ const SG_TOPK_REGS: &str = r#"
     constexpr int SPL = (K + 31) / 32;
     float tv[SPL];
     uint ti[SPL];
-    for (int b = 0; b < SPL; b++) { tv[b] = INFINITY; ti[b] = 0; }
-    float thr = INFINITY;
+    for (int b = 0; b < SPL; b++) { tv[b] = bound; ti[b] = 0; }
+    float thr = bound;
     #define SG_INSERT(D, ID) { \
         uint pos_ = 0; \
         for (int b = 0; b < SPL; b++) pos_ += (uint)(tv[b] <= (D)); \
@@ -198,10 +199,10 @@ const SEEDED_TOPK_HEAD: &str = r#"
 
 /// Starting bound of the seeded top-k: one step above the running K-th value,
 /// so that value itself can still enter.
-const SEEDED_TOPK_BOUND: &str = "nextafter(prev_dist[orow * K + K - 1], INFINITY)";
+pub(crate) const SEEDED_TOPK_BOUND: &str = "nextafter(prev_dist[orow * K + K - 1], INFINITY)";
 
 /// Offers the running list before the row.
-const SEEDED_TOPK_PREV: &str = r#"
+pub(crate) const SEEDED_TOPK_PREV: &str = r#"
     for (uint base = 0; base < (uint)K; base += 32) {
         uint j = base + lane;
         bool ok = j < (uint)K;

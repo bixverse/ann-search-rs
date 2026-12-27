@@ -110,12 +110,6 @@ fn main() {
             .unwrap()
             .0
     });
-    let mlx = mlx.with_scan(IvfScanMlx::ClusterMatrix);
-    let (mm_cold, mm_warm, mm_nn) = time_cold_warm(|| {
-        query_ivf_index_mlx_self(&mlx, cli.k, None, None, false, Verbosity::Normal)
-            .unwrap()
-            .0
-    });
 
     println!();
     println!(
@@ -126,7 +120,6 @@ fn main() {
         ("wgpu", wgpu_build, wgpu_cold, wgpu_warm, &wgpu_nn),
         ("mlx-qm", mlx_build, mlx_cold, mlx_warm, &mlx_nn),
         ("mlx-cm", mlx_build, cm_cold, cm_warm, &cm_nn),
-        ("mlx-mma", mlx_build, mm_cold, mm_warm, &mm_nn),
     ] {
         println!(
             "{:<8} {:>10.1} {:>10.1} {:>10.1} {:>10.4}",

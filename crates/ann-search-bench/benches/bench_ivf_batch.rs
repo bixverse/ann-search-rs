@@ -311,7 +311,6 @@ fn main() {
         for (name, scan) in [
             ("mlx-qm", IvfScanMlx::QueryMajor),
             ("mlx-cm", IvfScanMlx::ClusterMajor),
-            ("mlx-mma", IvfScanMlx::ClusterMatrix),
         ] {
             mlx = mlx.with_scan(scan);
             time_backend(
