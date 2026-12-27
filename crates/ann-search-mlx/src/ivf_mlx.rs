@@ -25,7 +25,7 @@
 //!
 //! The threshold bounds the final K-th distance, so the filter is exact. A
 //! query with more survivors than its candidate row holds runs again
-//! query-major. Both scans compute distances directly, so there is no
+//! with a wider one. Both scans compute distances directly, so there is no
 //! cancellation.
 
 use rayon::prelude::*;
@@ -283,6 +283,19 @@ pub enum IvfScanMlx {
 /// Slots per query
 fn filter_capacity(k: usize) -> usize {
     FILTER_MIN_CAPACITY.max(16 * k)
+}
+
+/// Queries per tile whose candidate rows fit [`CANDIDATE_TILE_BYTES`].
+///
+/// ### Params
+///
+/// * `cap` - Candidate slots per query
+///
+/// ### Returns
+///
+/// Queries per tile, at least 1
+fn tile_rows(cap: usize) -> usize {
+    (CANDIDATE_TILE_BYTES / (cap * (size_of::<u32>() + size_of::<f32>()))).max(1)
 }
 
 /// One queued query tile.
@@ -765,6 +778,7 @@ impl IvfIndexMlx {
     /// * `nprobe` - Clusters to probe before the reachability top-up
     /// * `pool` - Probe pool width, `>= nprobe` and `<= nlist`
     /// * `scan` - Resolved scan, never `Auto`
+    /// * `cap` - Candidate slots per query, cluster-major only
     ///
     /// ### Returns
     ///
@@ -777,6 +791,7 @@ impl IvfIndexMlx {
         nprobe: usize,
         pool: usize,
         scan: IvfScanMlx,
+        cap: usize,
     ) -> Result<QueuedTile, AnnSearchErrors> {
         let s = &self.stream;
         let row = self.dim.next_multiple_of(ROW_ALIGN);
@@ -788,7 +803,7 @@ impl IvfIndexMlx {
 
         if scan == IvfScanMlx::ClusterMajor {
             let seed = self.queue_query_major(&q, &probe, n_q, k, 1, pool)?;
-            return self.queue_cluster_major(&q, &probe, &seed, n_q, k, nprobe, pool);
+            return self.queue_cluster_major(&q, &probe, &seed, n_q, k, nprobe, pool, cap);
         }
         let (idx, dist) = self.queue_query_major(&q, &probe, n_q, k, nprobe, pool)?;
         Ok(QueuedTile {
@@ -868,11 +883,11 @@ impl IvfIndexMlx {
     /// * `k` - Number of neighbours, at most `n`
     /// * `nprobe` - Clusters to probe before the reachability top-up
     /// * `pool` - Probe pool width
+    /// * `cap` - Candidate slots per query
     ///
     /// ### Returns
     ///
-    /// The lazy tile. Queries that counted more than [`filter_capacity`] lost
-    /// candidates.
+    /// The lazy tile. Queries that counted more than `cap` lost candidates.
     #[allow(clippy::too_many_arguments)]
     fn queue_cluster_major(
         &self,
@@ -883,11 +898,12 @@ impl IvfIndexMlx {
         k: usize,
         nprobe: usize,
         pool: usize,
+        cap: usize,
     ) -> Result<QueuedTile, AnnSearchErrors> {
         let s = &self.stream;
         let n_tasks = n_q * pool;
         let nlist = self.nlist as i32;
-        let cap = filter_capacity(k) as i32;
+        let cap = cap as i32;
         let qt = CLUSTER_SCAN_TASKS as i32;
         let uint = |shape| OutputSpec {
             shape,
@@ -1015,9 +1031,9 @@ impl IvfIndexMlx {
             .unwrap_or(IVF_MLX_QUERY_BATCH_SIZE)
             .min(score_tile_rows(self.nlist));
         let scan = self.scan;
+        let cap = filter_capacity(k);
         if scan == IvfScanMlx::ClusterMajor {
-            let per_query = filter_capacity(k) * (size_of::<u32>() + size_of::<f32>());
-            tile = tile.min(CANDIDATE_TILE_BYTES / per_query);
+            tile = tile.min(tile_rows(cap));
         }
         let tile = tile.max(1);
         let dim = self.dim;
@@ -1029,33 +1045,31 @@ impl IvfIndexMlx {
             let (mut ids, mut dists) = read_tile(&queued, k)?;
             if let Some(counts) = &queued.counts {
                 eval_all(&[counts], false)?;
-                let over: Vec<usize> = counts
-                    .as_u32()?
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, &c)| c as usize > filter_capacity(k))
-                    .map(|(i, _)| i)
+                let counts = counts.as_u32()?;
+                let mut over: Vec<usize> = (0..ids.len())
+                    .filter(|&i| counts[i] as usize > cap)
                     .collect();
-                if !over.is_empty() {
-                    let flat: Vec<f32> = over
+                n_rerun += over.len();
+                // Largest first, so a few extreme queries do not size the
+                // buffers of the rest. Capacities are rounded up because each
+                // distinct one compiles a kernel.
+                over.sort_unstable_by_key(|&i| std::cmp::Reverse(counts[i]));
+                let mut rest = over.as_slice();
+                while let Some(&widest) = rest.first() {
+                    let cap = (counts[widest] as usize).next_power_of_two();
+                    let (part, tail) = rest.split_at(tile_rows(cap).min(rest.len()));
+                    rest = tail;
+                    let flat: Vec<f32> = part
                         .iter()
                         .flat_map(|&i| &queries[(start + i) * dim..(start + i + 1) * dim])
                         .copied()
                         .collect();
-                    let redo = self.queue_tile(
-                        &flat,
-                        over.len(),
-                        k,
-                        nprobe,
-                        pool,
-                        IvfScanMlx::QueryMajor,
-                    )?;
+                    let redo = self.queue_tile(&flat, part.len(), k, nprobe, pool, scan, cap)?;
                     let (redo_ids, redo_dists) = read_tile(&redo, k)?;
-                    for ((&i, r), d) in over.iter().zip(redo_ids).zip(redo_dists) {
+                    for ((&i, r), d) in part.iter().zip(redo_ids).zip(redo_dists) {
                         ids[i] = r;
                         dists[i] = d;
                     }
-                    n_rerun += over.len();
                 }
             }
             progress.tick_n(ids.len());
@@ -1078,6 +1092,7 @@ impl IvfIndexMlx {
                 nprobe,
                 pool,
                 scan,
+                cap,
             )?;
             let mut arrays = vec![&queued.idx, &queued.dist];
             arrays.extend(&queued.counts);
@@ -1265,7 +1280,15 @@ mod tests {
         let (flat, nq, _) = queries.as_ref().into_row_major();
 
         let queued = index
-            .queue_tile(&flat, nq, k, nlist, nlist, IvfScanMlx::ClusterMajor)
+            .queue_tile(
+                &flat,
+                nq,
+                k,
+                nlist,
+                nlist,
+                IvfScanMlx::ClusterMajor,
+                filter_capacity(k),
+            )
             .unwrap();
         let counts = queued.counts.unwrap();
         eval_all(&[&counts], false).unwrap();
