@@ -36,12 +36,23 @@ struct Args {
     /// Distance metric
     #[arg(long, default_value = "euclidean")]
     distance: String,
-    /// Any of `{exh,ivf,nnd}-{cpu,wgpu,mlx}`
+    /// Any of `{exh,ivf,nnd}-{cpu,wgpu,mlx}` and `cnnd-{wgpu,mlx}`, the
+    /// clustered NN-Descent
     #[arg(long, value_delimiter = ',')]
     methods: Vec<String>,
     /// Probed cells for the IVF methods; the index default when absent
     #[arg(long)]
     nprobe: Option<usize>,
+    /// Clusters of the clustered methods; planned from the device when absent
+    #[arg(long)]
+    clusters: Option<usize>,
+    /// Clusters each point joins at most, clustered methods only
+    #[arg(long, default_value_t = 2)]
+    n_assign: usize,
+    /// Working degree of the GPU NN-Descent methods; derived from `k` when
+    /// absent
+    #[arg(long)]
+    build_k: Option<usize>,
     /// Queries of the exhaustive methods
     #[arg(long, default_value_t = 32_768)]
     n_query: usize,
@@ -160,8 +171,8 @@ fn main() {
     let queries = (query.as_slice(), n_query, dim);
 
     println!(
-        "{:<10} {:>4} {:>9} {:>9} {:>9} {:>8}",
-        "method", "rep", "build s", "query s", "total s", "recall"
+        "{:<10} {:>4} {:>9} {:>9} {:>9} {:>8} {:>10}",
+        "method", "rep", "build s", "query s", "total s", "recall", "queries"
     );
     for method in &args.methods {
         for rep in 0..args.reps.max(1) {
@@ -235,7 +246,7 @@ fn main() {
                 "nnd-wgpu" => {
                     let p = gpu::nndescent_gpu::NNDescentGpuKnnParams::new(
                         k - 1,
-                        None,
+                        args.build_k,
                         None,
                         None,
                         None,
@@ -263,12 +274,64 @@ fn main() {
                         mat,
                         metric,
                         Some(k - 1),
+                        args.build_k,
                         None,
                         None,
                         None,
                         None,
                         None,
+                        42,
+                        verbosity,
+                    )
+                    .unwrap();
+                    let done = t.elapsed();
+                    let res = g.extract_knn(None, true, false).0;
+                    (done, pick(res, &eval_rows), done)
+                }
+                "cnnd-wgpu" => {
+                    let p = gpu::clustered_nndescent_gpu::ClusteredBuildParams {
+                        n_clusters: args.clusters,
+                        n_assign: args.n_assign,
+                        ..Default::default()
+                    };
+                    let g = build_clustered_knn_graph_gpu::<f32>(
+                        mat,
+                        metric,
+                        Some(k - 1),
+                        args.build_k,
                         None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(p),
+                        42,
+                        verbosity,
+                        device(),
+                    )
+                    .unwrap();
+                    let done = t.elapsed();
+                    let res = g.extract_knn(None, true, false).0;
+                    (done, pick(res, &eval_rows), done)
+                }
+                #[cfg(mlx_available)]
+                "cnnd-mlx" => {
+                    let p = mlx::clustered_nndescent_mlx::ClusteredBuildParamsMlx {
+                        n_clusters: args.clusters,
+                        n_assign: args.n_assign,
+                        ..Default::default()
+                    };
+                    let g = build_clustered_knn_graph_mlx(
+                        mat,
+                        metric,
+                        Some(k - 1),
+                        args.build_k,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(p),
                         42,
                         verbosity,
                     )
@@ -283,13 +346,18 @@ fn main() {
                 }
             };
             println!(
-                "{:<10} {:>4} {:>9.3} {:>9.3} {:>9.3} {:>8.4}",
+                "{:<10} {:>4} {:>9.3} {:>9.3} {:>9.3} {:>8.4} {:>10}",
                 method,
                 rep,
                 build.as_secs_f64(),
                 (done - build).as_secs_f64(),
                 done.as_secs_f64(),
-                recall(&found, &truth, &eval, &data, dim, metric == "cosine", k)
+                recall(&found, &truth, &eval, &data, dim, metric == "cosine", k),
+                if method.starts_with("exh") {
+                    n_query
+                } else {
+                    n
+                }
             );
         }
     }
