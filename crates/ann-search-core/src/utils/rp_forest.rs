@@ -315,8 +315,181 @@ pub fn plan_forest_batch(
     (budget_bytes / per_tree).clamp(1, FOREST_TREES_PER_BATCH)
 }
 
-/// Split a batch of trees level by level against per-partition medians, then
-/// build their leaves and add the router trees among them to `router`.
+/// Node size above which the median and the split of a node run in parallel.
+/// Below it, sibling nodes and other trees keep the cores busy. Not tuned.
+const PAR_NODE_MIN: usize = 1 << 16;
+
+/// Points per task inside a parallel node.
+const PAR_NODE_CHUNK: usize = 1 << 14;
+
+/// Keys sampled to bracket the median of a parallel node.
+const MEDIAN_SAMPLE: usize = 1 << 12;
+
+/// Element `len / 2` of `keys` in ascending order.
+///
+/// Large inputs are bracketed first: a strided sample gives two keys either
+/// side of the median, one parallel sweep counts what lies below and collects
+/// what lies between, and only that part is selected on.
+///
+/// ### Params
+///
+/// * `keys` - The keys, reordered; not empty
+///
+/// ### Returns
+///
+/// The upper median
+fn upper_median<T: AnnSearchFloat>(keys: &mut [T]) -> T {
+    let cmp = |a: &T, b: &T| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+    let mid = keys.len() / 2;
+    if keys.len() >= PAR_NODE_MIN {
+        let mut sample: Vec<T> = keys
+            .iter()
+            .step_by(keys.len() / MEDIAN_SAMPLE)
+            .copied()
+            .collect();
+        sample.sort_unstable_by(cmp);
+        let lo = sample[sample.len() * 9 / 20];
+        let hi = sample[sample.len() * 11 / 20];
+        let (below, mut between) = keys
+            .par_chunks(PAR_NODE_CHUNK)
+            .map(|chunk| {
+                let below = chunk.iter().filter(|&&x| x < lo).count();
+                let between: Vec<T> = chunk
+                    .iter()
+                    .copied()
+                    .filter(|&x| x >= lo && x <= hi)
+                    .collect();
+                (below, between)
+            })
+            .reduce(
+                || (0, Vec::new()),
+                |mut a, b| {
+                    a.0 += b.0;
+                    a.1.extend(b.1);
+                    a
+                },
+            );
+        if below <= mid && mid < below + between.len() {
+            return *between.select_nth_unstable_by(mid - below, cmp).1;
+        }
+    }
+    *keys.select_nth_unstable_by(mid, cmp).1
+}
+
+/// Split one node and everything below it.
+///
+/// Both halves keep their ids ascending, so the reads of `dots` only ever move
+/// forward. The two id buffers swap roles at every level.
+///
+/// ### Params
+///
+/// * `ids` - Points of the node, ascending
+/// * `other` - Buffer of the same length
+/// * `in_place` - Whether the leaves have to end up in `ids` rather than
+///   `other`
+/// * `dots` - The tree's projections from this level down, `[levels, n]`
+/// * `n` - Number of points
+/// * `medians` - Medians of the subtree in pre-order, `2^levels - 1`
+/// * `leaf_sizes` - Leaf sizes of the subtree, `2^levels`
+/// * `keys` - Scratch, reused across the nodes of one task
+#[allow(clippy::too_many_arguments)]
+fn split_node<T: AnnSearchFloat>(
+    ids: &mut [u32],
+    other: &mut [u32],
+    in_place: bool,
+    dots: &[T],
+    n: usize,
+    medians: &mut [T],
+    leaf_sizes: &mut [u32],
+    keys: &mut Vec<T>,
+) {
+    if medians.is_empty() || ids.is_empty() {
+        leaf_sizes[0] = ids.len() as u32;
+        if !in_place {
+            other.copy_from_slice(ids);
+        }
+        return;
+    }
+    let (level_dots, deeper) = dots.split_at(n);
+    let parallel = ids.len() >= PAR_NODE_MIN;
+
+    keys.clear();
+    if parallel {
+        keys.par_extend(ids.par_iter().map(|&i| level_dots[i as usize]));
+    } else {
+        keys.extend(ids.iter().map(|&i| level_dots[i as usize]));
+    }
+    let median = upper_median(keys);
+    let goes_left = |i: u32| level_dots[i as usize] <= median;
+
+    let n_left = if parallel {
+        let counts: Vec<usize> = ids
+            .par_chunks(PAR_NODE_CHUNK)
+            .map(|chunk| chunk.iter().filter(|&&i| goes_left(i)).count())
+            .collect();
+        let n_left = counts.iter().sum();
+        let (mut left, mut right) = other.split_at_mut(n_left);
+        let mut jobs = Vec::with_capacity(counts.len());
+        for (chunk, &c) in ids.chunks(PAR_NODE_CHUNK).zip(&counts) {
+            let (l, rest) = left.split_at_mut(c);
+            left = rest;
+            let (r, rest) = right.split_at_mut(chunk.len() - c);
+            right = rest;
+            jobs.push((chunk, l, r));
+        }
+        jobs.into_par_iter()
+            .for_each(|(chunk, l, r)| scatter(chunk, l, r, goes_left));
+        n_left
+    } else {
+        let n_left = ids.iter().filter(|&&i| goes_left(i)).count();
+        let (left, right) = other.split_at_mut(n_left);
+        scatter(ids, left, right, goes_left);
+        n_left
+    };
+
+    medians[0] = median;
+    let half = medians.len() / 2;
+    let (med_l, med_r) = medians[1..].split_at_mut(half);
+    let (leaf_l, leaf_r) = leaf_sizes.split_at_mut(half + 1);
+    let (ids_l, ids_r) = ids.split_at_mut(n_left);
+    let (new_l, new_r) = other.split_at_mut(n_left);
+    let mut run = |keys: &mut Vec<T>| {
+        split_node(new_l, ids_l, !in_place, deeper, n, med_l, leaf_l, keys);
+    };
+    if parallel {
+        rayon::join(
+            || run(&mut Vec::new()),
+            || split_node(new_r, ids_r, !in_place, deeper, n, med_r, leaf_r, keys),
+        );
+    } else {
+        run(keys);
+        split_node(new_r, ids_r, !in_place, deeper, n, med_r, leaf_r, keys);
+    }
+}
+
+/// Stable two-way partition of a run of ids.
+///
+/// ### Params
+///
+/// * `ids` - The run
+/// * `left` - Receives the ids `goes_left` holds for
+/// * `right` - Receives the others
+/// * `goes_left` - The predicate
+fn scatter(ids: &[u32], left: &mut [u32], right: &mut [u32], goes_left: impl Fn(u32) -> bool) {
+    let (mut l, mut r) = (0, 0);
+    for &i in ids {
+        if goes_left(i) {
+            left[l] = i;
+            l += 1;
+        } else {
+            right[r] = i;
+            r += 1;
+        }
+    }
+}
+
+/// Split a batch of trees against per-node medians and add the router trees
+/// among them to `router`.
 ///
 /// ### Params
 ///
@@ -332,7 +505,7 @@ pub fn plan_forest_batch(
 ///
 /// ### Returns
 ///
-/// Leaves per tree of the batch
+/// Leaves per tree of the batch, ids ascending within a leaf
 pub fn partition_trees<T: AnnSearchFloat>(
     dots: &[T],
     level_vecs: Vec<Vec<Vec<T>>>,
@@ -341,67 +514,89 @@ pub fn partition_trees<T: AnnSearchFloat>(
     max_depth: usize,
     router: &mut ForestRouter<T>,
 ) -> Vec<LeafStructure> {
-    // (final partition per point, routing projections and medians for the
-    // router trees only)
-    type TreeResult<T> = (Vec<u32>, Option<(Vec<Vec<T>>, Vec<Vec<T>>)>);
-    let tree_results: Vec<TreeResult<T>> = level_vecs
+    let trees: Vec<(Vec<u32>, Vec<u32>, Vec<T>)> = (0..level_vecs.len())
         .into_par_iter()
-        .enumerate()
-        .map(|(t, level_vecs)| {
-            let save_routing = first_tree + t < N_ROUTER_TREES;
-            let mut partition_ids = vec![0u32; n];
-            let mut routing_vecs = Vec::new();
-            let mut routing_medians = Vec::new();
-
-            for (level, random_vec) in level_vecs.into_iter().enumerate() {
-                // Level-major within the tree, so each level's block is contiguous.
-                let off = (t * max_depth + level) * n;
-                let dot_values = &dots[off..off + n];
-                let n_partitions = 1usize << level;
-                let medians = compute_partition_medians(&partition_ids, dot_values, n_partitions);
-                partition_ids
-                    .par_iter_mut()
-                    .zip(dot_values.par_iter())
-                    .for_each(|(pid, &dot)| {
-                        let p = *pid as usize;
-                        *pid = if dot <= medians[p] {
-                            *pid * 2
-                        } else {
-                            *pid * 2 + 1
-                        };
-                    });
-                if save_routing {
-                    routing_vecs.push(random_vec);
-                    routing_medians.push(medians);
-                }
-            }
-            (
-                partition_ids,
-                save_routing.then_some((routing_vecs, routing_medians)),
-            )
+        .map(|t| {
+            let mut ids: Vec<u32> = (0..n as u32).collect();
+            let mut other = vec![0u32; n];
+            let mut medians = vec![T::zero(); (1 << max_depth) - 1];
+            let mut leaf_sizes = vec![0u32; 1 << max_depth];
+            split_node(
+                &mut ids,
+                &mut other,
+                true,
+                &dots[t * max_depth * n..(t + 1) * max_depth * n],
+                n,
+                &mut medians,
+                &mut leaf_sizes,
+                &mut Vec::new(),
+            );
+            (ids, leaf_sizes, medians)
         })
         .collect();
 
-    let leaf_structures: Vec<LeafStructure> = tree_results
-        .par_iter()
-        .map(|tree| build_leaf_structure(&tree.0, n))
-        .collect();
-
-    for (partition_ids, routing) in tree_results {
-        let Some((rvecs, medians)) = routing else {
-            continue;
-        };
-        let max_pid = partition_ids.iter().copied().max().unwrap_or(0) as usize;
-        let mut leaves = vec![Vec::new(); max_pid + 1];
-        for (i, &pid) in partition_ids.iter().enumerate() {
-            leaves[pid as usize].push(i as u32);
+    let mut structures = Vec::with_capacity(trees.len());
+    for (t, ((points, leaf_sizes, medians), vecs)) in trees.into_iter().zip(level_vecs).enumerate()
+    {
+        if first_tree + t < N_ROUTER_TREES {
+            let mut rest = points.as_slice();
+            let mut leaves: Vec<Vec<u32>> = leaf_sizes
+                .iter()
+                .map(|&size| {
+                    let (leaf, tail) = rest.split_at(size as usize);
+                    rest = tail;
+                    leaf.to_vec()
+                })
+                .collect();
+            let used = leaves
+                .iter()
+                .rposition(|l| !l.is_empty())
+                .map_or(1, |i| i + 1);
+            leaves.truncate(used);
+            router.random_vecs.push(vecs);
+            router.medians.push(medians_by_level(&medians, max_depth));
+            router.leaves.push(leaves);
+            router.n_trees += 1;
         }
-        router.random_vecs.push(rvecs);
-        router.medians.push(medians);
-        router.leaves.push(leaves);
-        router.n_trees += 1;
+        let mut offsets = vec![0u32];
+        let mut end = 0u32;
+        for size in leaf_sizes.into_iter().filter(|&s| s > 0) {
+            end += size;
+            offsets.push(end);
+        }
+        let n_leaves = offsets.len() - 1;
+        structures.push((points, offsets, n_leaves));
     }
-    leaf_structures
+    structures
+}
+
+/// Pre-order subtree medians rearranged into one vector per level.
+///
+/// ### Params
+///
+/// * `medians` - Pre-order medians, `2^depth - 1`
+/// * `depth` - Levels
+///
+/// ### Returns
+///
+/// Per level `l`, `2^l` medians by partition id
+fn medians_by_level<T: AnnSearchFloat>(medians: &[T], depth: usize) -> Vec<Vec<T>> {
+    (0..depth)
+        .map(|level| {
+            (0..1usize << level)
+                .map(|p| {
+                    // Walk from the root: left is the next slot, right skips
+                    // the left subtree.
+                    let mut at = 0;
+                    for l in 0..level {
+                        let right = p >> (level - 1 - l) & 1;
+                        at += 1 + right * ((1 << (depth - 1 - l)) - 1);
+                    }
+                    medians[at]
+                })
+                .collect()
+        })
+        .collect()
 }
 
 //////////////////
@@ -795,6 +990,75 @@ pub fn self_entry_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reference partitioner: level by level, medians per bucket.
+    ///
+    /// ### Params
+    ///
+    /// * `dots` - One tree's `[depth, n]` projections
+    /// * `n` - Number of points
+    /// * `depth` - Levels
+    ///
+    /// ### Returns
+    ///
+    /// Partition per point and the medians per level
+    fn reference_partition(dots: &[f32], n: usize, depth: usize) -> (Vec<u32>, Vec<Vec<f32>>) {
+        let mut pids = vec![0u32; n];
+        let mut medians = Vec::new();
+        for level in 0..depth {
+            let row = &dots[level * n..(level + 1) * n];
+            let med = compute_partition_medians(&pids, row, 1 << level);
+            for (pid, &d) in pids.iter_mut().zip(row) {
+                *pid = *pid * 2 + (d > med[*pid as usize]) as u32;
+            }
+            medians.push(med);
+        }
+        (pids, medians)
+    }
+
+    /// Same leaves and medians as the reference, on both sides of the parallel
+    /// node size, with ties, all-equal keys and more leaves than points.
+    #[test]
+    fn test_partition_trees_matches_reference() {
+        let n_trees = 2;
+        for (n, depth, levels_of) in [
+            (0usize, 0usize, 0u32),
+            (1, 3, 0),
+            (50, 7, 0),
+            (1_000, 5, 7),
+            (1_000, 4, 1),
+            (3 * PAR_NODE_MIN + 17, 9, 0),
+            (2 * PAR_NODE_MIN, 6, 5),
+        ] {
+            let mut rng = SmallRng::seed_from_u64(n as u64);
+            let dots: Vec<f32> = (0..n_trees * depth * n)
+                .map(|_| match levels_of {
+                    0 => rng.random_range(-1.0..1.0),
+                    m => rng.random_range(0..m) as f32,
+                })
+                .collect();
+            let vecs = vec![vec![vec![0.0f32; 2]; depth]; n_trees];
+            let mut router = ForestRouter::empty(depth, 2);
+            let got = partition_trees(&dots, vecs, 0, n, depth, &mut router);
+            for (t, (points, offsets, n_leaves)) in got.iter().enumerate() {
+                let tree = &dots[t * depth * n..(t + 1) * depth * n];
+                let (pids, medians) = reference_partition(tree, n, depth);
+                assert_eq!(router.medians[t], medians, "n {n} depth {depth}");
+                let mut want: Vec<Vec<u32>> = vec![Vec::new(); 1 << depth];
+                for (i, &p) in pids.iter().enumerate() {
+                    want[p as usize].push(i as u32);
+                }
+                for (p, leaf) in router.leaves[t].iter().enumerate() {
+                    assert_eq!(leaf, &want[p], "n {n} depth {depth} leaf {p}");
+                }
+                want.retain(|l| !l.is_empty());
+                assert_eq!(*n_leaves, want.len());
+                for (l, leaf) in want.iter().enumerate() {
+                    assert_eq!(&points[offsets[l] as usize..offsets[l + 1] as usize], leaf);
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_plan_forest_batch_fits_budget() {

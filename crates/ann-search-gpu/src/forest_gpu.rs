@@ -450,8 +450,8 @@ where
 
     // Projections for the whole forest are tiny; their dot products are not.
     // Those go a batch of trees at a time: one upload, one launch and one
-    // readback per batch, then the batch is partitioned, proposed and merged
-    // before the next is projected.
+    // readback per batch, with the next batch projected while this one is
+    // partitioned, proposed and merged.
     let (projections_flat, tree_level_vecs) =
         forest_projections::<T>(n_trees, max_depth, dim, dim_padded, seed);
     let trees_per_batch = plan_forest_batch(n, max_depth, size_of::<T>(), FOREST_DOTS_BUDGET_BYTES);
@@ -459,47 +459,61 @@ where
     let mut level_vecs = tree_level_vecs.into_iter();
     let mut router = ForestRouter::empty(max_depth, dim);
 
+    let batch_len = |batch: usize| trees_per_batch.min(n_trees - batch * trees_per_batch);
+    // The read-back is started here rather than when its result is needed: it is
+    // queued behind whatever was launched before the call.
+    let project = |batch: usize| -> Result<_, AnnSearchErrors> {
+        if max_depth == 0 || batch == n_batches {
+            return Ok(None);
+        }
+        let rows = batch_len(batch) * max_depth;
+        let off = batch * trees_per_batch * max_depth * dim_padded;
+        let projections_gpu = GpuTensor::<T>::from_slice(
+            &projections_flat[off..off + rows * dim_padded],
+            vec![rows, dim_padded],
+            client,
+        )?;
+        let dots_gpu = GpuTensor::<T>::empty(vec![rows, n], client)?;
+        let dot_count = checked_cube_count(
+            "compute_dot_products_multi",
+            dot_grid_x,
+            dot_grid_y,
+            batch_len(batch) as u32,
+            limits,
+        )?;
+        unsafe {
+            compute_dot_products_multi::launch_unchecked::<T>(
+                client,
+                dot_count,
+                CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
+                line,
+                vectors_gpu.clone().into_tensor_arg(),
+                projections_gpu.into_tensor_arg(),
+                dots_gpu.clone().into_tensor_arg(),
+                n as u32,
+                dim_vec,
+                max_depth,
+            );
+        }
+        Ok(Some(client.read_async(vec![dots_gpu.handle().clone()])))
+    };
+    let mut queued = project(0)?;
+
     for batch_idx in 0..n_batches {
         let batch_start = batch_idx * trees_per_batch;
-        let batch_trees = trees_per_batch.min(n_trees - batch_start);
+        let batch_trees = batch_len(batch_idx);
 
         let cpu_start = Instant::now();
-        let dots = if max_depth > 0 {
-            let rows = batch_trees * max_depth;
-            let off = batch_start * max_depth * dim_padded;
-            let projections_gpu = GpuTensor::<T>::from_slice(
-                &projections_flat[off..off + rows * dim_padded],
-                vec![rows, dim_padded],
-                client,
-            )?;
-            let dots_gpu = GpuTensor::<T>::empty(vec![rows, n], client)?;
-            let dot_count = checked_cube_count(
-                "compute_dot_products_multi",
-                dot_grid_x,
-                dot_grid_y,
-                batch_trees as u32,
-                limits,
-            )?;
-            unsafe {
-                compute_dot_products_multi::launch_unchecked::<T>(
-                    client,
-                    dot_count,
-                    CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
-                    line,
-                    vectors_gpu.clone().into_tensor_arg(),
-                    projections_gpu.into_tensor_arg(),
-                    dots_gpu.clone().into_tensor_arg(),
-                    n as u32,
-                    dim_vec,
-                    max_depth,
-                );
-            }
-            dots_gpu.read(client)?
-        } else {
-            Vec::new()
+        let dots = match queued.take() {
+            Some(read) => Some(cubecl::future::block_on(read)?.remove(0)),
+            None => None,
         };
+        // Ahead of this batch's leaf join, so the host partitions the next
+        // batch while the device joins this one.
+        queued = project(batch_idx + 1)?;
         let leaf_structures = partition_trees(
-            &dots,
+            dots.as_deref()
+                .map_or(&[], |b| &T::from_bytes(b)[..batch_trees * max_depth * n]),
             level_vecs.by_ref().take(batch_trees).collect(),
             batch_start,
             n,
