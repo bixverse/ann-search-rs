@@ -3163,7 +3163,7 @@ where
     // ---- Random graph initialisation ----
 
     let detailed = verbosity.detailed_verbosity();
-    if detailed && slots < MAX_PROPOSALS {
+    if detailed && (passes > 1 || slots < MAX_PROPOSALS) {
         println!(
             " {} proposal pass(es) per iteration, {} rows of {} slots each",
             passes,
