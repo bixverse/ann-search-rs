@@ -367,10 +367,9 @@ pub fn init_topk<F: Float>(
 /// ahead of their use, and the candidate-major layout makes adjacent lanes read
 /// adjacent words.
 ///
-/// This is the low-`k` arm of the exhaustive path: `query_batch_gpu` dispatches
-/// here below [`RADIX_SELECT_MIN_K`], and also whenever [`radix_select_usable`]
-/// says the radix reducer cannot serve the configuration, i.e. non-f32 elements
-/// or a runtime without `u32` atomics. Its acceptance test is a strict `<` while
+/// The exhaustive path's reducer where [`fn@flash_topk`] and radix select both
+/// step aside: long rows at small `k`, and element types or runtimes radix
+/// cannot serve. Its acceptance test is a strict `<` while
 /// scanning columns upwards, so among bit-identical distances the earliest
 /// candidate wins; the radix reducer selects under the same total order.
 ///
@@ -477,13 +476,206 @@ pub fn extract_topk<F: Float>(
     }
 }
 
+/// Rows scored per step of [`fn@flash_topk`]. Narrower steps leave loads
+/// waiting on each other, wider ones spill the accumulators.
+const FLASH_UNROLL: usize = 8;
+
+/// Longest row, in lines, [`fn@flash_topk`] serves. Past it the query held in
+/// registers costs more than the distance matrix it saves.
+const FLASH_MAX_LINES: usize = 64;
+
+/// Queries per launch of [`fn@flash_topk`]. Nothing scales with it but the
+/// result buffers, so it only has to be large enough to fill the device.
+const FLASH_QUERY_CHUNK: usize = 32_768;
+
+/// Insert one candidate into a thread's ascending list in shared memory.
+///
+/// ### Params
+///
+/// * `dists` - Lists of every thread of the cube, `k` slots each
+/// * `indices` - Candidate ids, matching `dists`
+/// * `list` - First slot of this thread's list
+/// * `dist` - Candidate distance; must be below the list's last entry
+/// * `id` - Candidate id
+/// * `kr` - Runtime copy of `k`
+/// * `k` - List length (comptime)
+#[cube]
+fn insert_sorted<F: Float>(
+    dists: &mut Shared<[F]>,
+    indices: &mut Shared<[u32]>,
+    list: usize,
+    dist: F,
+    id: u32,
+    kr: usize,
+    #[comptime] k: usize,
+) {
+    // First-match guard rather than a `bool` sentinel: see the codegen rules
+    // in the `nndescent_gpu` module header.
+    let mut pos = kr - 1;
+    for j in 0..k {
+        if dist < dists[list + j] && pos == kr - 1 {
+            pos = j;
+        }
+    }
+    let mut s = kr - 1;
+    while s > pos {
+        dists[list + s] = dists[list + s - 1];
+        indices[list + s] = indices[list + s - 1];
+        s -= 1usize;
+    }
+    dists[list + pos] = dist;
+    indices[list + pos] = id;
+}
+
+/// Fused distance and top-k scan, one thread per query, no distance matrix.
+///
+/// The query lives in registers and the database rows stream from global
+/// memory. Every lane of a cube reads the same row at the same time, so the
+/// loads are uniform and a shared-memory tile would buy nothing, as in
+/// `flash_assign_vec`. The running lists sit in shared memory, each thread
+/// touching only its own, because in registers they push the accumulators into
+/// spilled memory. Ties resolve as in [`fn@extract_topk`]: the earliest
+/// candidate wins. The buffers must be pre-initialised with `init_topk`.
+///
+/// Computes squared Euclidean, or `1 - dot(q, d)` under cosine, which expects
+/// both operands unit-normalised.
+///
+/// ### Params
+///
+/// * `query_vectors` - Query vectors `[n_queries, dim_lines]`
+/// * `db_vectors` - Database vectors `[n_db, dim_lines]`
+/// * `out_dists` - Running top-k distance buffer `[n_queries, k]`
+/// * `out_indices` - Running top-k index buffer `[n_queries, k]`
+/// * `db_start` - First database row of this launch
+/// * `n_db_chunk` - Database rows scanned by this launch
+/// * `k_param` - Runtime value of k (must equal comptime `k`)
+/// * `k` - Neighbours kept (comptime)
+/// * `dim_lines` - Vectorised row length (comptime)
+/// * `wg_size` - Threads per cube, see [`plan_flash_topk`] (comptime)
+/// * `use_cosine` - `1 - dot` on unit-normalised rows instead of squared
+///   Euclidean (comptime)
+///
+/// ### Grid mapping
+///
+/// * `(CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X` ->
+///   query index
+#[cube(launch_unchecked)]
+pub fn flash_topk<F: Float, N: Size>(
+    query_vectors: &Tensor<Vector<F, N>>,
+    db_vectors: &Tensor<Vector<F, N>>,
+    out_dists: &mut Tensor<F>,
+    out_indices: &mut Tensor<u32>,
+    db_start: u32,
+    n_db_chunk: u32,
+    k_param: u32,
+    #[comptime] k: usize,
+    #[comptime] dim_lines: usize,
+    #[comptime] wg_size: u32,
+    #[comptime] use_cosine: bool,
+) {
+    let mut local_dists = Shared::<[F]>::new_slice(k * wg_size as usize);
+    let mut local_indices = Shared::<[u32]>::new_slice(k * wg_size as usize);
+
+    let query_idx = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * wg_size + UNIT_POS_X) as usize;
+    if query_idx >= out_dists.shape(0) {
+        terminate!();
+    }
+    let kr = k_param as usize;
+    let list = UNIT_POS_X as usize * k;
+    let out_offset = query_idx * out_dists.stride(0);
+
+    let mut query = Array::<Vector<F, N>>::new(dim_lines);
+    for i in 0..dim_lines {
+        query[i] = query_vectors[query_idx * dim_lines + i];
+    }
+    for i in 0..k {
+        local_dists[list + i] = out_dists[out_offset + i];
+        local_indices[list + i] = out_indices[out_offset + i];
+    }
+    let mut thresh = local_dists[list + kr - 1];
+
+    let mut accs = Array::<Vector<F, N>>::new(FLASH_UNROLL);
+    let mut base = 0u32;
+    while base + FLASH_UNROLL as u32 <= n_db_chunk {
+        let first = (db_start + base) as usize;
+        #[unroll]
+        for u in 0..FLASH_UNROLL {
+            accs[u] = Vector::<F, N>::new(F::new(0.0_f32));
+        }
+        for i in 0..dim_lines {
+            let qv = query[i];
+            #[unroll]
+            for u in 0..FLASH_UNROLL {
+                let dv = db_vectors[(first + u) * dim_lines + i];
+                if use_cosine {
+                    accs[u] += qv * dv;
+                } else {
+                    let diff = qv - dv;
+                    accs[u] += diff * diff;
+                }
+            }
+        }
+        #[unroll]
+        for u in 0..FLASH_UNROLL {
+            let acc = accs[u];
+            let mut dist = F::new(0.0_f32);
+            #[unroll]
+            for lane in 0..LINE_SIZE {
+                dist += acc.extract(lane);
+            }
+            if use_cosine {
+                dist = F::new(1.0_f32) - dist;
+            }
+            if dist < thresh {
+                let id = db_start + base + u as u32;
+                insert_sorted::<F>(&mut local_dists, &mut local_indices, list, dist, id, kr, k);
+                thresh = local_dists[list + kr - 1];
+            }
+        }
+        base += FLASH_UNROLL as u32;
+    }
+
+    // Tail for a chunk not divisible by the step.
+    while base < n_db_chunk {
+        let id = db_start + base;
+        let mut acc = Vector::<F, N>::new(F::new(0.0_f32));
+        for i in 0..dim_lines {
+            let dv = db_vectors[id as usize * dim_lines + i];
+            if use_cosine {
+                acc += query[i] * dv;
+            } else {
+                let diff = query[i] - dv;
+                acc += diff * diff;
+            }
+        }
+        let mut dist = F::new(0.0_f32);
+        #[unroll]
+        for lane in 0..LINE_SIZE {
+            dist += acc.extract(lane);
+        }
+        if use_cosine {
+            dist = F::new(1.0_f32) - dist;
+        }
+        if dist < thresh {
+            insert_sorted::<F>(&mut local_dists, &mut local_indices, list, dist, id, kr, k);
+            thresh = local_dists[list + kr - 1];
+        }
+        base += 1u32;
+    }
+
+    for i in 0..k {
+        out_dists[out_offset + i] = local_dists[list + i];
+        out_indices[out_offset + i] = local_indices[list + i];
+    }
+}
+
 /// Run batch kNN queries on the GPU
 ///
-/// Uses tiled distance kernels with shared-memory query caching, a single
-/// DB upload, and radix-select top-k extraction directly into a running buffer
-/// (no ping-pong or merge step). Falls back to the serial insertion-sort
-/// `extract_topk` for element types whose bits the radix key cannot
-/// reinterpret.
+/// Fuses distance and top-k in [`fn@flash_topk`] below [`RADIX_SELECT_MIN_K`]
+/// and up to [`FLASH_MAX_LINES`]. Otherwise a tiled distance kernel writes a
+/// distance matrix per database chunk, reduced into the running buffer by
+/// radix select, or by the serial [`fn@extract_topk`] at small `k` and where
+/// radix cannot run.
 ///
 /// ### Params
 ///
@@ -571,10 +763,32 @@ where
     // whole-row staging below is then the arm that runs.
     let staging = plan_exhaustive_staging(dim, size_of::<T>(), &limits);
 
-    let n_query_chunks = query_data.n.div_ceil(QUERY_CHUNK_SIZE);
+    let wg = WORKGROUP_SIZE_X as usize;
+    let use_radix =
+        k >= RADIX_SELECT_MIN_K && radix_select_usable(&client, k, size_of::<T>(), wg, &limits);
+    let flash_wg = if use_radix || dim_lines > FLASH_MAX_LINES {
+        None
+    } else {
+        plan_flash_topk(k, size_of::<T>(), &limits)
+    };
+
+    // Radix select runs one cube per query along a contiguous row, so it keeps
+    // the query-major layout.
+    let candidate_major = staging.is_some() && !use_radix;
+
+    let query_chunk = if flash_wg.is_some() {
+        FLASH_QUERY_CHUNK
+    } else {
+        QUERY_CHUNK_SIZE
+    };
+    let n_query_chunks = query_data.n.div_ceil(query_chunk);
     // The DB chunk shrinks when the distance transient would not fit one
     // binding on this device. On a 4 GiB binding limit it is the full chunk.
-    let db_chunk = plan_db_chunk(QUERY_CHUNK_SIZE.min(query_data.n), size_of::<T>(), &limits);
+    let db_chunk = if flash_wg.is_some() {
+        DB_CHUNK_SIZE
+    } else {
+        plan_db_chunk(query_chunk.min(query_data.n), size_of::<T>(), &limits)
+    };
     let n_db_chunks = n_db.div_ceil(db_chunk);
 
     let mut all_indices = Vec::with_capacity(query_data.n);
@@ -582,18 +796,11 @@ where
 
     let max_db_chunk = db_chunk.min(n_db);
 
-    let wg = WORKGROUP_SIZE_X as usize;
-    let use_radix =
-        k >= RADIX_SELECT_MIN_K && radix_select_usable(&client, k, size_of::<T>(), wg, &limits);
-    // Radix select runs one cube per query along a contiguous row, so it keeps
-    // the query-major layout.
-    let candidate_major = staging.is_some() && !use_radix;
-
     let progress = QueryProgress::ticker(query_data.n, verbosity);
 
     for query_chunk_idx in 0..n_query_chunks {
-        let query_start = query_chunk_idx * QUERY_CHUNK_SIZE;
-        let query_end = (query_start + QUERY_CHUNK_SIZE).min(query_data.n);
+        let query_start = query_chunk_idx * query_chunk;
+        let query_end = (query_start + query_chunk).min(query_data.n);
         let n_q = query_end - query_start;
         progress.tick_n(n_q);
 
@@ -624,12 +831,40 @@ where
         }
 
         // Reusable distance buffer sized for the largest possible chunk
-        let distances_gpu = GpuTensor::<T>::empty(vec![n_q, max_db_chunk], &client)?;
+        let distances_gpu = match flash_wg {
+            Some(_) => None,
+            None => Some(GpuTensor::<T>::empty(vec![n_q, max_db_chunk], &client)?),
+        };
 
         for db_chunk_idx in 0..n_db_chunks {
             let db_start = db_chunk_idx * db_chunk;
             let db_end = (db_start + db_chunk).min(n_db);
             let n_db = db_end - db_start;
+
+            let Some(distances_gpu) = &distances_gpu else {
+                let flash_wg = flash_wg.expect("no distance buffer means the fused kernel runs");
+                let (gx, gy) = grid_2d((n_q as u32).div_ceil(flash_wg), &limits)?;
+                unsafe {
+                    flash_topk::launch_unchecked::<T>(
+                        &client,
+                        CubeCount::Static(gx, gy, 1),
+                        CubeDim::new_1d(flash_wg),
+                        vec_size,
+                        query_gpu.clone().into_tensor_arg(),
+                        db_gpu.clone().into_tensor_arg(),
+                        topk_dists.clone().into_tensor_arg(),
+                        topk_indices.clone().into_tensor_arg(),
+                        db_start as u32,
+                        n_db as u32,
+                        k as u32,
+                        k,
+                        dim_lines,
+                        flash_wg,
+                        use_cosine,
+                    );
+                }
+                continue;
+            };
 
             let grid_x = (n_db as u32).div_ceil(WORKGROUP_SIZE_X);
             let (grid_y, grid_z) = grid_2d((n_q as u32).div_ceil(safe_worksize_y), &limits)?;
@@ -697,14 +932,6 @@ where
                 }
             }
 
-            // Extract directly into the running top-k buffer.
-            //
-            // Radix select above `RADIX_SELECT_MIN_K`, the serial insertion
-            // sort below it.
-            //
-            // `extract_topk` is also the fallback for element types whose bits
-            // the key transform cannot reinterpret, and for runtimes without
-            // `u32` atomics.
             let (q_stride, i_stride) = if candidate_major {
                 (1, n_q)
             } else {
@@ -1459,6 +1686,64 @@ mod tests {
                     gpu_dist[q][i],
                     cpu_dist[q][i]
                 );
+            }
+        }
+    }
+
+    // Several DB chunks with an uneven tail, through every reducer
+
+    #[test]
+    fn test_pipeline_multi_chunk_every_arm() {
+        check_multi_chunk(12);
+        check_multi_chunk((FLASH_MAX_LINES + 1) * LINE_SIZE);
+    }
+
+    /// Compare the pipeline with the CPU around the radix switch.
+    ///
+    /// ### Params
+    ///
+    /// * `dim` - Row length, a multiple of `LINE_SIZE`
+    fn check_multi_chunk(dim: usize) {
+        let Some(device) = try_device() else { return };
+        let nq = 70usize;
+        let ndb = DB_CHUNK_SIZE + 13;
+        let mut state = 1u32;
+        let mut draw = |len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    (state >> 8) as f32 / (1u32 << 24) as f32
+                })
+                .collect()
+        };
+        let queries = draw(nq * dim);
+        let db = draw(ndb * dim);
+        let cpu_d = cpu_euclidean_dists(&queries, &db, nq, ndb, dim);
+
+        for k in [1, 15, RADIX_SELECT_MIN_K - 1, RADIX_SELECT_MIN_K] {
+            let (idx, dist) = query_batch_gpu::<f32>(
+                k,
+                &BatchData::new(&queries, nq),
+                &BatchData::new(&db, ndb),
+                dim,
+                &Dist::SquaredEuclidean,
+                device.clone().into(),
+                Verbosity::Quiet,
+            )
+            .unwrap();
+            let (_, cpu_dist) = cpu_topk(&cpu_d, nq, ndb, k);
+            for q in 0..nq {
+                for i in 0..k {
+                    assert!(
+                        (dist[q][i] - cpu_dist[q][i]).abs() < 1e-3,
+                        "k {k} query {q} rank {i}: {} != {}",
+                        dist[q][i],
+                        cpu_dist[q][i]
+                    );
+                    assert!((cpu_d[q * ndb + idx[q][i]] - dist[q][i]).abs() < 1e-3);
+                }
             }
         }
     }
