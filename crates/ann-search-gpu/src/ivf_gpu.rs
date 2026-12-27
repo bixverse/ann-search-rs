@@ -39,9 +39,53 @@ const TARGET_BUFFER_MB: usize = 600;
 /// without a meaningful VRAM penalty.
 const CANDIDATE_SCRATCH_HEADROOM_DIV: usize = 4;
 
+/// Queries per batch of the filtered scan. Large enough that the queries of a
+/// batch fill the tiles of the cells they share, small enough to keep one
+/// dispatch short.
+const FILTER_BATCH: usize = 32_768;
+
+/// Smallest candidate row of the filtered scan. Few queries outlive it, and
+/// those rerun.
+const FILTER_MIN_CAPACITY: usize = 512;
+
+/// Rows of the nearest cell that seed the filter. More rows give a tighter
+/// threshold but a larger scratch buffer; the rest of the cell goes through
+/// the filtered scan like any other.
+const SEED_ROWS: usize = 1024;
+
 /////////////
 // helpers //
 /////////////
+
+/// Candidate slots per query of the filtered scan.
+///
+/// ### Params
+///
+/// * `k` - Neighbours per query
+///
+/// ### Returns
+///
+/// Slots, always above `k`
+fn filter_capacity(k: usize) -> usize {
+    FILTER_MIN_CAPACITY.max(16 * k)
+}
+
+/// Queries per batch of the filtered scan.
+///
+/// ### Params
+///
+/// * `nlist` - Number of cells, the row length of the centroid distances
+/// * `cap` - Candidate slots per query
+/// * `elem_bytes` - Size of the float element type in bytes
+/// * `limits` - Device limits
+///
+/// ### Returns
+///
+/// [`FILTER_BATCH`], less where a per-query buffer would not fit one binding
+fn filter_batch(nlist: usize, cap: usize, elem_bytes: usize, limits: &GpuLimits) -> usize {
+    let row_bytes = (nlist.max(cap) * elem_bytes.max(4)) as u64;
+    ((limits.max_binding_bytes / row_bytes) as usize).clamp(1, FILTER_BATCH)
+}
 
 /// Reusable GPU scratch for the IVF candidate buffers
 ///
@@ -439,8 +483,8 @@ where
     /// * `query_mat` - Query vectors [n_queries, dim]
     /// * `k` - Number of neighbours per query
     /// * `nprobe` - Number of clusters to search (defaults to √nlist)
-    /// * `nquery` - Queries per GPU batch. Defaults to what keeps the candidate
-    ///   buffer near `TARGET_BUFFER_MB`.
+    /// * `nquery` - Queries per GPU batch. Defaults to what the scan's
+    ///   buffers allow.
     /// * `verbosity` - `Normal` prints start, progress and end, `Detailed`
     ///   adds the batching
     ///
@@ -463,7 +507,7 @@ where
 
         let limits = GpuLimits::from_client(&client);
         let nprobe = self.resolve_nprobe(nprobe);
-        let batch_size = nquery.unwrap_or_else(|| self.calculate_safe_batch_size(nprobe, &limits));
+        let batch_size = nquery.unwrap_or_else(|| self.batch_size(k, nprobe, &client, &limits));
 
         let mut queries_padded = if self.dim_padded != self.dim {
             pad_vectors(&queries_flat, n_queries, self.dim, self.dim_padded)
@@ -500,8 +544,8 @@ where
     /// * `k` - Number of neighbours per vector
     /// * `return_dist` - Whether to return distances
     /// * `nprobe` - Number of clusters to search (defaults to √nlist)
-    /// * `nquery` - Queries per GPU batch. Defaults to what keeps the candidate
-    ///   buffer near `TARGET_BUFFER_MB`.
+    /// * `nquery` - Queries per GPU batch. Defaults to what the scan's
+    ///   buffers allow.
     /// * `verbosity` - `Normal` prints start, progress and end, `Detailed`
     ///   adds the batching
     ///
@@ -523,7 +567,7 @@ where
         let nprobe = self.resolve_nprobe(nprobe);
 
         let batch_size = nquery.unwrap_or_else(|| {
-            self.calculate_safe_batch_size(nprobe, &GpuLimits::from_client(&client))
+            self.batch_size(k, nprobe, &client, &GpuLimits::from_client(&client))
         });
 
         let (mut indices_reorg, mut dist_reorg) = self.query_internal(
@@ -760,6 +804,20 @@ where
                     .collect()
             };
 
+        if let Some(plan) = self.plan_filtered(k, client, &limits) {
+            return self.scan_filtered(
+                queries_flat,
+                &queries_gpu,
+                &probe_lists,
+                n_queries,
+                k,
+                filter_capacity(k),
+                plan,
+                client,
+                &limits,
+            );
+        }
+
         // The task list is emitted grouped by cluster, so a cube's rows probe
         // one cluster and share its DB region. Counting-sorting into place
         // rather than pushing in query order and sorting afterwards drops a
@@ -783,7 +841,6 @@ where
         if n_tasks == 0 {
             return Ok((vec![vec![]; n_queries], vec![vec![]; n_queries]));
         }
-        let cluster_task_start = cursor.clone();
 
         let mut cpu_write_pointers = vec![0u32; n_queries];
         let mut max_db_count = 0u32;
@@ -840,96 +897,36 @@ where
         let task_db_count_gpu =
             GpuTensor::<u32>::from_slice(&task_db_count, vec![n_tasks], client)?;
 
-        // Cluster-major tiled path: the tasks probing one cluster share its DB
-        // slab, so they are blocked into tiles of `wg_y` tasks by
-        // `WORKGROUP_SIZE_X * TILE_D` points and register-tiled like the
-        // exhaustive kernel, whose staging footprint it shares. The per-task
-        // mega kernels below are the fallback.
-        if let Some(plan) = plan_exhaustive_staging(self.dim_padded, size_of::<T>(), &limits) {
-            let tile_w = WORKGROUP_SIZE_X as usize * TILE_D;
-            let wg_y = plan.wg_y as usize;
-            let mut tiles: Vec<u32> = Vec::new();
-            for c in 0..self.nlist {
-                let t0 = cluster_task_start[c] as usize;
-                let t1 = cursor[c] as usize;
-                let c_start = self.cluster_offsets[c];
-                let c_count = (self.cluster_offsets[c + 1] - c_start) as usize;
-                let mut t = t0;
-                while t < t1 {
-                    let n_t = wg_y.min(t1 - t);
-                    let mut off = 0usize;
-                    while off < c_count {
-                        let n_db = tile_w.min(c_count - off);
-                        tiles.extend_from_slice(&[
-                            t as u32,
-                            n_t as u32,
-                            c_start,
-                            off as u32,
-                            n_db as u32,
-                        ]);
-                        off += tile_w;
-                    }
-                    t += wg_y;
-                }
-            }
-            let n_tiles = tiles.len() / IVF_TILE_FIELDS;
-            let tiles_gpu = GpuTensor::<u32>::from_slice(&tiles, vec![tiles.len()], client)?;
-            let (tile_gx, tile_gy) = grid_2d(n_tiles as u32, &limits)?;
-            unsafe {
-                ivf_tiled::launch_unchecked::<T>(
-                    client,
-                    CubeCount::Static(tile_gx, tile_gy, 1),
-                    CubeDim::new_2d(WORKGROUP_SIZE_X, plan.wg_y / TILE_Q as u32),
-                    vec_size,
-                    queries_gpu.clone().into_tensor_arg(),
-                    self.vectors_gpu.clone().into_tensor_arg(),
-                    task_q_idx_gpu.into_tensor_arg(),
-                    task_write_offset_gpu.into_tensor_arg(),
-                    tiles_gpu.into_tensor_arg(),
-                    candidate_dists_gpu.clone().into_tensor_arg(),
-                    candidate_indices_gpu.clone().into_tensor_arg(),
-                    max_candidates as u32,
-                    n_tiles as u32,
-                    dim_lines,
-                    plan.wg_y,
-                    TILE_D,
-                    TILE_Q,
-                    plan.kb_lines,
-                    use_cosine,
-                );
-            }
-        } else {
-            let mega_grid_x = max_db_count.div_ceil(WORKGROUP_SIZE_X).max(1);
-            let (mega_grid_y, mega_grid_z) =
-                grid_2d((n_tasks as u32).div_ceil(safe_worksize_y), &limits)?;
-            let mega_count = checked_cube_count(
-                "compute_ivf_mega_cached",
-                mega_grid_x,
-                mega_grid_y,
-                mega_grid_z,
-                &limits,
-            )?;
+        let mega_grid_x = max_db_count.div_ceil(WORKGROUP_SIZE_X).max(1);
+        let (mega_grid_y, mega_grid_z) =
+            grid_2d((n_tasks as u32).div_ceil(safe_worksize_y), &limits)?;
+        let mega_count = checked_cube_count(
+            "compute_ivf_mega_cached",
+            mega_grid_x,
+            mega_grid_y,
+            mega_grid_z,
+            &limits,
+        )?;
 
-            unsafe {
-                compute_ivf_mega_cached::launch_unchecked::<T>(
-                    client,
-                    mega_count,
-                    CubeDim::new_2d(WORKGROUP_SIZE_X, safe_worksize_y),
-                    vec_size,
-                    queries_gpu.clone().into_tensor_arg(),
-                    self.vectors_gpu.clone().into_tensor_arg(),
-                    task_q_idx_gpu.into_tensor_arg(),
-                    task_db_start_gpu.into_tensor_arg(),
-                    task_write_offset_gpu.into_tensor_arg(),
-                    task_db_count_gpu.into_tensor_arg(),
-                    candidate_dists_gpu.clone().into_tensor_arg(),
-                    candidate_indices_gpu.clone().into_tensor_arg(),
-                    n_tasks as u32,
-                    dim_lines,
-                    safe_worksize_y,
-                    use_cosine,
-                );
-            }
+        unsafe {
+            compute_ivf_mega_cached::launch_unchecked::<T>(
+                client,
+                mega_count,
+                CubeDim::new_2d(WORKGROUP_SIZE_X, safe_worksize_y),
+                vec_size,
+                queries_gpu.clone().into_tensor_arg(),
+                self.vectors_gpu.clone().into_tensor_arg(),
+                task_q_idx_gpu.into_tensor_arg(),
+                task_db_start_gpu.into_tensor_arg(),
+                task_write_offset_gpu.into_tensor_arg(),
+                task_db_count_gpu.into_tensor_arg(),
+                candidate_dists_gpu.clone().into_tensor_arg(),
+                candidate_indices_gpu.clone().into_tensor_arg(),
+                n_tasks as u32,
+                dim_lines,
+                safe_worksize_y,
+                use_cosine,
+            );
         }
 
         let topk_dists = GpuTensor::<T>::empty(vec![n_queries, k], client)?;
@@ -1010,6 +1007,292 @@ where
         Ok((results_indices, results_dists))
     }
 
+    /// Staging of the filtered scan, if this configuration can run it.
+    ///
+    /// ### Params
+    ///
+    /// * `k` - Neighbours per query
+    /// * `client` - CubeCL compute client, interrogated for atomic support
+    /// * `limits` - Device limits
+    ///
+    /// ### Returns
+    ///
+    /// The staging plan, or `None` where the per-task kernels have to run.
+    fn plan_filtered(
+        &self,
+        k: usize,
+        client: &Client,
+        limits: &GpuLimits,
+    ) -> Option<ExhaustiveStaging> {
+        if !radix_select_usable(client, k, size_of::<T>(), WORKGROUP_SIZE_X as usize, limits) {
+            return None;
+        }
+        plan_exhaustive_staging(self.dim_padded, size_of::<T>(), limits)
+    }
+
+    /// Scan the probed cells, keeping only candidates that can still matter.
+    ///
+    /// The first [`SEED_ROWS`] of the nearest cell are scanned in full and
+    /// their k-th distance bounds the final one, so everything else is only
+    /// written out where it beats that. Exact
+    /// with respect to the probed cells: queries that overflow `cap` run again
+    /// with room for every candidate they counted.
+    ///
+    /// ### Params
+    ///
+    /// * `queries_flat` - The batch on the host, padded
+    /// * `queries_gpu` - The batch on the device
+    /// * `probe_lists` - Probed cells per query, nearest first
+    /// * `n_queries` - Queries in the batch
+    /// * `k` - Neighbours per query
+    /// * `cap` - Candidate slots per query, at least `k`
+    /// * `plan` - Staging of the tiled scan
+    /// * `client` - CubeCL compute client
+    /// * `limits` - Device limits
+    ///
+    /// ### Returns
+    ///
+    /// Tuple of `(Vec<indices>, Vec<dist>)` for this batch
+    #[allow(clippy::too_many_arguments)]
+    fn scan_filtered(
+        &self,
+        queries_flat: &[T],
+        queries_gpu: &GpuTensor<T>,
+        probe_lists: &[Vec<usize>],
+        n_queries: usize,
+        k: usize,
+        cap: usize,
+        plan: ExhaustiveStaging,
+        client: &Client,
+        limits: &GpuLimits,
+    ) -> KnnResult<T> {
+        let use_cosine = self.metric == Dist::Cosine;
+        let size = |c: usize| self.cluster_offsets[c + 1] - self.cluster_offsets[c];
+
+        let seed_cell: Vec<usize> = probe_lists
+            .iter()
+            .map(|list| list.iter().copied().find(|&c| size(c) > 0).unwrap_or(0))
+            .collect();
+        let seed_cap = seed_cell
+            .iter()
+            .map(|&c| size(c) as usize)
+            .max()
+            .unwrap_or(0)
+            .clamp(k, SEED_ROWS.max(k)) as u32;
+
+        // Tasks grouped by cell through a counting sort, one list per scan. A
+        // seed cell longer than `seed_cap` is in both, the second time from
+        // that row on.
+        let group = |tasks: &(dyn Fn(usize, &mut dyn FnMut(usize)) + Sync)| {
+            let mut start = vec![0u32; self.nlist + 1];
+            for q in 0..n_queries {
+                tasks(q, &mut |c| start[c + 1] += 1);
+            }
+            for c in 0..self.nlist {
+                start[c + 1] += start[c];
+            }
+            let mut cursor = start.clone();
+            let mut queries = vec![0u32; start[self.nlist] as usize];
+            for q in 0..n_queries {
+                tasks(q, &mut |c| {
+                    queries[cursor[c] as usize] = q as u32;
+                    cursor[c] += 1;
+                });
+            }
+            (start, queries)
+        };
+        let tile = |start: &[u32], rows: &dyn Fn(usize) -> std::ops::Range<u32>, first: u32| {
+            let tile_w = WORKGROUP_SIZE_X * TILE_D as u32;
+            let mut tiles: Vec<u32> = Vec::new();
+            for c in 0..self.nlist {
+                for t in (start[c]..start[c + 1]).step_by(plan.wg_y as usize) {
+                    let n_t = plan.wg_y.min(start[c + 1] - t);
+                    let range = rows(c);
+                    for off in range.clone().step_by(tile_w as usize) {
+                        tiles.extend_from_slice(&[
+                            first + t,
+                            n_t,
+                            self.cluster_offsets[c],
+                            off,
+                            tile_w.min(range.end - off),
+                        ]);
+                    }
+                }
+            }
+            tiles
+        };
+
+        let (seed_start, seed_queries) = group(&|q, emit| emit(seed_cell[q]));
+        let seed_tiles = tile(&seed_start, &|c| 0..size(c).min(seed_cap), 0);
+        let (rest_start, mut rest_queries) = group(&|q, emit| {
+            for &c in &probe_lists[q] {
+                if c != seed_cell[q] {
+                    emit(c);
+                }
+            }
+        });
+        let mut rest_tiles = tile(&rest_start, &|c| 0..size(c), 0);
+        rest_tiles.extend(tile(
+            &seed_start,
+            &|c| seed_cap.min(size(c))..size(c),
+            rest_queries.len() as u32,
+        ));
+        rest_queries.extend_from_slice(&seed_queries);
+
+        let scan = |dists: &GpuTensor<T>,
+                    ids: &GpuTensor<u32>,
+                    counts: &GpuTensor<u32>,
+                    row_cap: u32,
+                    queries: &[u32],
+                    tiles: &[u32],
+                    filter: bool|
+         -> Result<(), AnnSearchErrors> {
+            if tiles.is_empty() {
+                return Ok(());
+            }
+            let n_tiles = (tiles.len() / IVF_TILE_FIELDS) as u32;
+            let tiles_gpu = GpuTensor::<u32>::from_slice(tiles, vec![tiles.len()], client)?;
+            let tasks_gpu = GpuTensor::<u32>::from_slice(queries, vec![queries.len()], client)?;
+            let (gx, gy) = grid_2d(n_tiles, limits)?;
+            unsafe {
+                ivf_tiled_filtered::launch_unchecked::<T>(
+                    client,
+                    CubeCount::Static(gx, gy, 1),
+                    CubeDim::new_2d(WORKGROUP_SIZE_X, plan.wg_y / TILE_Q as u32),
+                    LINE_SIZE,
+                    queries_gpu.clone().into_tensor_arg(),
+                    self.vectors_gpu.clone().into_tensor_arg(),
+                    tasks_gpu.into_tensor_arg(),
+                    counts.clone().into_tensor_arg(),
+                    tiles_gpu.into_tensor_arg(),
+                    dists.clone().into_tensor_arg(),
+                    ids.clone().into_tensor_arg(),
+                    row_cap,
+                    k as u32,
+                    n_tiles,
+                    self.dim_padded / LINE_SIZE,
+                    plan.wg_y,
+                    TILE_D,
+                    TILE_Q,
+                    plan.kb_lines,
+                    use_cosine,
+                    filter,
+                );
+            }
+            Ok(())
+        };
+        let select = |dists: &GpuTensor<T>,
+                      ids: &GpuTensor<u32>,
+                      counts: &GpuTensor<u32>,
+                      out_dists: &GpuTensor<T>,
+                      out_ids: &GpuTensor<u32>|
+         -> Result<(), AnnSearchErrors> {
+            let (gx, gy) = grid_2d(n_queries as u32, limits)?;
+            unsafe {
+                radix_select_ivf_topk::launch_unchecked::<T>(
+                    client,
+                    CubeCount::Static(gx, gy, 1),
+                    CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
+                    dists.clone().into_tensor_arg(),
+                    ids.clone().into_tensor_arg(),
+                    counts.clone().into_tensor_arg(),
+                    out_dists.clone().into_tensor_arg(),
+                    out_ids.clone().into_tensor_arg(),
+                    k as u32,
+                    k,
+                    WORKGROUP_SIZE_X as usize,
+                );
+            }
+            Ok(())
+        };
+
+        let seed_shape = vec![n_queries, seed_cap as usize];
+        let seed_dists = GpuTensor::<T>::empty(seed_shape.clone(), client)?;
+        let seed_ids = GpuTensor::<u32>::empty(seed_shape, client)?;
+        let seed_counts: Vec<u32> = seed_cell.iter().map(|&c| size(c).min(seed_cap)).collect();
+        let seed_counts = GpuTensor::<u32>::from_slice(&seed_counts, vec![n_queries], client)?;
+        scan(
+            &seed_dists,
+            &seed_ids,
+            &seed_counts,
+            seed_cap,
+            &seed_queries,
+            &seed_tiles,
+            false,
+        )?;
+
+        // The seed's top-k lands at the head of the candidate rows, padded with
+        // `f32::MAX` where the cell is short, which leaves the filter open.
+        let cand_dists = GpuTensor::<T>::empty(vec![n_queries, cap], client)?;
+        let cand_ids = GpuTensor::<u32>::empty(vec![n_queries, cap], client)?;
+        let counts =
+            GpuTensor::<u32>::from_slice(&vec![k as u32; n_queries], vec![n_queries], client)?;
+        select(&seed_dists, &seed_ids, &seed_counts, &cand_dists, &cand_ids)?;
+        scan(
+            &cand_dists,
+            &cand_ids,
+            &counts,
+            cap as u32,
+            &rest_queries,
+            &rest_tiles,
+            true,
+        )?;
+
+        let topk_dists = GpuTensor::<T>::empty(vec![n_queries, k], client)?;
+        let topk_indices = GpuTensor::<u32>::empty(vec![n_queries, k], client)?;
+        select(&cand_dists, &cand_ids, &counts, &topk_dists, &topk_indices)?;
+
+        let counts = counts.read(client)?;
+        let dists = topk_dists.read(client)?;
+        let ids = topk_indices.read(client)?;
+        let far = T::from_f32(f32::MAX).unwrap();
+        let (mut out_ids, mut out_dists): (Vec<Vec<usize>>, Vec<Vec<T>>) = (0..n_queries)
+            .into_par_iter()
+            .map(|q| {
+                (q * k..(q + 1) * k)
+                    .filter(|&i| dists[i] < far)
+                    .map(|i| {
+                        let id = self.original_indices[ids[i] as usize] as usize;
+                        // Cosine can round a self-distance to just under zero.
+                        (id, num_traits::Float::max(dists[i], T::zero()))
+                    })
+                    .unzip::<_, _, Vec<_>, Vec<_>>()
+            })
+            .unzip();
+
+        let over: Vec<usize> = (0..n_queries)
+            .filter(|&q| counts[q] as usize > cap)
+            .collect();
+        let Some(needed) = over.iter().map(|&q| counts[q] as usize).max() else {
+            return Ok((out_ids, out_dists));
+        };
+        for part in over.chunks(filter_batch(self.nlist, needed, size_of::<T>(), limits)) {
+            let flat: Vec<T> = part
+                .iter()
+                .flat_map(|&q| &queries_flat[q * self.dim_padded..(q + 1) * self.dim_padded])
+                .copied()
+                .collect();
+            let lists: Vec<Vec<usize>> = part.iter().map(|&q| probe_lists[q].clone()).collect();
+            let gpu = GpuTensor::<T>::from_slice(&flat, vec![part.len(), self.dim_padded], client)?;
+            let (ids, dists) = self.scan_filtered(
+                &flat,
+                &gpu,
+                &lists,
+                part.len(),
+                k,
+                needed,
+                plan,
+                client,
+                limits,
+            )?;
+            for ((&q, i), d) in part.iter().zip(ids).zip(dists) {
+                out_ids[q] = i;
+                out_dists[q] = d;
+            }
+        }
+        Ok((out_ids, out_dists))
+    }
+
     /// Clusters that are always enough to reach `k` points, whichever they are
     ///
     /// The `m` smallest clusters summing to at least `k` means every set of `m`
@@ -1045,7 +1328,33 @@ where
             .min(self.nlist)
     }
 
-    /// Calculate a memory-safe batch size for the candidate buffer.
+    /// Queries per batch for the scan this configuration runs.
+    ///
+    /// ### Params
+    ///
+    /// * `k` - Neighbours per query
+    /// * `nprobe` - Number of probes to use
+    /// * `client` - CubeCL compute client
+    /// * `limits` - Device limits
+    ///
+    /// ### Returns
+    ///
+    /// The batch size
+    fn batch_size(&self, k: usize, nprobe: usize, client: &Client, limits: &GpuLimits) -> usize {
+        let k = k.min(self.n);
+        if self.plan_filtered(k, client, limits).is_some() {
+            filter_batch(
+                self.nlist.max(SEED_ROWS),
+                filter_capacity(k),
+                size_of::<T>(),
+                limits,
+            )
+        } else {
+            self.calculate_safe_batch_size(nprobe, limits)
+        }
+    }
+
+    /// Calculate a memory-safe batch size for the unfiltered candidate buffer.
     ///
     /// The buffer holds `batch_size * nprobe * avg_cluster_size` candidates.
     ///
@@ -1383,6 +1692,70 @@ mod tests_wpgu {
     /// with u32 counters + `bool` flags on cubecl 0.10 / lavapipe). This
     /// test exercises the same shape as the production failure at
     /// CI-friendly scale.
+    /// The filtered scan is exact over the probed cells, so probing them all
+    /// must match the brute-force distances. The query at the origin sits in a
+    /// cell with fewer than `k` points, so nothing is filtered and it overflows.
+    #[test]
+    fn test_ivf_filtered_scan_exact_with_overflow() {
+        let Some(device) = try_device() else {
+            return;
+        };
+        // 4 points around the origin, 3_000 on a shell the queries see at
+        // nearly one distance: k exceeds the first cell, so nothing filters.
+        let (n, dim, k) = (3_004usize, 12usize, 10usize);
+        let data = Mat::from_fn(n, dim, |i, j| {
+            if i < 4 {
+                0.001 * (i * j) as f32
+            } else {
+                let h = (i * 2_654_435 + j * 40_503) % 1_009;
+                5.0 + h as f32 / 1_009.0
+            }
+        });
+        let flat = |i: usize| (0..dim).map(move |j| (i, j));
+        for metric in [Dist::SquaredEuclidean, Dist::Cosine] {
+            let index = IvfIndexGpu::<f32>::build(
+                data.as_ref(),
+                metric,
+                Some(6),
+                get_default_k_means(),
+                42,
+                Verbosity::Quiet,
+                device.clone().into(),
+            )
+            .unwrap();
+            let query = Mat::from_fn(40, dim, |i, j| data[(i * 70, j)]);
+            let (ids, dists) = index
+                .query_batch(query.as_ref(), k, Some(6), None, Verbosity::Quiet)
+                .unwrap();
+            for (q, (row_ids, row_dists)) in ids.iter().zip(&dists).enumerate() {
+                let dist = |i: usize| -> f32 {
+                    let (mut l2, mut dot, mut a, mut b) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    for (r, j) in flat(i) {
+                        let (x, y) = (query[(q, j)], data[(r, j)]);
+                        l2 += (x - y) * (x - y);
+                        dot += x * y;
+                        a += x * x;
+                        b += y * y;
+                    }
+                    if metric == Dist::Cosine {
+                        1.0 - dot / (a.sqrt() * b.sqrt()).max(f32::MIN_POSITIVE)
+                    } else {
+                        l2
+                    }
+                };
+                let mut truth: Vec<f32> = (0..n).map(dist).collect();
+                truth.sort_by(f32::total_cmp);
+                assert_eq!(row_ids.len(), k);
+                let unique: std::collections::HashSet<_> = row_ids.iter().collect();
+                assert_eq!(unique.len(), k, "{metric:?} query {q}: duplicate ids");
+                for (r, (&id, &d)) in row_ids.iter().zip(row_dists).enumerate() {
+                    assert!((d - truth[r]).abs() < 1e-3, "{metric:?} query {q} rank {r}");
+                    assert!((d - dist(id)).abs() < 1e-3, "{metric:?} query {q} rank {r}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_ivf_generate_knn_clustered() {
         let Some(device) = try_device() else {

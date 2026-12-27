@@ -583,7 +583,8 @@ pub fn radix_select_ivf_topk<F: Float>(
 
     let tx = UNIT_POS_X;
     let kr = k_param;
-    let count = candidates_per_query[q_idx];
+    // The filtered scan counts past its capacity.
+    let count = candidates_per_query[q_idx].min(candidate_dists.shape(1) as u32);
     let in_base = q_idx * candidate_dists.stride(0);
     let out_base = q_idx * out_dists.stride(0);
 

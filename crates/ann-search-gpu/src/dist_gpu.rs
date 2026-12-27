@@ -1268,7 +1268,7 @@ pub fn compute_ivf_mega_cached<F: Float, N: Size>(
 /// tile's DB count.
 pub const IVF_TILE_FIELDS: usize = 5;
 
-/// Register-tiled IVF distance kernel over a cluster-major tile list
+/// Filtered, register-tiled IVF scan over a cluster-major tile list
 ///
 /// Each cube owns one tile: up to `size_y` tasks that all probe the same
 /// cluster, against up to `WORKGROUP_SIZE_X * tile_d` of that cluster's
@@ -1277,20 +1277,27 @@ pub const IVF_TILE_FIELDS: usize = 5;
 /// The tile list is built on the host from the task list's cluster grouping,
 /// so the grid is sized by the real work rather than by the largest cluster.
 ///
-/// Accumulation runs over lines then lanes in ascending order, the same order
-/// as the per-task mega kernels, so the distances are bit-identical to theirs.
+/// With `filter`, each row of `out_dists` starts with the query's sorted best
+/// `k` so far, and only candidates below the last of them are appended. That
+/// distance bounds the final k-th one, so nothing dropped could have been a
+/// neighbour. `counts` keeps counting past `cap`: a query whose count exceeds
+/// it lost candidates and must be rerun.
+///
+/// Without `filter`, a candidate lands at its offset in the cell, so a query
+/// may own one cell only and its scanned rows must fit `cap`. `counts` is left
+/// alone.
 ///
 /// ### Params
 ///
 /// * `query_vectors` - Query vectors `[n_queries, dim / N]` as `Vector<F, N>`
 /// * `db_vectors` - Reorganised DB vectors `[n_db, dim / N]` as `Vector<F, N>`
 /// * `task_q_idx` - Query index per task `[n_tasks]`, grouped by cluster
-/// * `task_write_offset` - Start of the task's cluster in its query's candidate
-///   row `[n_tasks]`
+/// * `counts` - Atomic candidate count per query `[n_queries]`
 /// * `tiles` - Tile list `[n_tiles * IVF_TILE_FIELDS]`
-/// * `out_dists` - Candidate distances `[n_queries, out_stride]`
-/// * `out_indices` - Candidate DB indices `[n_queries, out_stride]`
-/// * `out_stride` - Row stride of the candidate buffers
+/// * `out_dists` - Candidate distances `[n_queries, cap]`
+/// * `out_indices` - Candidate DB indices `[n_queries, cap]`
+/// * `cap` - Row stride of the candidate buffers
+/// * `k_param` - Sorted entries at the head of each row, unused without `filter`
 /// * `n_tiles` - Number of tiles
 /// * `dim_lines` - `Vector<F, N>` elements per row (comptime)
 /// * `size_y` - Tasks per tile (comptime). Must be divisible by `tile_q`
@@ -1300,6 +1307,7 @@ pub const IVF_TILE_FIELDS: usize = 5;
 ///   `dim_lines` exactly
 /// * `use_cosine` - `1 - dot` on unit-normalised rows instead of squared
 ///   Euclidean (comptime)
+/// * `filter` - Append below the threshold instead of writing all (comptime)
 ///
 /// ### Grid mapping
 ///
@@ -1307,15 +1315,16 @@ pub const IVF_TILE_FIELDS: usize = 5;
 /// * `UNIT_POS_X` -> lane over the tile's DB vectors
 /// * `UNIT_POS_Y` -> block of `tile_q` tasks within the tile
 #[cube(launch_unchecked)]
-pub fn ivf_tiled<F: Float, N: Size>(
+pub fn ivf_tiled_filtered<F: Float, N: Size>(
     query_vectors: &Tensor<Vector<F, N>>,
     db_vectors: &Tensor<Vector<F, N>>,
     task_q_idx: &Tensor<u32>,
-    task_write_offset: &Tensor<u32>,
+    counts: &Tensor<Atomic<u32>>,
     tiles: &Tensor<u32>,
     out_dists: &mut Tensor<F>,
     out_indices: &mut Tensor<u32>,
-    out_stride: u32,
+    cap: u32,
+    k_param: u32,
     n_tiles: u32,
     #[comptime] dim_lines: usize,
     #[comptime] size_y: u32,
@@ -1323,6 +1332,7 @@ pub fn ivf_tiled<F: Float, N: Size>(
     #[comptime] tile_q: usize,
     #[comptime] kb_lines: usize,
     #[comptime] use_cosine: bool,
+    #[comptime] filter: bool,
 ) {
     let tile = CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X;
     if tile >= n_tiles {
@@ -1422,28 +1432,36 @@ pub fn ivf_tiled<F: Float, N: Size>(
     #[unroll]
     for t in 0..tile_q {
         let q_local = q_row_base + t;
-        #[unroll]
-        for r in 0..tile_d {
-            let d_local = local_x + r * WORKGROUP_SIZE_X as usize;
-            // Nested rather than `&&`: compound conditions miscompile, see the
-            // codegen rules in the `nndescent_gpu` module header. The `&&`
-            // form dropped single lanes' writes on the CPU runtime.
-            #[allow(clippy::collapsible_if)]
-            if q_local < n_t {
+        if q_local < n_t {
+            let q = task_q_idx[task_start + q_local] as usize;
+            let row = q * cap as usize;
+            let mut threshold = F::new(f32::MAX);
+            if filter {
+                threshold = out_dists[row + k_param as usize - 1];
+            }
+            #[unroll]
+            for r in 0..tile_d {
+                let d_local = local_x + r * WORKGROUP_SIZE_X as usize;
+                let mut dist = acc[t * tile_d + r];
+                if use_cosine {
+                    dist = F::new(1.0_f32) - dist;
+                }
+                // Nested rather than `&&`, see the codegen rules in the
+                // `nndescent_gpu` module header.
                 if d_local < n_db {
-                    let task = task_start + q_local;
-                    let q = task_q_idx[task] as usize;
-                    let db_idx = cluster_start + db_off + d_local;
-                    let pos = q * out_stride as usize
-                        + task_write_offset[task] as usize
-                        + db_off
-                        + d_local;
-                    let mut dist = acc[t * tile_d + r];
-                    if use_cosine {
-                        dist = F::new(1.0_f32) - dist;
+                    let id = (cluster_start + db_off + d_local) as u32;
+                    if filter {
+                        if dist < threshold {
+                            let pos = counts[q].fetch_add(1u32);
+                            if pos < cap {
+                                out_dists[row + pos as usize] = dist;
+                                out_indices[row + pos as usize] = id;
+                            }
+                        }
+                    } else {
+                        out_dists[row + db_off + d_local] = dist;
+                        out_indices[row + db_off + d_local] = id;
                     }
-                    out_dists[pos] = dist;
-                    out_indices[pos] = db_idx as u32;
                 }
             }
         }
