@@ -12,11 +12,9 @@ use cubecl::prelude::*;
 use cubecl_utils_rs::prelude::*;
 use std::time::Instant;
 
-use crate::nndescent_gpu::{
-    emit_pair, launch_merge_proposals, reset_proposals, MAX_PROPOSALS,
-};
-use crate::*;
+use crate::nndescent_gpu::{emit_pair, launch_merge_proposals, reset_proposals};
 use crate::prelude::*;
+use crate::*;
 pub use ann_search_core::utils::rp_forest::ForestRouter;
 use ann_search_core::utils::rp_forest::*;
 
@@ -170,7 +168,7 @@ fn compute_max_leaf_size(
 /// * `n_pts` - Total number of points in the dataset
 /// * `n_leaves` - Number of leaves in the current batch
 /// * `pass` - Proposal pass, see
-///   [`plan_proposal_passes`](crate::nndescent_gpu::plan_proposal_passes)
+///   [`plan_proposals`](crate::nndescent_gpu::plan_proposals)
 /// * `max_proposals` - Proposal buffer capacity per node (comptime)
 /// * `passes` - Proposal passes (comptime)
 /// * `use_cosine` - Whether to compute cosine distance instead of squared
@@ -371,14 +369,14 @@ pub fn mark_all_new(graph_idx: &mut Tensor<u32>, total_entries: u32) {
 /// * `graph_idx_gpu` - kNN graph index buffer `[n, k]`; updated in-place
 /// * `graph_dist_gpu` - kNN graph distance buffer `[n, k]`; updated in-place
 /// * `prop_idx_gpu` - Proposal index scratch buffer
-///   `[ceil(n / passes), MAX_PROPOSALS]`
+///   `[ceil(n / passes), slots]`
 /// * `prop_dist_gpu` - Proposal distance scratch buffer, same layout
 /// * `prop_count_gpu` - Atomic proposal counter scratch buffer
 ///   `[ceil(n / passes)]`
 /// * `update_counter_gpu` - Global update counter used by
 ///   `merge_proposals` `[1]`
 /// * `passes` - Proposal passes, see
-///   [`plan_proposal_passes`](crate::nndescent_gpu::plan_proposal_passes);
+///   [`plan_proposals`](crate::nndescent_gpu::plan_proposals);
 ///   each leaf batch is joined once per pass
 /// * `n` - Number of points
 /// * `dim` - Original (unpadded) vector dimensionality
@@ -606,7 +604,7 @@ where
                     n as u32,
                     batch_leaves as u32,
                     pass as u32,
-                    MAX_PROPOSALS as u32,
+                    prop_idx_gpu.shape()[1] as u32,
                     passes as u32,
                     use_cosine,
                     dim_vec,
@@ -733,6 +731,7 @@ mod budget_tests {
 #[cfg(feature = "gpu-tests")]
 mod tests {
     use super::*;
+    use crate::nndescent_gpu::MAX_PROPOSALS;
     use cubecl::wgpu::WgpuDevice;
 
     fn try_device() -> Option<WgpuDevice> {
