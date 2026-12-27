@@ -368,7 +368,7 @@ pub fn init_topk<F: Float>(
 /// adjacent words.
 ///
 /// The exhaustive path's reducer where [`fn@flash_topk`] and radix select both
-/// step aside: long rows at small `k`, and element types or runtimes radix
+/// step aside: long rows or mid-sized `k`, and element types or runtimes radix
 /// cannot serve. Its acceptance test is a strict `<` while
 /// scanning columns upwards, so among bit-identical distances the earliest
 /// candidate wins; the radix reducer selects under the same total order.
@@ -480,9 +480,15 @@ pub fn extract_topk<F: Float>(
 /// waiting on each other, wider ones spill the accumulators.
 const FLASH_UNROLL: usize = 8;
 
-/// Longest row, in lines, [`fn@flash_topk`] serves. Past it the query held in
-/// registers costs more than the distance matrix it saves.
-const FLASH_MAX_LINES: usize = 64;
+/// Longest row, in lines, [`fn@flash_topk`] serves. The distance matrix it
+/// saves is a fixed cost per pair, so its lead shrinks as rows grow. Past this
+/// length whether it wins depends on the exact row length.
+const FLASH_MAX_LINES: usize = 24;
+
+/// Largest `k` [`fn@flash_topk`] serves. Every thread keeps its list in shared
+/// memory and pays for inserts itself, so past this the separate distance
+/// matrix and [`fn@extract_topk`] win.
+const FLASH_MAX_K: usize = 16;
 
 /// Queries per launch of [`fn@flash_topk`]. Nothing scales with it but the
 /// result buffers, so it only has to be large enough to fill the device.
@@ -671,11 +677,11 @@ pub fn flash_topk<F: Float, N: Size>(
 
 /// Run batch kNN queries on the GPU
 ///
-/// Fuses distance and top-k in [`fn@flash_topk`] below [`RADIX_SELECT_MIN_K`]
-/// and up to [`FLASH_MAX_LINES`]. Otherwise a tiled distance kernel writes a
-/// distance matrix per database chunk, reduced into the running buffer by
-/// radix select, or by the serial [`fn@extract_topk`] at small `k` and where
-/// radix cannot run.
+/// Fuses distance and top-k in [`fn@flash_topk`] up to [`FLASH_MAX_K`] and
+/// [`FLASH_MAX_LINES`]. Otherwise a tiled distance kernel writes a distance
+/// matrix per database chunk, reduced into the running buffer by radix select
+/// from [`RADIX_SELECT_MIN_K`] up, or by the serial [`fn@extract_topk`] below
+/// it and where radix cannot run.
 ///
 /// ### Params
 ///
@@ -766,7 +772,7 @@ where
     let wg = WORKGROUP_SIZE_X as usize;
     let use_radix =
         k >= RADIX_SELECT_MIN_K && radix_select_usable(&client, k, size_of::<T>(), wg, &limits);
-    let flash_wg = if use_radix || dim_lines > FLASH_MAX_LINES {
+    let flash_wg = if use_radix || k > FLASH_MAX_K || dim_lines > FLASH_MAX_LINES {
         None
     } else {
         plan_flash_topk(k, size_of::<T>(), &limits)
@@ -1716,7 +1722,7 @@ mod tests {
         check_multi_chunk((FLASH_MAX_LINES + 1) * LINE_SIZE);
     }
 
-    /// Compare the pipeline with the CPU around the radix switch.
+    /// Compare the pipeline with the CPU on both sides of each `k` switch.
     ///
     /// ### Params
     ///
@@ -1740,7 +1746,7 @@ mod tests {
         let db = draw(ndb * dim);
         let cpu_d = cpu_euclidean_dists(&queries, &db, nq, ndb, dim);
 
-        for k in [1, 15, RADIX_SELECT_MIN_K - 1, RADIX_SELECT_MIN_K] {
+        for k in [1, FLASH_MAX_K, FLASH_MAX_K + 1, RADIX_SELECT_MIN_K] {
             let (idx, dist) = query_batch_gpu::<f32>(
                 k,
                 &BatchData::new(&queries, nq),

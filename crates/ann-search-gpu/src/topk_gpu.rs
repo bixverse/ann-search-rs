@@ -49,19 +49,40 @@ pub const RADIX_BITS: u32 = 8;
 /// Number of histogram bins, `2^RADIX_BITS`.
 pub const RADIX_BINS: usize = 1 << RADIX_BITS;
 
-/// Smallest `k` at which radix select beats the fused `flash_topk` on the
+/// Smallest `k` at which radix select beats `extract_topk` on the *chunked*
 /// exhaustive path.
 ///
-/// The fused scan pays for inserts and for shared memory in proportion to `k`,
-/// radix select is flat in `k` but reads every distance back once per digit
-/// pass.
+/// The threshold exists because of chunking, and it cannot be read off the
+/// isolated reducer benchmark, which reports radix winning at every `k`. The
+/// isolated bench always measures a *cold* chunk, where the running top-k is all
+/// sentinels. In the real pipeline only the first of `n_db / DB_CHUNK_SIZE`
+/// chunks is cold: after that the running top-k is tight and `extract_topk`'s
+/// `dist <local[k - 1]` test rejects almost every candidate, so its later
+/// chunks cost little more than a scan. Radix select has no such early-out and
+/// pays the same four-plus passes on every chunk.
 ///
-/// A ratio between two kernels on one device, tuned on Apple Silicon only.
-/// Both sides vary by vendor, and a wrong value costs speed, not correctness.
+/// So this is a property of `k` *and* the chunk count. 80 is taken from a
+/// multi-chunk shape, which is the conservative direction: single-chunk
+/// workloads would tolerate a much lower threshold, so this leaves some gain
+/// unclaimed rather than risking a regression. Re-measure if `DB_CHUNK_SIZE`
+/// changes.
+///
+/// ### Portability
+///
+/// This is a *ratio between two kernels on one device*, not a property of the
+/// algorithm, so it is the most hardware-specific constant in this module. Both
+/// terms it balances vary by vendor: how much radix select gains from coalescing,
+/// and how fast contended shared-memory atomics are. Expect the crossover to move
+/// on Vulkan or DX12 hardware, where nothing here has been measured.
+///
+/// Being conservative is the mitigation. At 80 the radix path is only taken where
+/// its margin is wide, so a device where radix does noticeably worse than
+/// Apple Silicon still has headroom before it regresses, and the failure mode is a
+/// slower arm rather than a wrong answer.
 ///
 /// The IVF reducer needs no equivalent: it is one-shot over a complete candidate
 /// buffer, so there is no warm-chunk effect and radix wins at every `k`.
-pub const RADIX_SELECT_MIN_K: usize = 33;
+pub const RADIX_SELECT_MIN_K: usize = 80;
 
 /// Shared-memory footprint of the radix reducers, in bytes.
 ///
