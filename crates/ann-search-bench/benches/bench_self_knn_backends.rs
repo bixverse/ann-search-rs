@@ -15,6 +15,7 @@ use ann_search_rs::utils::verbosity::Verbosity;
 use ann_search_rs::*;
 use clap::Parser;
 use cubecl::wgpu::WgpuDevice;
+use rayon::prelude::*;
 use std::time::Instant;
 
 /// Command line.
@@ -288,7 +289,7 @@ fn main() {
                 build.as_secs_f64(),
                 (done - build).as_secs_f64(),
                 done.as_secs_f64(),
-                recall(&found, &truth, k)
+                recall(&found, &truth, &eval, &data, dim, metric == "cosine", k)
             );
         }
     }
@@ -310,22 +311,57 @@ fn pick(mut found: Vec<Vec<usize>>, rows: &[usize]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// Mean overlap with the exact neighbours over the scored rows.
+/// Share of found neighbours at most as far as the exact k-th one.
+///
+/// Scored on distances rather than ids, so any choice among tied neighbours
+/// counts. A repeated id counts once.
 ///
 /// ### Params
 ///
 /// * `found` - Neighbours, the scored rows first
 /// * `truth` - Exact neighbours of the scored rows
+/// * `eval` - The scored rows, row-major
+/// * `data` - The indexed rows, row-major
+/// * `dim` - Features per row
+/// * `cosine` - Cosine instead of squared Euclidean distances
 /// * `k` - Neighbours per row
 ///
 /// ### Returns
 ///
 /// Recall@k
-fn recall(found: &[Vec<usize>], truth: &[Vec<usize>], k: usize) -> f64 {
+fn recall(
+    found: &[Vec<usize>],
+    truth: &[Vec<usize>],
+    eval: &[f32],
+    data: &[f32],
+    dim: usize,
+    cosine: bool,
+    k: usize,
+) -> f64 {
     let hits: usize = found
-        .iter()
+        .par_iter()
         .zip(truth)
-        .map(|(f, t)| f.iter().filter(|i| t.contains(i)).count())
+        .zip(eval.par_chunks_exact(dim))
+        .map(|((f, t), q)| {
+            let dist = |i: usize| -> f64 {
+                let row = &data[i * dim..(i + 1) * dim];
+                let sum = |a: &[f32], b: &[f32], g: fn(f64, f64) -> f64| -> f64 {
+                    a.iter().zip(b).map(|(&x, &y)| g(x as f64, y as f64)).sum()
+                };
+                if cosine {
+                    let norms = sum(q, q, |x, y| x * y) * sum(row, row, |x, y| x * y);
+                    1.0 - sum(q, row, |x, y| x * y) / norms.sqrt()
+                } else {
+                    sum(q, row, |x, y| (x - y) * (x - y))
+                }
+            };
+            // Slack for the f32 rounding the indices rank with
+            let kth = t.iter().map(|&i| dist(i)).fold(0.0, f64::max) * (1.0 + 1e-6);
+            let mut ids = f.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            ids.iter().filter(|&&i| dist(i) <= kth).count().min(k)
+        })
         .sum();
     hits as f64 / (truth.len() * k) as f64
 }
