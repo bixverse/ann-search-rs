@@ -18,6 +18,7 @@
 //! Theoretical Error Bound for Approximate Nearest Neighbor Search",
 //! SIGMOD 2024.
 
+use ann_search_core::utils::gemm::clear_upper_vector_state;
 use faer::Mat;
 use faer_traits::ComplexField;
 use num_traits::{Float, FromPrimitive, ToPrimitive};
@@ -256,6 +257,7 @@ where
         }
 
         let q = mat.as_ref().qr().compute_Q();
+        clear_upper_vector_state(faer::get_global_parallelism());
 
         let mut rotation = Vec::with_capacity(dim * dim);
         for i in 0..dim {

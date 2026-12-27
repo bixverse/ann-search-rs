@@ -177,6 +177,11 @@ name = "bench_dist_kernels"
 path = "benches/bench_dist_kernels.rs"
 
 [[example]]
+name = "bench_gemm_state"
+path = "benches/bench_gemm_state.rs"
+required-features = ["quantised"]
+
+[[example]]
 name = "bench_ivf_batch"
 path = "benches/bench_ivf_batch.rs"
 

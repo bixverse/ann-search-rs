@@ -100,7 +100,7 @@ checksum = "4b46cbb362ab8752921c97e041f5e366ee6297bd428a31275b9fcf1e380f7299"
 
 [[package]]
 name = "ann-search-core"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "ann-search-simd",
  "bincode",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "ann-search-cpu"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "ann-search-core",
  "document-features",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "ann-search-gpu"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "ann-search-core",
  "ann-search-cpu",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "ann-search-mlx"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "ann-search-core",
  "ann-search-cpu",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "ann-search-py"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "ann-search-rs",
  "cubecl",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "ann-search-quantised"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "ann-search-core",
  "ann-search-cpu",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "ann-search-rs"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "ann-search-core",
  "ann-search-cpu",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "ann-search-simd"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "document-features",
  "half",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "ann-search-synthetic"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "faer",
  "num-traits",

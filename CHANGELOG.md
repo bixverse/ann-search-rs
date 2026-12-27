@@ -3,6 +3,15 @@
 Changes to the `ann-search-rs` crate. The Python package `ann-search` has its
 own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
+## 0.15.1
+
+**Fixes**
+
+- On x86-64, code running after a matrix product no longer slows down from
+  vector state that faer leaves behind. Results unchanged at the same seed.
+- New `utils::gemm::clear_upper_vector_state()`, for calling after faer
+  products, QR, SVD and eigendecompositions of your own.
+
 ## 0.15.0
 
 **Breaking**
