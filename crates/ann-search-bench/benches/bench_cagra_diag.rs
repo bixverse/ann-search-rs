@@ -321,11 +321,11 @@ fn main() {
         );
         graphs.push(Graph {
             name: "cagra",
-            vectors: train.clone(),
+            vectors: nnd.vectors_flat.clone(),
             graph: nnd.nav_graph().to_vec(),
             degree: nnd.k,
             medoid: nnd.medoid,
-            to_input: (0..n as u32).collect(),
+            to_input: nnd.original_ids().to_vec(),
         });
     }
     let t = Instant::now();

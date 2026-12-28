@@ -28,6 +28,7 @@ use num_traits::{Float, FromPrimitive, ToPrimitive};
 use rand::rngs::StdRng;
 use rand::Rng;
 use rand::SeedableRng;
+use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use std::collections::BinaryHeap;
 use std::iter::Sum;
@@ -223,6 +224,38 @@ pub fn permute_rows_in_place<T: Copy>(data: &mut [T], dim: usize, order: &[u32])
             dst = src;
         }
     }
+}
+
+/// Map stored ids to input ids in every result row.
+///
+/// ### Params
+///
+/// * `rows` - Neighbour ids per query, stored ids on entry, input ids after
+/// * `new_to_old` - Input id of each stored row
+pub fn ids_to_input(rows: &mut [Vec<usize>], new_to_old: &[u32]) {
+    rows.par_iter_mut().for_each(|row| {
+        row.iter_mut().for_each(|id| *id = new_to_old[*id] as usize);
+    });
+}
+
+/// Move per-row results from stored order to input order.
+///
+/// ### Params
+///
+/// * `rows` - One result per stored row
+/// * `new_to_old` - Input id of each stored row; must be a permutation
+///
+/// ### Returns
+///
+/// The results, one per input row
+pub fn rows_to_input_order<R: Default>(rows: Vec<R>, new_to_old: &[u32]) -> Vec<R> {
+    let mut out: Vec<R> = std::iter::repeat_with(R::default)
+        .take(rows.len())
+        .collect();
+    for (row, &old) in rows.into_iter().zip(new_to_old) {
+        out[old as usize] = row;
+    }
+    out
 }
 
 /// Copy the given rows into one contiguous row-major block.

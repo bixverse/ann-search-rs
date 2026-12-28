@@ -16,7 +16,8 @@ use crate::prelude::*;
 use ann_search_core::utils::nndescent_utils::unpack_knn_graph;
 use ann_search_core::utils::rp_forest::{compact_knn_rows, default_forest_trees};
 use ann_search_core::utils::verbosity::BuildLog;
-use ann_search_core::utils::DimensionValidation;
+use ann_search_core::utils::{ids_to_input, rows_to_input_order, DimensionValidation};
+use ann_search_cpu::nndescent::permute_to_leaf_order;
 
 /// Default final degree, as on the wgpu path.
 const DEFAULT_K: usize = 30;
@@ -40,8 +41,10 @@ const DEFAULT_RHO: f32 = 1.0;
 /// Holds MLX streams, which are thread affine: build and query on the same
 /// thread. The raw handles keep this type `!Send` and `!Sync`.
 pub struct NNDescentIndexMlx {
-    /// Original (unpadded) vector data, flattened row-major
+    /// Original (unpadded) vector data, flattened row-major, in leaf order
     pub vectors_flat: Vec<f32>,
+    /// Input row of each stored row
+    original_ids: Vec<u32>,
     /// Original embedding dimensionality
     pub dim: usize,
     /// Number of vectors
@@ -52,7 +55,7 @@ pub struct NNDescentIndexMlx {
     pub norms: Vec<f32>,
     /// Distance metric
     metric: Dist,
-    /// The medoid of the graph as entry point
+    /// The medoid of the graph as entry point, a stored id
     pub medoid: u32,
     /// True kNN graph of size `n * k`, sorted by distance per row, before
     /// CAGRA pruning
@@ -111,7 +114,10 @@ impl NNDescentIndexMlx {
             return Err(AnnSearchErrors::DistanceNotSupported(metric));
         }
         let log = BuildLog::new("NNDescent-MLX index", verbosity);
-        let (vectors_flat, n, dim) = data.into_row_major();
+        let (mut vectors_flat, n, dim) = data.into_row_major();
+        // The search gathers rows by neighbour id, so neighbours are stored
+        // near each other.
+        let original_ids = permute_to_leaf_order(&mut vectors_flat, dim, metric, seed, verbosity);
         let k = k.unwrap_or(DEFAULT_K);
         let build_k = build_k.unwrap_or((1.5 * k as f32) as usize).max(k);
         let use_cosine = metric == Dist::Cosine;
@@ -178,6 +184,7 @@ impl NNDescentIndexMlx {
 
         Ok(Self {
             vectors_flat,
+            original_ids,
             dim,
             n,
             k,
@@ -218,8 +225,11 @@ impl NNDescentIndexMlx {
         }
         self.check_dim(queries_flat.len() / n_queries)?;
         let query_params = query_params.unwrap_or_else(|| CagraMlxSearchParams::from_k(k));
-        self.searcher
-            .search(queries_flat, n_queries, k, Some(query_params), None, 0)
+        let (mut indices, distances) =
+            self.searcher
+                .search(queries_flat, n_queries, k, Some(query_params), None, 0)?;
+        ids_to_input(&mut indices, &self.original_ids);
+        Ok((indices, distances))
     }
 
     /// Self-query: beam search for every indexed vector. Entries are the node
@@ -245,8 +255,14 @@ impl NNDescentIndexMlx {
         // `SENTINEL_PID` narrows to the `0x7FFFFFFF` the helper skips.
         let rows: Vec<u32> = self.knn_graph.iter().map(|&(p, _)| p).collect();
         let entries = self_entry_points(&rows, self.k, self.n, n_entry, seed);
-        self.searcher
-            .self_search(k, Some(query_params), Some(&entries), seed)
+        let (mut indices, distances) =
+            self.searcher
+                .self_search(k, Some(query_params), Some(&entries), seed)?;
+        ids_to_input(&mut indices, &self.original_ids);
+        Ok((
+            rows_to_input_order(indices, &self.original_ids),
+            rows_to_input_order(distances, &self.original_ids),
+        ))
     }
 
     /// Distance metric this index was built with.
@@ -267,8 +283,19 @@ impl NNDescentIndexMlx {
         self.converged
     }
 
+    /// Input row of each stored row. The index keeps its rows in leaf order,
+    /// and [`Self::knn_graph`] and `vectors_flat` are in
+    /// that order.
+    ///
+    /// ### Returns
+    ///
+    /// Stored id to input id
+    pub fn original_ids(&self) -> &[u32] {
+        &self.original_ids
+    }
+
     /// Borrow the flat kNN graph, `n * k` `(pid, distance)` pairs, before
-    /// CAGRA pruning.
+    /// CAGRA pruning, in stored ids.
     ///
     /// ### Returns
     ///
@@ -295,13 +322,18 @@ impl NNDescentIndexMlx {
         include_self: bool,
         return_dist: bool,
     ) -> (Vec<Vec<usize>>, Option<Vec<Vec<f32>>>) {
-        unpack_knn_graph(
+        let (mut idx, dist) = unpack_knn_graph(
             &self.knn_graph,
             self.n,
             self.k,
             k,
             include_self,
             return_dist,
+        );
+        ids_to_input(&mut idx, &self.original_ids);
+        (
+            rows_to_input_order(idx, &self.original_ids),
+            dist.map(|d| rows_to_input_order(d, &self.original_ids)),
         )
     }
 
@@ -315,6 +347,7 @@ impl NNDescentIndexMlx {
         std::mem::size_of_val(self)
             + self.vectors_flat.capacity() * size_of::<f32>()
             + self.norms.capacity() * size_of::<f32>()
+            + self.original_ids.capacity() * size_of::<u32>()
             + self.knn_graph.capacity() * size_of::<(u32, f32)>()
             + self.searcher.memory_usage_bytes()
     }

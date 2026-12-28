@@ -1674,6 +1674,7 @@ mod tests {
 mod wgpu_tests {
     use super::tests::{brute_force, recall};
     use super::*;
+    use ann_search_core::utils::{ids_to_input, rows_to_input_order};
     use ann_search_gpu::cagra_gpu_search::CagraGpuSearchParams;
     use ann_search_gpu::nndescent_gpu::NNDescentGpu;
     use cubecl::wgpu::WgpuDevice;
@@ -1707,8 +1708,9 @@ mod wgpu_tests {
             WgpuDevice::default().clone().into(),
         )
         .unwrap();
+        // The raw graph is in stored ids, so this searcher is too.
         let s = CagraSearchMlx::new(
-            base,
+            &index.vectors_flat,
             n,
             dim,
             metric,
@@ -1726,9 +1728,10 @@ mod wgpu_tests {
             let mp = CagraMlxSearchParams::new(Some(bw), Some(iters), None, Some(expand), None);
             let entries = index.query_entry_points(queries, nq, gp.get_n_entry());
             let (wgpu_idx, _) = index.query_batch_gpu(queries, nq, Some(gp), k, 42).unwrap();
-            let (mlx_idx, _) = s
+            let (mut mlx_idx, _) = s
                 .search(queries, nq, k, Some(mp), Some(&entries), 42)
                 .unwrap();
+            ids_to_input(&mut mlx_idx, index.original_ids());
             let (rw, rm) = (recall(&truth, &wgpu_idx), recall(&truth, &mlx_idx));
             println!("{metric:?} beam {bw} query recall: wgpu {rw:.4}, mlx {rm:.4}");
             assert!((rw - rm).abs() < 0.01, "wgpu {rw} mlx {rm}");
@@ -1737,7 +1740,9 @@ mod wgpu_tests {
         let knn_rows: Vec<u32> = index.knn_graph().iter().map(|&(p, _)| p).collect();
         let self_entries = self_entry_points(&knn_rows, index.k, n, N_ENTRY_POINTS_MLX, 42);
         let (wgpu_self, _) = index.self_query_gpu(k, None, 42).unwrap();
-        let (mlx_self, _) = s.self_search(k, None, Some(&self_entries), 42).unwrap();
+        let (mut mlx_self, _) = s.self_search(k, None, Some(&self_entries), 42).unwrap();
+        ids_to_input(&mut mlx_self, index.original_ids());
+        let mlx_self = rows_to_input_order(mlx_self, index.original_ids());
         let truth = brute_force(base, base, dim, k, cosine);
         let (rw, rm) = (recall(&truth, &wgpu_self), recall(&truth, &mlx_self));
         println!("{metric:?} self recall: wgpu {rw:.4}, mlx {rm:.4}");

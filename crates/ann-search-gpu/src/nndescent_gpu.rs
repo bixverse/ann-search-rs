@@ -54,7 +54,7 @@ use crate::forest_gpu::*;
 use crate::*;
 use crate::prelude::*;
 use ann_search_core::utils::nndescent_utils::{unpack_knn_graph, SENTINEL_PID};
-use ann_search_core::utils::permute_rows_in_place;
+use ann_search_core::utils::{ids_to_input, permute_rows_in_place, rows_to_input_order};
 use ann_search_core::utils::rp_forest::{router_entry_points, unpermute_knn_rows};
 pub use ann_search_core::utils::rp_forest::{compact_knn_rows, default_forest_trees};
 use ann_search_core::utils::verbosity::BuildLog;
@@ -1965,8 +1965,10 @@ pub fn cagra_merge_graphs(
 /// degree). Internally, NNDescent runs at a higher degree (`build_k`, default
 /// `1.5*k`) which CAGRA then prunes down to `k`.
 pub struct NNDescentGpu<T: AnnSearchFloat + CubeclFloat> {
-    /// Original (unpadded) vector data, flattened row-major
+    /// Original (unpadded) vector data, flattened row-major, in leaf order
     pub vectors_flat: Vec<T>,
+    /// Input row of each stored row
+    original_ids: Vec<u32>,
     /// Original embedding dimensionality
     pub dim: usize,
     /// Number of vectors
@@ -1977,7 +1979,7 @@ pub struct NNDescentGpu<T: AnnSearchFloat + CubeclFloat> {
     pub norms: Vec<T>,
     /// Distance metric
     metric: Dist,
-    /// The medoid of the graph as entry point
+    /// The medoid of the graph as entry point, a stored id
     pub medoid: u32,
     /// True kNN graph of size n * k, sorted by distance per row.
     /// Extracted from NNDescent output before CAGRA pruning.
@@ -2057,7 +2059,18 @@ where
         self.metric
     }
 
-    /// Borrow the flat kNN graph produced by NN-Descent.
+    /// Input row of each stored row. The index keeps its rows in leaf order,
+    /// and [`Self::knn_graph`], [`Self::nav_graph`] and `vectors_flat` are in
+    /// that order.
+    ///
+    /// ### Returns
+    ///
+    /// Stored id to input id
+    pub fn original_ids(&self) -> &[u32] {
+        &self.original_ids
+    }
+
+    /// Borrow the flat kNN graph produced by NN-Descent, in stored ids.
     ///
     /// Layout is `n * k` `(pid, distance)` pairs, sorted by distance
     /// ascending within each node's slot. Sentinel entries mark unused
@@ -2130,7 +2143,10 @@ where
         }
         let log = BuildLog::new("NNDescent-GPU index", verbosity);
 
-        let (vectors_flat, n, dim) = data.into_row_major();
+        let (mut vectors_flat, n, dim) = data.into_row_major();
+        // The search gathers rows by neighbour id, so neighbours are stored
+        // near each other.
+        let original_ids = permute_to_leaf_order(&mut vectors_flat, dim, metric, seed, verbosity);
         let k = k.unwrap_or(30);
         let build_k = build_k.unwrap_or((1.5 * k as f32) as usize).max(k);
         let max_iters = max_iters.unwrap_or(DEFAULT_MAX_ITERS);
@@ -2274,6 +2290,7 @@ where
 
         Ok(Self {
             vectors_flat,
+            original_ids,
             dim,
             dim_padded,
             n,
@@ -2350,7 +2367,7 @@ where
         };
 
         let half = self.half_rows(query_params.half_vectors, &client)?;
-        let result = cagra_search_batch_gpu(
+        let (mut indices, distances) = cagra_search_batch_gpu(
             queries_flat,
             n_queries,
             self.dim,
@@ -2368,7 +2385,8 @@ where
             &client,
         )?;
 
-        Ok(result)
+        ids_to_input(&mut indices, &self.original_ids);
+        Ok((indices, distances))
     }
 
     /// Entry points the GPU beam search starts from for a batch of queries:
@@ -2382,7 +2400,7 @@ where
     ///
     /// ### Returns
     ///
-    /// Flat `[n_queries * n_entry]` node ids
+    /// Flat `[n_queries * n_entry]` stored ids
     pub fn query_entry_points(
         &self,
         queries_flat: &[T],
@@ -2402,7 +2420,7 @@ where
         )
     }
 
-    /// CAGRA navigational graph, `n * k` node ids with `0x7FFFFFFF` in unfilled
+    /// CAGRA navigational graph, `n * k` stored ids with `0x7FFFFFFF` in unfilled
     /// slots.
     ///
     /// ### Returns
@@ -2438,13 +2456,14 @@ where
         std::mem::size_of_val(self)
             + self.vectors_flat.capacity() * std::mem::size_of::<T>()
             + self.norms.capacity() * std::mem::size_of::<T>()
+            + self.original_ids.capacity() * std::mem::size_of::<u32>()
             + self.nav_graph.capacity() * std::mem::size_of::<u32>()
             + self.knn_graph.capacity() * std::mem::size_of::<(u32, T)>()
     }
 
     /// Extract the kNN graph as index/distance vectors.
     ///
-    /// This is a zero-copy reshape of the internal graph -- no search
+    /// Reshapes the internal graph into input order and input ids; no search
     /// or distance computation is performed.
     ///
     /// ### Params
@@ -2467,13 +2486,18 @@ where
         include_self: bool,
         return_dist: bool,
     ) -> (Vec<Vec<usize>>, Option<Vec<Vec<T>>>) {
-        unpack_knn_graph(
+        let (mut idx, dist) = unpack_knn_graph(
             &self.knn_graph,
             self.n,
             self.k,
             k,
             include_self,
             return_dist,
+        );
+        ids_to_input(&mut idx, &self.original_ids);
+        (
+            rows_to_input_order(idx, &self.original_ids),
+            dist.map(|d| rows_to_input_order(d, &self.original_ids)),
         )
     }
 
@@ -2531,7 +2555,7 @@ where
             .collect();
 
         let half = self.half_rows(query_params.half_vectors, &client)?;
-        cagra_search_batch_gpu(
+        let (mut indices, distances) = cagra_search_batch_gpu(
             &self.vectors_flat,
             self.n,
             self.dim,
@@ -2547,7 +2571,12 @@ where
             Some(&entry_flat),
             None,
             &client,
-        )
+        )?;
+        ids_to_input(&mut indices, &self.original_ids);
+        Ok((
+            rows_to_input_order(indices, &self.original_ids),
+            rows_to_input_order(distances, &self.original_ids),
+        ))
     }
 
     /// The fp16 copy this search walks on, made on first use.
