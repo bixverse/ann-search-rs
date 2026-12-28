@@ -219,6 +219,34 @@ fn centroid_unroll(dim_lines: usize) -> usize {
     }
 }
 
+/// Upload L2 norms for the cosine kernels, zeros replaced by one.
+///
+/// The kernels divide by the norms. The dot product with a zero row is zero, so
+/// a norm of one gives it distance 1 from everything instead of NaN.
+///
+/// ### Params
+///
+/// * `norms` - One norm per row
+/// * `client` - CubeCL compute client
+///
+/// ### Returns
+///
+/// The norms on the device
+fn upload_norms<F>(norms: &[F], client: &Client) -> Result<GpuTensor<F>, AnnSearchErrors>
+where
+    F: Float + cubecl::CubeElement + num_traits::Float,
+{
+    let floored: Vec<F> = norms
+        .iter()
+        .map(|&v| if v == F::zero() { F::one() } else { v })
+        .collect();
+    Ok(GpuTensor::<F>::from_slice(
+        &floored,
+        vec![norms.len()],
+        client,
+    )?)
+}
+
 /////////////
 // Kernels //
 /////////////
@@ -799,7 +827,7 @@ where
         let n_new = cand_norms.len() - new_from;
         let cand_gpu =
             GpuTensor::<A>::from_slice(&cands[new_from * dim..], vec![n_new, dim], client)?;
-        let cnorm_gpu = GpuTensor::<A>::from_slice(&cand_norms[new_from..], vec![n_new], client)?;
+        let cnorm_gpu = upload_norms(&cand_norms[new_from..], client)?;
         new_from = cand_norms.len();
 
         min_dist_device::<S, A>(
@@ -820,7 +848,7 @@ where
     let n_cand = cand_norms.len();
     let weights = if n_cand > k {
         let cand_gpu = GpuTensor::<A>::from_slice(&cands, vec![n_cand, dim], client)?;
-        let cnorm_gpu = GpuTensor::<A>::from_slice(&cand_norms, vec![n_cand], client)?;
+        let cnorm_gpu = upload_norms(&cand_norms, client)?;
         let nearest_gpu = GpuTensor::<u32>::empty(vec![n], client)?;
         flash_assign_device::<S, A>(
             client,
@@ -1443,7 +1471,12 @@ pub fn centroid_norms_l2<F: Float>(
             let v = centroids[base + e];
             acc += v * v;
         }
-        norms[c as usize] = F::sqrt(acc);
+        // One instead of zero, see `upload_norms`.
+        let mut norm = F::sqrt(acc);
+        if norm == F::new(0.0_f32) {
+            norm = F::new(1.0_f32);
+        }
+        norms[c as usize] = norm;
     }
 }
 
@@ -2501,7 +2534,7 @@ where
         let cnorms: Vec<A> = (0..n_centroids)
             .map(|c| A::calculate_l2_norm(&centroids[c * dim_padded..(c + 1) * dim_padded]))
             .collect();
-        GpuTensor::<A>::from_slice(&cnorms, vec![n_centroids], client)?
+        upload_norms(&cnorms, client)?
     } else {
         GpuTensor::<A>::from_slice(&[A::one()], vec![1], client)?
     };
@@ -2787,7 +2820,7 @@ where
         Vec::new()
     };
     let pnorm_gpu = if *metric == Dist::Cosine {
-        GpuTensor::<T>::from_slice(&norms_host, vec![n], client)?
+        upload_norms(&norms_host, client)?
     } else {
         GpuTensor::<T>::from_slice(&[T::one()], vec![1], client)?
     };
@@ -2988,8 +3021,8 @@ where
         let pnorms = cosine_row_norms(&data_padded, dim_padded, *metric);
         let cnorms = cosine_row_norms(&cents_padded, dim_padded, *metric);
         (
-            GpuTensor::<T>::from_slice(&pnorms, vec![n], client)?,
-            GpuTensor::<T>::from_slice(&cnorms, vec![n_centroids], client)?,
+            upload_norms(&pnorms, client)?,
+            upload_norms(&cnorms, client)?,
         )
     } else {
         (
@@ -3031,6 +3064,39 @@ mod entry_point_tests {
             cubecl::Device::from(device.clone()).client();
         }));
         result.ok().map(|_| device)
+    }
+
+    /// A zero row has no direction, so cosine must not let it take the seeds.
+    #[test]
+    fn test_kmeans_gpu_cosine_survives_zero_row() {
+        let Some(device) = try_device() else {
+            return;
+        };
+        let (n, dim, k) = (2000usize, 32usize, 10usize);
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut data: Vec<f32> = (0..n * dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+        data[700 * dim..701 * dim].fill(0.0);
+
+        let client = cubecl::Device::from(device).client();
+        let params = KMeansGpuParams::new(5, Some(KMeansInit::KMeansParallel), true, false);
+        let (centroids, assignments) = k_means_gpu_flat::<f32>(
+            &data,
+            dim,
+            n,
+            k,
+            &Dist::Cosine,
+            Some(params),
+            42,
+            &client,
+            Verbosity::Quiet,
+        )
+        .unwrap();
+
+        assert!(centroids.iter().all(|v| v.is_finite()));
+        let mut used = vec![false; k];
+        assignments.iter().for_each(|&c| used[c as usize] = true);
+        let n_used = used.iter().filter(|&&u| u).count();
+        assert!(n_used >= k - 1, "only {n_used} of {k} clusters are used");
     }
 
     #[test]

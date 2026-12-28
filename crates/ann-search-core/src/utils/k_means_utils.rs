@@ -1453,7 +1453,7 @@ fn gemm_min_dist_update<T>(
                             Dist::Cosine => {
                                 let cn = &cand_norms[c0..c0 + kb];
                                 for c in 0..kb {
-                                    let d = T::one() - col[c] / (xn * cn[c]);
+                                    let d = cosine_from_dot(col[c], xn * cn[c]);
                                     if d < best {
                                         best = d;
                                     }
@@ -4648,6 +4648,28 @@ mod tests {
             got.sort_by(|a, b| a.partial_cmp(b).unwrap());
             got.dedup();
             assert_eq!(got.len(), 3, "seed {seed}: duplicate seed drawn");
+        }
+    }
+
+    #[test]
+    fn test_kmeans_parallel_cosine_survives_zero_row() {
+        // Dims on both sides of the GEMM threshold take different paths.
+        for dim in [8usize, 32] {
+            let (n, k) = (2000usize, 10usize);
+            let mut rng = StdRng::seed_from_u64(1);
+            let mut data: Vec<f32> = (0..n * dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+            data[700 * dim..701 * dim].fill(0.0);
+
+            let init = KMeansInit::KMeansParallel;
+            let centroids = init_centroids(&data, dim, n, k, &Dist::Cosine, init, 42);
+            let zeros = centroids
+                .chunks_exact(dim)
+                .filter(|c| c.iter().all(|&v| v == 0.0))
+                .count();
+            assert!(
+                zeros <= 1,
+                "dim {dim}: {zeros} of {k} seeds are the zero row"
+            );
         }
     }
 }
