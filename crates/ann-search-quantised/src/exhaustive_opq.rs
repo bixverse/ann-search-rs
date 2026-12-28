@@ -5,9 +5,10 @@ use faer::RowRef;
 use rayon::prelude::*;
 use std::ops::AddAssign;
 
-use crate::prelude::*;
 use crate::pq_search::*;
+use crate::prelude::*;
 use crate::quantisers::*;
+use crate::utils::row_to_cow;
 use ann_search_core::utils::k_means_utils::sample_vectors;
 use ann_search_core::utils::pack_knn_results;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
@@ -360,14 +361,7 @@ where
         query_row: RowRef<T>,
         k: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k)
+        self.query(&row_to_cow(query_row), k)
     }
 
     /// Generate kNN graph from vectors stored in the index
@@ -426,10 +420,6 @@ where
     }
 }
 
-///////////
-// Tests //
-///////////
-
 /////////////
 // IndexIo //
 /////////////
@@ -452,27 +442,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::create_simple_dataset;
     use faer::Mat;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
-
-    fn create_simple_dataset() -> Mat<f32> {
-        let mut data = Vec::new();
-        // Create 6 vectors of 32 dimensions
-        // First 3 near origin
-        for i in 0..3 {
-            for j in 0..32 {
-                data.push(i as f32 * 0.1 + j as f32 * 0.01);
-            }
-        }
-        // Next 3 far from origin
-        for i in 0..3 {
-            for j in 0..32 {
-                data.push(10.0 + i as f32 * 0.1 + j as f32 * 0.01);
-            }
-        }
-        Mat::from_fn(6, 32, |i, j| data[i * 32 + j])
-    }
 
     #[test]
     fn test_build_euclidean() {

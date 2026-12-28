@@ -5,15 +5,13 @@
 use faer::RowRef;
 use half::*;
 use rayon::prelude::*;
-use thousands::Separable;
 
 use crate::prelude::*;
-use ann_search_core::utils::fix_neg_dist;
 use crate::quantisers::*;
+use crate::utils::{resolve_nprobe, row_to_cow, train_ivf_centroids};
 use ann_search_core::utils::k_means_utils::*;
-use ann_search_core::utils::permute_rows_in_place;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
-use std::time::Instant;
+use ann_search_core::utils::{pack_knn_results, permute_rows_in_place, rows_to_input_order};
 
 /// IVF index with bf16 quantisation
 ///
@@ -196,31 +194,16 @@ where
 
         let nlist = nlist.unwrap_or((n as f32).sqrt() as usize).max(1);
 
-        // 1. subsample training data
-        let n_train = (256 * nlist).min(250_000).min(n).max(1);
-        let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
-
-        // 2. train the centroids
-        let start = Instant::now();
-        let centroids = train_centroids(
-            &training_data,
+        let (centroids, _) = train_ivf_centroids(
+            &vectors_flat,
             dim,
-            n_train,
+            n,
             nlist,
             &metric,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        drop(training_data);
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
 
         let centroids_norm = if metric == Dist::Cosine {
             (0..nlist)
@@ -238,7 +221,7 @@ where
             Vec::new()
         };
 
-        // 3. assign the Rest
+        // assign the Rest
         let data_norms_for_assignment = if metric == Dist::Cosine {
             norms.clone()
         } else {
@@ -256,7 +239,7 @@ where
             &metric,
         );
 
-        // 4. generate a flat version for better cache locality
+        // generate a flat version for better cache locality
         let (all_indices, offsets) = build_csr_layout(assignments, n, nlist);
 
         let encoded = encode_bf16_quantisation(&vectors_flat);
@@ -313,9 +296,7 @@ where
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
         self.check_dim(query_vec.len())?;
 
-        let nprobe = nprobe
-            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
-            .min(self.nlist);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k: usize = k.min(self.n);
         let query_norm = if matches!(self.metric, Dist::Cosine) {
             query_vec
@@ -327,39 +308,48 @@ where
             T::one()
         };
 
-        // 1. find the top `nprobe` centroids, expanding to cover >= k reachable.
+        // find the top `nprobe` centroids, expanding to cover >= k reachable.
         let mut cluster_dists: Vec<(T, usize)> =
             self.get_centroids_dist(query_vec, query_norm, nprobe);
         let probed = select_probed_clusters(&mut cluster_dists, &self.offsets, nprobe, k);
 
-        // 2. search only those clusters in the CSR layout
+        // search only those clusters in the CSR layout
+        Ok(self.scan_clusters(probed, k, |idx| match self.metric {
+            Dist::SquaredEuclidean => self.euclidean_distance_to_query_bf16(idx, query_vec),
+            Dist::Cosine => self.cosine_distance_to_query_bf16(idx, query_vec, query_norm),
+            Dist::Manhattan => unreachable!(),
+        }))
+    }
+
+    /// Score the vectors of the probed clusters and keep the `k` nearest
+    ///
+    /// ### Params
+    ///
+    /// * `probed` - Clusters to scan
+    /// * `k` - Number of neighbours to return
+    /// * `score` - Distance of an internal vector slot
+    ///
+    /// ### Returns
+    ///
+    /// Tuple of `(original indices, distances)`, nearest first
+    #[inline]
+    fn scan_clusters(
+        &self,
+        probed: Vec<usize>,
+        k: usize,
+        score: impl Fn(usize) -> T,
+    ) -> (Vec<usize>, Vec<T>) {
         let mut buffer = SortedBuffer::with_capacity(k);
-
-        for cluster_idx in probed {
-            let start = self.offsets[cluster_idx] as usize;
-            let end = self.offsets[cluster_idx + 1] as usize;
-
-            for vec_idx in start..end {
-                let dist = match self.metric {
-                    Dist::SquaredEuclidean => {
-                        self.euclidean_distance_to_query_bf16(vec_idx, query_vec)
-                    }
-                    Dist::Cosine => {
-                        self.cosine_distance_to_query_bf16(vec_idx, query_vec, query_norm)
-                    }
-                    Dist::Manhattan => unreachable!(),
-                };
-                buffer.insert((OrderedFloat(dist), vec_idx), k);
+        for c in probed {
+            for slot in self.offsets[c] as usize..self.offsets[c + 1] as usize {
+                buffer.insert((OrderedFloat(score(slot)), slot), k);
             }
         }
-
-        let (distances, indices) = buffer
+        buffer
             .data()
             .iter()
-            .map(|(d, i)| (d.0, self.original_ids[*i] as usize))
-            .unzip();
-
-        Ok((indices, distances))
+            .map(|(d, slot)| (self.original_ids[*slot] as usize, d.0))
+            .unzip()
     }
 
     /// Query the index for approximate nearest neighbours
@@ -384,15 +374,7 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, nprobe);
-        }
-
-        // fallback
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, nprobe)
+        self.query(&row_to_cow(query_row), k, nprobe)
     }
 
     /// Generate kNN graph from vectors stored in the index
@@ -420,38 +402,20 @@ where
     ) -> (Vec<Vec<usize>>, Option<Vec<Vec<T>>>) {
         let progress = QueryProgress::new("IVF-BF16 index", self.n, true, verbosity);
 
-        let unordered_results: Vec<(usize, Vec<usize>, Vec<T>)> = (0..self.n)
-            .into_par_iter()
-            .map(|i| {
-                let start = i * self.dim;
-                let end = start + self.dim;
-                let vec = &self.vectors_flat[start..end];
-                let orig_id = self.original_ids[i] as usize;
-
+        let results: Vec<(Vec<usize>, Vec<T>)> = self
+            .vectors_flat
+            .par_chunks_exact(self.dim)
+            .map(|vec| {
                 progress.tick();
-
-                let (indices, dists) = self.query_bf16(vec, k, nprobe);
-                (orig_id, indices, dists)
+                self.query_bf16(vec, k, nprobe)
             })
             .collect();
         progress.finish();
 
-        let mut final_indices = vec![Vec::new(); self.n];
-        let mut final_dists = if return_dist {
-            Some(vec![Vec::new(); self.n])
-        } else {
-            None
-        };
-
-        for (orig_id, indices, dists) in unordered_results {
-            final_indices[orig_id] = indices;
-            if let Some(ref mut fd) = final_dists {
-                fd[orig_id] = dists;
-            }
-        }
-
-        fix_neg_dist(&mut final_dists);
-        (final_indices, final_dists)
+        pack_knn_results(
+            rows_to_input_order(results, &self.original_ids),
+            return_dist,
+        )
     }
 
     /// Query the index for approximate nearest neighbours
@@ -478,9 +442,7 @@ where
         nprobe: Option<usize>,
     ) -> (Vec<usize>, Vec<T>) {
         let query_vec_t: Vec<T> = decode_bf16_quantisation(query_vec);
-        let nprobe = nprobe
-            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
-            .min(self.nlist);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k: usize = k.min(self.n);
         let query_norm: T = if matches!(self.metric, Dist::Cosine) {
             bf16_norm(query_vec)
@@ -488,40 +450,18 @@ where
             T::from_f32(1.0).unwrap()
         };
 
-        // 1. find the top `nprobe` centroids, expanding to cover >= k reachable.
+        // find the top `nprobe` centroids, expanding to cover >= k reachable.
         let mut cluster_dists: Vec<(_, usize)> =
             self.get_centroids_dist(&query_vec_t, query_norm, nprobe);
         let probed = select_probed_clusters(&mut cluster_dists, &self.offsets, nprobe, k);
 
-        // 2. search only those clusters in the CSR layout
-        let mut buffer = SortedBuffer::with_capacity(k);
-
-        for cluster_idx in probed {
-            let start = self.offsets[cluster_idx] as usize;
-            let end = self.offsets[cluster_idx + 1] as usize;
-
-            for vec_idx in start..end {
-                let dist = match self.metric {
-                    Dist::SquaredEuclidean => {
-                        self.euclidean_distance_to_query_dual_bf16(vec_idx, query_vec)
-                    }
-                    Dist::Cosine => self.cosine_distance_to_query_dual_bf16(
-                        vec_idx,
-                        query_vec,
-                        bf16::from_f32(query_norm.to_f32().unwrap()),
-                    ),
-                    Dist::Manhattan => unreachable!(),
-                };
-                buffer.insert((OrderedFloat(dist), vec_idx), k);
-            }
-        }
-
-        let (distances, indices) = buffer
-            .data()
-            .iter()
-            .map(|(d, i)| (d.0, self.original_ids[*i] as usize))
-            .unzip();
-        (indices, distances)
+        // search only those clusters in the CSR layout
+        let query_norm = bf16::from_f32(query_norm.to_f32().unwrap());
+        self.scan_clusters(probed, k, |idx| match self.metric {
+            Dist::SquaredEuclidean => self.euclidean_distance_to_query_dual_bf16(idx, query_vec),
+            Dist::Cosine => self.cosine_distance_to_query_dual_bf16(idx, query_vec, query_norm),
+            Dist::Manhattan => unreachable!(),
+        })
     }
 
     /// Function will optimise memory layout and put vectors sorted by cluster
@@ -565,10 +505,6 @@ where
     }
 }
 
-///////////
-// Tests //
-///////////
-
 /////////////
 // IndexIo //
 /////////////
@@ -586,23 +522,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use faer::Mat;
-    use faer_traits::ComplexField;
-    use num_traits::{Float, FromPrimitive};
-
-    fn get_default_k_means() -> Option<KMeansTrainingParams> {
-        Some(KMeansTrainingParams::new(10, None, None))
-    }
-
-    fn create_test_data<T: Float + FromPrimitive + ComplexField>(n: usize, dim: usize) -> Mat<T> {
-        let mut data = Mat::zeros(n, dim);
-        for i in 0..n {
-            for j in 0..dim {
-                data[(i, j)] = T::from_f64((i * dim + j) as f64 * 0.1).unwrap();
-            }
-        }
-        data
-    }
+    use crate::test_utils::{create_test_data, get_default_k_means};
 
     #[test]
     fn test_ivf_bf16_construction_euclidean() {

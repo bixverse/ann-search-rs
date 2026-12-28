@@ -231,6 +231,42 @@ pub struct DenseRotator<T> {
     padded_dim: usize,
 }
 
+/// Random orthogonal matrix, the Q factor of a Gaussian one.
+///
+/// ### Params
+///
+/// * `dim` - Matrix dimension
+/// * `seed` - Random seed
+///
+/// ### Returns
+///
+/// The matrix, row-major, `dim * dim` entries
+pub(crate) fn random_orthogonal<T>(dim: usize, seed: u64) -> Vec<T>
+where
+    T: Float + FromPrimitive + ComplexField,
+{
+    let mut rng = StdRng::seed_from_u64(seed);
+
+    let mut mat = Mat::<T>::zeros(dim, dim);
+    for i in 0..dim {
+        for j in 0..dim {
+            let val: f64 = rng.sample(StandardNormal);
+            mat[(i, j)] = T::from_f64(val).unwrap();
+        }
+    }
+
+    let q = mat.as_ref().qr().compute_Q();
+    clear_upper_vector_state(faer::get_global_parallelism());
+
+    let mut rotation = Vec::with_capacity(dim * dim);
+    for i in 0..dim {
+        for j in 0..dim {
+            rotation.push(q[(i, j)]);
+        }
+    }
+    rotation
+}
+
 impl<T> DenseRotator<T>
 where
     T: Float + FromPrimitive + ToPrimitive + ComplexField + SimdDistance,
@@ -246,28 +282,8 @@ where
     ///
     /// The rotation
     pub fn new(dim: usize, seed: u64) -> Self {
-        let mut rng = StdRng::seed_from_u64(seed);
-
-        let mut mat = Mat::<T>::zeros(dim, dim);
-        for i in 0..dim {
-            for j in 0..dim {
-                let val: f64 = rng.sample(StandardNormal);
-                mat[(i, j)] = T::from_f64(val).unwrap();
-            }
-        }
-
-        let q = mat.as_ref().qr().compute_Q();
-        clear_upper_vector_state(faer::get_global_parallelism());
-
-        let mut rotation = Vec::with_capacity(dim * dim);
-        for i in 0..dim {
-            for j in 0..dim {
-                rotation.push(q[(i, j)]);
-            }
-        }
-
         Self {
-            rotation,
+            rotation: random_orthogonal(dim, seed),
             dim,
             padded_dim: padded_dim_for(dim, RotatorKind::Dense),
         }

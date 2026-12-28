@@ -22,6 +22,42 @@ use crate::{
     soar_opq::*, soar_pq::*, uniform_quant::UniformQuantParams, zoom_sq_codec::*,
 };
 
+/////////////
+// Helpers //
+/////////////
+
+/// Parse a metric name, falling back to squared Euclidean with a warning.
+///
+/// ### Params
+///
+/// * `dist_metric` - Metric name, see [`parse_ann_dist`]
+///
+/// ### Returns
+///
+/// The metric
+fn metric_or_default(dist_metric: &str) -> Dist {
+    parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    })
+}
+
+/// Hamming distances in the float type of the index.
+///
+/// ### Params
+///
+/// * `dists` - Distances per query
+///
+/// ### Returns
+///
+/// The same distances as floats
+fn hamming_to_float<T: AnnSearchFloat>(dists: Vec<Vec<u32>>) -> Vec<Vec<T>> {
+    dists
+        .into_iter()
+        .map(|row| row.into_iter().map(|d| T::from_u32(d).unwrap()).collect())
+        .collect()
+}
+
 ///////////////
 // Quantised //
 ///////////////
@@ -34,12 +70,7 @@ use crate::{
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Return
 ///
@@ -52,10 +83,7 @@ pub fn build_exhaustive_bf16_index<T>(
 where
     T: AnnSearchFloat + Bf16Compatible,
 {
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     let (vectors_flat, n, dim) = mat.into_row_major();
     check_n_samples(n, MAX_SAMPLES_U32)?;
@@ -67,13 +95,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to the built Exhaustive-BF16 index
-/// * `k` - Number of neighbours to return
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -129,14 +151,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `quant_params` - Optional calibration settings, see
-///   [`UniformQuantParams`]. Defaults trim 0.1% from each tail.
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Return
 ///
@@ -150,10 +165,7 @@ pub fn build_exhaustive_sq8_index<T>(
 where
     T: AnnSearchFloat,
 {
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     let (vectors_flat, n, dim) = mat.into_row_major();
     check_n_samples(n, MAX_SAMPLES_U32)?;
@@ -165,13 +177,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to the built Exhaustive-SQ8 index
-/// * `k` - Number of neighbours to return
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -227,17 +233,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `m` - Number of subspaces for product quantisation (dim must be divisible
-///   by m)
-/// * `max_iters` - Maximum k-means iterations (defaults to 30 if None)
-/// * `n_pq_centroids` - Number of centroids per subspace (defaults to 256 if None)
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `seed` - Random seed for reproducibility
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Return
 ///
@@ -257,10 +253,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     ExhaustivePqIndex::build(mat, m, metric, max_iters, n_pq_centroids, seed, verbosity)
 }
@@ -269,13 +262,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to the built Exhaustive-PQ index
-/// * `k` - Number of neighbours to return
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -330,17 +317,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `m` - Number of subspaces for product quantisation (dim must be divisible
-///   by m)
-/// * `max_iters` - Maximum k-means iterations (defaults to 30 if None)
-/// * `n_pq_centroids` - Number of centroids per subspace (defaults to 256 if None)
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `seed` - Random seed for reproducibility
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Return
 ///
@@ -360,10 +337,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     ExhaustiveOpqIndex::build(mat, m, metric, max_iters, n_pq_centroids, seed, verbosity)
 }
 
@@ -371,13 +345,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to the built Exhaustive-PQ index
-/// * `k` - Number of neighbours to return
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -432,18 +400,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `nlist` - Optional number of cells to create. If not provided, defaults
-///   to `sqrt(n)`.
-/// * `k_means_params` - Optional k-means trainings parameters, see
-///   [KMeansTrainingParams]. If not provided, will default to sensible
-///   defaults.
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `seed` - Random seed for reproducibility
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Return
 ///
@@ -461,10 +418,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     IvfIndexBf16::build(mat, metric, nlist, k_means_params, seed, verbosity)
 }
@@ -473,16 +427,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to the built IVF-BF16 index
-/// * `k` - Number of neighbours to return
-/// * `nprobe` - Number of clusters to search (defaults to √nlist, capped
-///   at nlist)
-///   Higher values improve recall at the cost of speed
-/// * `return_dist` - Shall the inner product scores be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -546,20 +491,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `nlist` - Optional number of cells to create. If not provided, defaults
-///   to `sqrt(n)`.
-/// * `k_means_params` - Optional k-means trainings parameters, see
-///   [KMeansTrainingParams]. If not provided, will default to sensible
-///   defaults.
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `seed` - Random seed for reproducibility
-/// * `quant_params` - Optional calibration settings, see
-///   [`UniformQuantParams`]. Defaults trim 0.1% from each tail.
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Return
 ///
@@ -579,10 +511,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     IvfSq8Index::build(
         mat,
@@ -599,16 +528,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to the built IVF-SQ8 index
-/// * `k` - Number of neighbours to return
-/// * `nprobe` - Number of clusters to search (defaults to √nlist, capped
-///   at nlist)
-///   Higher values improve recall at the cost of speed
-/// * `return_dist` - Shall the inner product scores be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -676,19 +596,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `nlist` - Optional number of cells. Defaults to `sqrt(n)`.
-/// * `k_means_params` - Optional k-means training parameters, see
-///   [KMeansTrainingParams].
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
-///   not supported.
-/// * `seed` - Random seed for reproducibility
-/// * `step_trim` - Fraction of each cell's pooled `|residual|` values allowed
-///   past the code range, `None` for the default 1e-4. Larger values give a
-///   finer grid and more exactly stored escapes.
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -709,10 +617,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     IvfZoomSq8Index::build(
         mat,
@@ -795,17 +700,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `m` - Base connectivity parameter. Layer 0 gets `2 * m` slots
-/// * `ef_construction` - Beam width during construction
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
-///   not supported.
-/// * `seed` - Random seed for reproducibility
-/// * `quant_params` - Optional calibration settings, see
-///   [`UniformQuantParams`]. Defaults trim 0.1% from each tail.
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -832,10 +727,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     HnswSq8uIndex::build(
         mat,
@@ -852,16 +744,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to the built HNSW-SQ8U index
-/// * `k` - Number of neighbours to return
-/// * `ef_search` - Size of candidate list during search (higher = better
-///   recall, slower)
-/// * `return_dist` - Shall the distances between the different points be
-///   returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -962,10 +845,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     HnswZoomSqIndex::build_zoom_sq(
         mat,
@@ -1050,19 +930,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `nlist` - Number of IVF clusters to create
-/// * `m` - Number of subspaces for product quantisation (dim must be divisible
-///   by m)
-/// * `k_means_params` - Optional k-means trainings parameters, see
-///   [KMeansTrainingParams]. If not provided, will default to sensible
-///   defaults.
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `seed` - Random seed for reproducibility
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Return
 ///
@@ -1083,10 +951,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     IvfPqIndex::build(
         mat,
@@ -1114,20 +979,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `nlist` - Number of clusters to create. Defaults to `sqrt(n)`.
-/// * `m` - Number of PQ subspaces; must divide the embedding dimension
-/// * `rule` - Optional secondary-assignment rule, see [`SoarRule`]. Defaults to
-///   the metric-appropriate choice.
-/// * `k_means_params` - Optional k-means trainings parameters, see
-///   [KMeansTrainingParams]
-/// * `n_pq_centroids` - Optional codebook size, defaults to 256
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `seed` - Random seed for reproducibility
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Return
 ///
@@ -1153,10 +1005,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     SoarPqIndex::build(
         mat,
@@ -1180,20 +1029,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `nlist` - Number of clusters to create. Defaults to `sqrt(n)`.
-/// * `m` - Number of PQ subspaces; must divide the embedding dimension
-/// * `rule` - Optional secondary-assignment rule, see [`SoarRule`]
-/// * `k_means_params` - Optional k-means trainings parameters, see
-///   [KMeansTrainingParams]
-/// * `n_opq_centroids` - Optional codebook size, defaults to 256
-/// * `opq_iter` - Optional number of rotation-refinement iterations
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `seed` - Random seed for reproducibility
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Return
 ///
@@ -1216,10 +1052,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     SoarOpqIndex::build(
         mat,
@@ -1239,15 +1072,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to the built SOAR-OPQ index
-/// * `k` - Number of neighbours to return
-/// * `nprobe` - Number of clusters to search
-/// * `return_dist` - Shall the distances between the different points be
-///   returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -1301,15 +1126,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to the built SOAR-PQ index
-/// * `k` - Number of neighbours to return
-/// * `nprobe` - Number of clusters to search
-/// * `return_dist` - Shall the distances between the different points be
-///   returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -1364,16 +1181,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to the built IVF-PQ index
-/// * `k` - Number of neighbours to return
-/// * `nprobe` - Number of clusters to search (defaults to √nlist, capped
-///   at nlist)
-///   Higher values improve recall at the cost of speed
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -1433,19 +1241,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `nlist` - Number of IVF clusters to create
-/// * `m` - Number of subspaces for product quantisation (dim must be divisible
-///   by m)
-/// * `k_means_params` - Optional k-means trainings parameters, see
-///   [KMeansTrainingParams]. If not provided, will default to sensible
-///   defaults.
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `seed` - Random seed for reproducibility
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Return
 ///
@@ -1467,10 +1263,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     IvfOpqIndex::build(
         mat,
@@ -1489,16 +1282,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to the built IVF-OPQ index
-/// * `k` - Number of neighbours to return
-/// * `nprobe` - Number of clusters to search (defaults to √nlist, capped
-///   at nlist)
-///   Higher values improve recall at the cost of speed
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -1566,21 +1350,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `n_bits` - Number of bits per binary code (must be multiple of 8).
-///   Ignored by "sign", which always emits `dim` bits.
-/// * `seed` - Random seed for binariser
-/// * `binary_init` - Initialisation method: "random", "pca" or "sign"
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `save_store` - Whether to save vector store for reranking
-/// * `save_path` - Path to save vector store files (required if save_store is
-///   true)
-/// * `store_encoding` - Precision the store keeps the rows at. Ignored
-///   without `save_store`.
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -1602,10 +1372,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     if save_store {
         let path = save_path.expect("save_path required when save_store is true");
@@ -1628,16 +1395,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - The exhaustive binary index
-/// * `k` - Number of neighbours to return
-/// * `rerank` - Whether to use exact distance reranking (requires vector store)
-/// * `rerank_factor` - Multiplier for candidate set size (only used if rerank
-///   is true)
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -1672,14 +1430,7 @@ where
                 query_parallel("Exhaustive-Binary index", nq, return_dist, verbosity, |i| {
                     index.query(&queries[i * dim..(i + 1) * dim], k)
                 })?;
-            let distances_t = distances_u32.map(|dists| {
-                dists
-                    .into_iter()
-                    .map(|v| v.into_iter().map(|d| T::from_u32(d).unwrap()).collect())
-                    .collect()
-            });
-
-            (indices, distances_t)
+            (indices, distances_u32.map(hamming_to_float))
         };
 
         Ok((indices, dist))
@@ -1725,26 +1476,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `binarisation_init` - "random", "pca" or "sign". "sign" unlocks the
-///   asymmetric query path; see [`IvfIndexBinary::query_asymmetric`].
-/// * `n_bits` - Number of bits per code (multiple of 8). Ignored by "sign",
-///   which always emits `dim` bits.
-/// * `nlist` - Number of clusters (defaults to √n)
-/// * `k_means_params` - Optional k-means trainings parameters, see
-///   [KMeansTrainingParams]. If not provided, will default to sensible
-///   defaults.
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `seed` - Random seed
-/// * `save_store` - Whether to save vector store for reranking
-/// * `save_path` - Path to save vector store files (required if save_store
-///   is true)
-/// * `store_encoding` - Precision the store keeps the rows at. Ignored
-///   without `save_store`.
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -1768,10 +1500,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     if save_store {
         let path = save_path.expect("save_path required when save_store is true");
@@ -1805,17 +1534,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to built index
-/// * `k` - Number of neighbours
-/// * `nprobe` - Clusters to search (defaults to √nlist)
-/// * `rerank` - Whether to use exact distance reranking (requires vector store)
-/// * `rerank_factor` - Multiplier for candidate set size (only used if rerank
-///   is true)
-/// * `return_dist` - Return distances
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -1850,13 +1569,7 @@ where
                 query_parallel("IVF-Binary index", nq, return_dist, verbosity, |i| {
                     index.query(&queries[i * dim..(i + 1) * dim], k, nprobe)
                 })?;
-            let distances_t = distances_u32.map(|dists| {
-                dists
-                    .into_iter()
-                    .map(|v| v.into_iter().map(|d| T::from_u32(d).unwrap()).collect())
-                    .collect()
-            });
-            (indices, distances_t)
+            (indices, distances_u32.map(hamming_to_float))
         };
         Ok((indices, dist))
     }
@@ -1903,23 +1616,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `n_clust_rabitq` - Number of clusters (None for automatic)
-/// * `ex_bits` - Magnitude bits per coordinate on top of the sign, `0..=8`.
-///   Above zero, candidates the one-bit bound cannot rule out are re-scored on
-///   the wider code, which lifts recall without a vector store. Zero is the
-///   plain one-bit index.
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `seed` - Random seed
-/// * `save_store` - Whether to save vector store for reranking
-/// * `save_path` - Path to save vector store files (required if save_store is
-///   true)
-/// * `store_encoding` - Precision the store keeps the rows at. Ignored
-///   without `save_store`.
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -1941,10 +1638,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     if save_store {
         let path = save_path.expect("save_path required when save_store is true");
@@ -1967,18 +1661,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - The exhaustive RaBitQ index
-/// * `k` - Number of neighbours to return
-/// * `n_probe` - Number of clusters to search (None for default 20%)
-/// * `rerank` - Whether to use exact distance reranking (requires vector store)
-/// * `rerank_factor` - `Some(f)` ranks the `f * k` best estimates exactly.
-///   `None` lets the estimate's error bound pick which candidates need an
-///   exact distance
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -2051,26 +1734,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `nlist` - Number of IVF cells (None for sqrt(n))
-/// * `k_means_params` - Optional k-means trainings parameters, see
-///   [KMeansTrainingParams]. If not provided, will default to sensible
-///   defaults.
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
-///   not supported.
-/// * `ex_bits` - Magnitude bits per coordinate on top of the sign, `0..=8`.
-///   Above zero, candidates the one-bit bound cannot rule out are re-scored on
-///   the wider code, which lifts recall without a vector store. Zero is the
-///   plain one-bit index.
-/// * `seed` - Random seed
-/// * `save_store` - Whether to save vector store for reranking
-/// * `save_path` - Path to save vector store files (required if save_store is
-///   true)
-/// * `store_encoding` - Precision the store keeps the rows at. Ignored
-///   without `save_store`.
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -2093,10 +1757,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     if save_store {
         let path = save_path.expect("save_path required when save_store is true");
@@ -2120,18 +1781,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - The IVF-RaBitQ index
-/// * `k` - Number of neighbours to return
-/// * `nprobe` - Number of IVF cells to probe (None for sqrt(nlist))
-/// * `rerank` - Whether to use exact distance reranking (requires vector store)
-/// * `rerank_factor` - `Some(f)` ranks the `f * k` best estimates exactly.
-///   `None` lets the estimate's error bound pick which candidates need an
-///   exact distance
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -2204,23 +1854,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `nlist` - Number of IVF cells (None for sqrt(n))
-/// * `k_means_params` - Optional k-means training parameters, see
-///   [KMeansTrainingParams]
-/// * `saq_params` - Quantiser parameters, see [`SaqParams`]. `None` uses the
-///   defaults.
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
-///   not supported.
-/// * `seed` - Random seed
-/// * `save_store` - Whether to save a vector store for reranking
-/// * `save_path` - Path to save vector store files (required if save_store is
-///   true)
-/// * `store_encoding` - Precision the store keeps the rows at. Ignored
-///   without `save_store`.
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -2243,10 +1877,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     let params = saq_params.unwrap_or_default();
 
     if save_store {
@@ -2271,17 +1902,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - The IVF-SAQ index
-/// * `k` - Number of neighbours to return
-/// * `nprobe` - Number of IVF cells to probe (None for sqrt(nlist))
-/// * `rerank_factor` - `Some(f)` reranks the `f * k` best estimates on exact
-///   distances (requires a vector store; 10 is a sensible start). `None`
-///   returns the SAQ estimates.
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -2351,20 +1972,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `saq_params` - Quantiser parameters, see [`SaqParams`]. `None` uses the
-///   defaults.
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
-///   not supported.
-/// * `seed` - Random seed
-/// * `save_store` - Whether to save a vector store for reranking
-/// * `save_path` - Path to save vector store files (required if save_store is
-///   true)
-/// * `store_encoding` - Precision the store keeps the rows at. Ignored
-///   without `save_store`.
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -2385,10 +1993,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     let params = saq_params.unwrap_or_default();
 
     if save_store {
@@ -2411,16 +2016,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - The exhaustive SAQ index
-/// * `k` - Number of neighbours to return
-/// * `rerank_factor` - `Some(f)` reranks the `f * k` best estimates on exact
-///   distances (requires a vector store; 10 is a sensible start). `None`
-///   returns the SAQ estimates.
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -2478,19 +2074,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
-///   not supported.
-/// * `bits` - Bits per coordinate (2, 3, or 4)
-/// * `seed` - Random seed
-/// * `save_store` - Whether to save vector store for reranking
-/// * `save_path` - Path to save vector store files (required if save_store is
-///   true)
-/// * `store_encoding` - Precision the store keeps the rows at. Ignored
-///   without `save_store`.
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -2511,10 +2095,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     if save_store {
         let path = save_path.expect("save_path required when save_store is true");
         TurboQuantExhaustive::new_with_vector_store(
@@ -2538,15 +2119,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - The exhaustive TurboQuant index
-/// * `k` - Number of neighbours to return
-/// * `rerank` - Whether to use exact distance reranking (requires vector store)
-/// * `rerank_factor` - Multiplier for candidate set size (only used if rerank is true)
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -2604,23 +2177,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `nlist` - Number of IVF cells (None for sqrt(n))
-/// * `k_means_params` - Optional k-means training parameters, see
-///   [KMeansTrainingParams]. If not provided, will default to sensible
-///   defaults.
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
-///   not supported.
-/// * `bits` - Bits per coordinate (2, 3, or 4)
-/// * `seed` - Random seed
-/// * `save_store` - Whether to save vector store for reranking
-/// * `save_path` - Path to save vector store files (required if save_store is
-///   true)
-/// * `store_encoding` - Precision the store keeps the rows at. Ignored
-///   without `save_store`.
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -2643,10 +2200,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     if save_store {
         let path = save_path.expect("save_path required when save_store is true");
@@ -2674,17 +2228,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - The IVF-TurboQuant index
-/// * `k` - Number of neighbours to return
-/// * `nprobe` - Number of IVF cells to probe (None for sqrt(nlist))
-/// * `rerank` - Whether to use exact distance reranking (requires vector store)
-/// * `rerank_factor` - Multiplier for candidate set size (only used if rerank
-///   is true)
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -2801,10 +2345,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     QgIndex::build(
         mat,
@@ -2863,10 +2404,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     QgIndex::build(
         mat,
@@ -2958,20 +2496,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `m` - Base connectivity parameter. Layer 0 gets `2 * m` slots
-/// * `ef_construction` - Beam width during construction
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
-///   not supported.
-/// * `ex_bits` - Magnitude bits per coordinate, `0..=MAX_EX_BITS`. The total
-///   code width is `ex_bits + 1`; 0 is plain one-bit RaBitQ
-/// * `nlist` - Centroid count for the codes. `None` picks `sqrt(n)`
-/// * `k_means_params` - Optional k-means settings, see
-///   [`KMeansTrainingParams`]
-/// * `seed` - Random seed for reproducibility
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -3000,10 +2525,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     HnswRaBitQIndex::build_rabitq(
         mat,
@@ -3022,16 +2544,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to the built HNSW-RaBitQ+ index
-/// * `k` - Number of neighbours to return
-/// * `ef_search` - Size of candidate list during search (higher = better
-///   recall, slower)
-/// * `return_dist` - Shall the distances between the different points be
-///   returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -3097,21 +2610,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
-/// * `m` - Base connectivity parameter. Layer 0 gets `2 * m` slots
-/// * `ef_construction` - Beam width during construction
-/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
-///   not supported.
-/// * `saq_params` - Quantiser parameters, see [`SaqParams`]. `None` uses the
-///   defaults. `var_bound_m` is unused here.
-/// * `nlist` - Centroid count the codes are taken against. `None` picks
-///   `sqrt(n)`
-/// * `k_means_params` - Optional k-means settings, see
-///   [`KMeansTrainingParams`]
-/// * `seed` - Random seed for reproducibility
-/// * `verbosity` - See [`Verbosity`]
+/// * `mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///
@@ -3139,10 +2638,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     HnswSaqIndex::build_saq(
         mat,
@@ -3161,15 +2657,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
-/// * `index` - Reference to the built HNSW-SAQ index
-/// * `k` - Number of neighbours to return
-/// * `ef_search` - Size of candidate list during search (higher = better
-///   recall, slower)
-/// * `return_dist` - Shall the distances be returned
-/// * `verbosity` - See [`Verbosity`]
+/// * `query_mat` - Samples x features, see [`AnnMatrix`]
 ///
 /// ### Returns
 ///

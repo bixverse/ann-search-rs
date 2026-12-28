@@ -8,17 +8,19 @@ use num_traits::{Float, FromPrimitive};
 use rayon::prelude::*;
 use std::iter::Sum;
 use std::path::Path;
-use thousands::*;
 
 use crate::binary::dist_binary::*;
+use crate::binary::rabitq::fastscan::SignScanQuery;
 use crate::binary::rabitq::rotator::RotatorKind;
 use crate::binary::rabitq::*;
 use crate::binary::vec_store::*;
 use crate::prelude::*;
+use crate::utils::{
+    resolve_nprobe, row_to_cow, train_centroids_logged, train_ivf_centroids, MAX_TRAIN,
+};
 use ann_search_core::utils::k_means_utils::*;
 use ann_search_core::utils::pack_knn_results;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
-use std::time::Instant;
 
 /// IVF index with RaBitQ quantisation
 ///
@@ -67,11 +69,10 @@ where
     }
 }
 
-//////////////////////////
-// VectorDistanceRaBitQ //
-//////////////////////////
+//////////////////////
+// CentroidDistance //
+//////////////////////
 
-/// Trait implementation for the CentroidDistances
 impl<T> CentroidDistance<T> for IvfIndexRaBitQ<T>
 where
     T: Float + FromPrimitive + Sum + SimdDistance,
@@ -179,122 +180,36 @@ where
         }
         let (vectors_flat, n, dim) = data.into_row_major();
 
-        // compute norms for Cosine distance
         let norms = if metric == Dist::Cosine {
-            (0..n)
-                .map(|i| {
-                    let start = i * dim;
-                    let end = start + dim;
-                    vectors_flat[start..end]
-                        .iter()
-                        .map(|x| *x * *x)
-                        .fold(T::zero(), |a, b| a + b)
-                        .sqrt()
-                })
-                .collect()
+            row_norms(&vectors_flat, dim)
         } else {
             Vec::new()
         };
 
         let nlist = nlist.unwrap_or((n as f32).sqrt() as usize).max(1);
 
-        let cluster_norms = if matches!(metric, Dist::Cosine) {
-            vec![T::one(); n]
-        } else {
-            // empty outside Cosine, so the clone is free
-            norms.clone()
-        };
-
-        // subsample for training if large
-        let n_train = (256 * nlist).min(250_000).min(n).max(1);
-        let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
-
-        // train centroids
-        let start = Instant::now();
-        let mut centroids_flat = train_centroids(
-            &training_data,
+        let (centroids, _) = train_ivf_centroids(
+            &vectors_flat,
             dim,
-            n_train,
+            n,
             nlist,
             &metric,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
-        drop(training_data);
 
-        // Cosine encodes unit rows. Done in place once nothing needs the raw
-        // rows any more, so the data is never held twice.
-        let mut vectors_for_storage = vectors_flat;
-        if metric == Dist::Cosine {
-            vectors_for_storage
-                .par_chunks_mut(dim)
-                .zip(norms.par_iter())
-                .for_each(|(v, &norm)| {
-                    if norm > T::epsilon() {
-                        v.iter_mut().for_each(|x| *x /= norm);
-                    }
-                });
-        }
-
-        // normalise centroids for Cosine
-        if metric == Dist::Cosine {
-            for c in 0..nlist {
-                let start = c * dim;
-                let end = start + dim;
-                let norm = centroids_flat[start..end]
-                    .iter()
-                    .map(|x| *x * *x)
-                    .fold(T::zero(), |a, b| a + b)
-                    .sqrt();
-                if norm > T::epsilon() {
-                    for i in start..end {
-                        centroids_flat[i] /= norm;
-                    }
-                }
-            }
-        }
-
-        let centroids_norm: Vec<T> = (0..nlist)
-            .map(|i| compute_l2_norm(&centroids_flat[i * dim..(i + 1) * dim]))
-            .collect();
-
-        // Assign all vectors
-        let assignments = assign_all_parallel(
-            &vectors_for_storage,
-            &cluster_norms,
-            dim,
+        let (encoder, storage) = Self::encode_rows(
+            vectors_flat,
+            &norms,
             n,
-            &centroids_flat,
-            &centroids_norm,
-            nlist,
-            &metric,
-        );
-
-        // create encoder with shared rotation
-        let encoder = match rotator_kind {
-            Some(kind) => RaBitQEncoder::with_rotator_kind(dim, metric, kind, seed as u64)?,
-            None => RaBitQEncoder::new(dim, metric, seed as u64),
-        };
-
-        // build CSR storage
-        let storage = build_rabitq_storage(
-            &vectors_for_storage,
             dim,
-            n,
-            &centroids_flat,
+            centroids,
             nlist,
-            &assignments,
-            &encoder,
+            metric,
+            rotator_kind,
             ex_bits,
+            seed,
         )?;
 
         log.finish();
@@ -399,26 +314,8 @@ where
         }
         let (vectors_flat, n, dim) = data.into_row_major();
 
-        // compute norms for Cosine distance
-        let norms: Vec<T> = (0..n)
-            .map(|i| {
-                let start = i * dim;
-                let end = start + dim;
-                vectors_flat[start..end]
-                    .iter()
-                    .map(|x| *x * *x)
-                    .fold(T::zero(), |a, b| a + b)
-                    .sqrt()
-            })
-            .collect();
-
+        let norms = row_norms(&vectors_flat, dim);
         let nlist = nlist.unwrap_or((n as f32).sqrt() as usize).max(1);
-
-        let cluster_norms = if matches!(metric, Dist::Cosine) {
-            vec![T::one(); n]
-        } else {
-            norms.clone()
-        };
 
         // The store keeps the raw rows, so it is written before Cosine
         // normalises them in place below.
@@ -427,94 +324,33 @@ where
         let store_fingerprint = Some(vector_store.fingerprint());
 
         let sampled;
-        let (training_data, n_train): (&[T], usize) = if n > 500_000 {
-            sampled = sample_vectors(&vectors_flat, dim, n, 250_000, seed).0;
-            (&sampled, 250_000)
+        let training_data: &[T] = if n > 500_000 {
+            sampled = sample_vectors(&vectors_flat, dim, n, MAX_TRAIN, seed).0;
+            &sampled
         } else {
-            (&vectors_flat, n)
+            &vectors_flat
         };
-
-        let start = Instant::now();
-        let mut centroids_flat = train_centroids(
+        let centroids = train_centroids_logged(
             training_data,
             dim,
-            n_train,
             nlist,
             &metric,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
 
-        // Cosine encodes unit rows. Done in place once nothing needs the raw
-        // rows any more, so the data is never held twice.
-        let mut vectors_for_storage = vectors_flat;
-        if metric == Dist::Cosine {
-            vectors_for_storage
-                .par_chunks_mut(dim)
-                .zip(norms.par_iter())
-                .for_each(|(v, &norm)| {
-                    if norm > T::epsilon() {
-                        v.iter_mut().for_each(|x| *x /= norm);
-                    }
-                });
-        }
-
-        // Normalise centroids for Cosine
-        if metric == Dist::Cosine {
-            for c in 0..nlist {
-                let start = c * dim;
-                let end = start + dim;
-                let norm = centroids_flat[start..end]
-                    .iter()
-                    .map(|x| *x * *x)
-                    .fold(T::zero(), |a, b| a + b)
-                    .sqrt();
-                if norm > T::epsilon() {
-                    for i in start..end {
-                        centroids_flat[i] /= norm;
-                    }
-                }
-            }
-        }
-
-        let centroids_norm: Vec<T> = (0..nlist)
-            .map(|i| compute_l2_norm(&centroids_flat[i * dim..(i + 1) * dim]))
-            .collect();
-
-        let assignments = assign_all_parallel(
-            &vectors_for_storage,
-            &cluster_norms,
-            dim,
+        let (encoder, storage) = Self::encode_rows(
+            vectors_flat,
+            &norms,
             n,
-            &centroids_flat,
-            &centroids_norm,
-            nlist,
-            &metric,
-        );
-
-        let encoder = match rotator_kind {
-            Some(kind) => RaBitQEncoder::with_rotator_kind(dim, metric, kind, seed as u64)?,
-            None => RaBitQEncoder::new(dim, metric, seed as u64),
-        };
-
-        let storage = build_rabitq_storage(
-            &vectors_for_storage,
             dim,
-            n,
-            &centroids_flat,
+            centroids,
             nlist,
-            &assignments,
-            &encoder,
+            metric,
+            rotator_kind,
             ex_bits,
+            seed,
         )?;
 
         log.finish();
@@ -526,6 +362,92 @@ where
             vector_store: Some(vector_store),
             store_fingerprint,
         })
+    }
+
+    /// Assign the rows to their cells and encode them.
+    ///
+    /// ### Params
+    ///
+    /// * `vectors` - Raw row-major rows; normalised in place for cosine, so
+    ///   the data is never held twice
+    /// * `norms` - L2 norm per row; only read for cosine
+    /// * `n` - Number of rows
+    /// * `dim` - Row length
+    /// * `centroids` - Trained centroids, row-major
+    /// * `nlist` - Number of centroids
+    /// * `metric` - Distance metric
+    /// * `rotator_kind` - Rotation to encode with, `None` picks by `dim`
+    /// * `ex_bits` - Magnitude bits per coordinate on top of the sign
+    /// * `seed` - Random seed
+    ///
+    /// ### Returns
+    ///
+    /// The encoder and the encoded cells
+    #[allow(clippy::too_many_arguments)]
+    fn encode_rows(
+        mut vectors: Vec<T>,
+        norms: &[T],
+        n: usize,
+        dim: usize,
+        mut centroids: Vec<T>,
+        nlist: usize,
+        metric: Dist,
+        rotator_kind: Option<RotatorKind>,
+        ex_bits: usize,
+        seed: usize,
+    ) -> Result<(RaBitQEncoder<T>, RaBitQStorage<T>), AnnSearchErrors> {
+        if metric == Dist::Cosine {
+            vectors
+                .par_chunks_mut(dim)
+                .zip(norms.par_iter())
+                .for_each(|(v, &norm)| {
+                    if norm > T::epsilon() {
+                        v.iter_mut().for_each(|x| *x /= norm);
+                    }
+                });
+        }
+
+        if metric == Dist::Cosine {
+            for centroid in centroids.chunks_exact_mut(dim) {
+                let norm = scalar_norm(centroid);
+                if norm > T::epsilon() {
+                    centroid.iter_mut().for_each(|x| *x /= norm);
+                }
+            }
+        }
+
+        let centroids_norm: Vec<T> = centroids.chunks_exact(dim).map(compute_l2_norm).collect();
+
+        // Only read under cosine, where the rows are unit by now
+        let unit_norms = vec![T::one(); n];
+        let assignments = assign_all_parallel(
+            &vectors,
+            &unit_norms,
+            dim,
+            n,
+            &centroids,
+            &centroids_norm,
+            nlist,
+            &metric,
+        );
+
+        let encoder = match rotator_kind {
+            Some(kind) => RaBitQEncoder::with_rotator_kind(dim, metric, kind, seed as u64)?,
+            None => RaBitQEncoder::new(dim, metric, seed as u64),
+        };
+
+        let storage = build_rabitq_storage(
+            &vectors,
+            dim,
+            n,
+            &centroids,
+            nlist,
+            &assignments,
+            &encoder,
+            ex_bits,
+        )?;
+
+        Ok((encoder, storage))
     }
 
     /// Query for k nearest neighbours
@@ -546,10 +468,30 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        let nprobe = nprobe
-            .unwrap_or_else(|| ((self.storage.nlist as f64).sqrt() as usize).max(1))
-            .min(self.storage.nlist);
         let k = k.min(self.n);
+        let (query, probed) = self.prepare(query_vec, k, nprobe)?;
+        Ok(rabitq_estimates(self, &query, &probed, k))
+    }
+
+    /// Encode a query and pick the clusters to scan
+    ///
+    /// ### Params
+    ///
+    /// * `query_vec` - Query vector
+    /// * `k` - Number of neighbours the probed cells have to hold
+    /// * `nprobe` - Number of IVF cells to probe. If None, uses sqrt(nlist)
+    ///
+    /// ### Returns
+    ///
+    /// `(prepared query, clusters nearest first)`
+    #[inline]
+    fn prepare(
+        &self,
+        query_vec: &[T],
+        k: usize,
+        nprobe: Option<usize>,
+    ) -> Result<(SignScanQuery<T>, Vec<usize>), AnnSearchErrors> {
+        let nprobe = resolve_nprobe(nprobe, self.storage.nlist);
 
         let query_normalised = self.encoder.normalise_query(query_vec);
 
@@ -560,20 +502,8 @@ where
 
         let query = self
             .encoder
-            .encode_query(&query_normalised, self.storage().ex_bits)?;
-
-        // The heap ranks on *squared* distance: the square root is monotone, so
-        // it only needs applying to the k survivors.
-        Ok(self
-            .rabitq_scan(
-                &query,
-                &probed,
-                k,
-                Refine::without_store(self.storage().ex_bits),
-            )
-            .into_iter()
-            .map(|(d, i)| (i, d.0.sqrt()))
-            .unzip())
+            .encode_query(&query_normalised, self.storage.ex_bits)?;
+        Ok((query, probed))
     }
 
     /// Query using a row reference
@@ -594,13 +524,7 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, nprobe);
-        }
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, nprobe)
+        self.query(&row_to_cow(query_row), k, nprobe)
     }
 
     /// Query with exact distance reranking
@@ -636,40 +560,7 @@ where
 
         let (candidates, _) = self.query(query_vec, k * rerank_factor, nprobe)?;
 
-        let query_norm = match self.encoder.metric {
-            Dist::Cosine => compute_l2_norm(query_vec),
-            Dist::SquaredEuclidean => T::one(),
-            Dist::Manhattan => unreachable!(),
-        };
-
-        let mut scored: Vec<_> = candidates
-            .iter()
-            .map(|&idx| {
-                let dist = match self.encoder.metric {
-                    Dist::Cosine => {
-                        vector_store.cosine_distance_to_query(idx, query_vec, query_norm)
-                    }
-                    Dist::SquaredEuclidean => {
-                        vector_store.euclidean_distance_to_query(idx, query_vec)
-                    }
-                    Dist::Manhattan => unreachable!(),
-                };
-                (dist, idx)
-            })
-            .collect();
-
-        scored.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        scored.truncate(k);
-
-        let mut indices: Vec<usize> = Vec::with_capacity(k);
-        let mut dists: Vec<T> = Vec::with_capacity(k);
-
-        for (dist, idx) in scored {
-            indices.push(idx);
-            dists.push(dist);
-        }
-
-        Ok((indices, dists))
+        Ok(vector_store.rerank(self.encoder.metric, query_vec, candidates, k))
     }
 
     /// Query with exact distances where the estimate's bound requires them
@@ -698,38 +589,16 @@ where
             .vector_store
             .as_ref()
             .ok_or(AnnSearchErrors::VectorStoreNotAvailable)?;
-
-        let nprobe = nprobe
-            .unwrap_or_else(|| ((self.storage.nlist as f64).sqrt() as usize).max(1))
-            .min(self.storage.nlist);
         let k = k.min(self.n);
-
-        let query_normalised = self.encoder.normalise_query(query_vec);
-        let mut cluster_dists = self.get_centroids_prenorm(&query_normalised, nprobe);
-        let probed = select_probed_clusters(&mut cluster_dists, &self.storage.offsets, nprobe, k);
-        let query = self
-            .encoder
-            .encode_query(&query_normalised, self.storage().ex_bits)?;
-
-        // The estimate lives in the normalised space for cosine, where the
-        // squared distance is twice the cosine distance.
-        let metric = self.encoder.metric;
-        let query_norm = compute_l2_norm(query_vec);
-        let two = T::one() + T::one();
-        let exact = |idx: usize| match metric {
-            Dist::Cosine => two * vector_store.cosine_distance_to_query(idx, query_vec, query_norm),
-            Dist::SquaredEuclidean => vector_store.euclidean_distance_to_query(idx, query_vec),
-            Dist::Manhattan => unreachable!(),
-        };
-
-        Ok(self
-            .rabitq_scan(&query, &probed, k, Refine::Exact(exact))
-            .into_iter()
-            .map(|(d, i)| match metric {
-                Dist::Cosine => (i, d.0 / two),
-                _ => (i, d.0),
-            })
-            .unzip())
+        let (query, probed) = self.prepare(query_vec, k, nprobe)?;
+        Ok(rabitq_exact(
+            self,
+            vector_store,
+            query_vec,
+            &query,
+            &probed,
+            k,
+        ))
     }
 
     /// Query row with reranking using exact distances
@@ -755,13 +624,7 @@ where
         nprobe: Option<usize>,
         rerank_factor: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query_reranking(slice, k, nprobe, rerank_factor);
-        }
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query_reranking(&query_vec, k, nprobe, rerank_factor)
+        self.query_reranking(&row_to_cow(query_row), k, nprobe, rerank_factor)
     }
 
     /// Generate kNN graph
@@ -820,9 +683,39 @@ where
     }
 }
 
-///////////
-// Tests //
-///////////
+/////////////
+// Helpers //
+/////////////
+
+/// L2 norm by a plain scalar sum.
+///
+/// The SIMD norm sums in another order and can differ in the last bit, which
+/// would change the codes of existing builds.
+///
+/// ### Params
+///
+/// * `v` - The vector
+///
+/// ### Returns
+///
+/// Its L2 norm
+fn scalar_norm<T: AnnSearchFloat>(v: &[T]) -> T {
+    v.iter().fold(T::zero(), |acc, &x| acc + x * x).sqrt()
+}
+
+/// [`scalar_norm`] of every row.
+///
+/// ### Params
+///
+/// * `rows` - Row-major rows
+/// * `dim` - Row length
+///
+/// ### Returns
+///
+/// One norm per row
+fn row_norms<T: AnnSearchFloat>(rows: &[T], dim: usize) -> Vec<T> {
+    rows.chunks_exact(dim).map(scalar_norm).collect()
+}
 
 /////////////
 // IndexIo //
@@ -859,22 +752,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{create_test_data, get_default_k_means};
     use faer::Mat;
     use tempfile::TempDir;
-
-    fn create_test_data<T: Float + FromPrimitive + ComplexField>(n: usize, dim: usize) -> Mat<T> {
-        let mut data = Mat::zeros(n, dim);
-        for i in 0..n {
-            for j in 0..dim {
-                data[(i, j)] = T::from_f64((i * dim + j) as f64 * 0.1).unwrap();
-            }
-        }
-        data
-    }
-
-    fn get_default_k_means() -> Option<KMeansTrainingParams> {
-        Some(KMeansTrainingParams::new(10, None, None))
-    }
 
     #[test]
     fn test_ivf_rabitq_construction() {

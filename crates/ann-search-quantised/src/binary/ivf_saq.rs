@@ -20,6 +20,7 @@ use crate::binary::saq::space::*;
 use crate::binary::saq::*;
 use crate::binary::vec_store::*;
 use crate::prelude::*;
+use crate::utils::{normalise_rows, resolve_nprobe, train_ivf_centroids};
 use ann_search_core::utils::gemm::gemm;
 use ann_search_core::utils::k_means_utils::*;
 use ann_search_core::utils::pack_knn_results;
@@ -36,12 +37,6 @@ const QUERY_TILE: usize = 1024;
 
 /// One query's result: neighbour indices and their distances.
 type QueryHit<T> = (Vec<usize>, Vec<T>);
-
-/// Most rows k-means trains on.
-const MAX_K_MEANS_SAMPLES: usize = 250_000;
-
-/// k-means training rows per centroid.
-const K_MEANS_SAMPLES_PER_CENTROID: usize = 256;
 
 /////////////////
 // IvfIndexSaq //
@@ -275,31 +270,16 @@ where
 
         // IVF
         let nlist = nlist.unwrap_or((n as f32).sqrt() as usize).max(1);
-        let n_train = (K_MEANS_SAMPLES_PER_CENTROID * nlist)
-            .min(MAX_K_MEANS_SAMPLES)
-            .min(n)
-            .max(1);
-        let start = Instant::now();
-        let (training, _) = sample_vectors(&pca, padded_dim, n, n_train, seed);
-        let centroids = train_centroids(
-            &training,
+        let (centroids, _) = train_ivf_centroids(
+            &pca,
             padded_dim,
-            n_train,
+            n,
             nlist,
             &Dist::SquaredEuclidean,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        drop(training);
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
         let centroids_norm: Vec<T> = centroids
             .chunks_exact(padded_dim)
             .map(compute_l2_norm)
@@ -314,8 +294,7 @@ where
             nlist,
             &Dist::SquaredEuclidean,
         );
-        let (offsets, vector_indices) = build_csr(&assignments, nlist);
-        drop(assignments);
+        let (vector_indices, offsets) = build_csr_layout(assignments, n, nlist);
 
         // Encode
         let start = Instant::now();
@@ -494,7 +473,7 @@ where
     ) -> Result<Vec<QueryHit<T>>, AnnSearchErrors> {
         let (dim, pd) = (self.dim, self.padded_dim);
         let nt = rows.len() / dim;
-        let nprobe = self.resolve_nprobe(nprobe);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k_scan = (k * rerank_factor.unwrap_or(1).max(1)).min(self.n);
         let par = Par::Rayon(NonZero::new(rayon::current_num_threads().max(1)).unwrap());
 
@@ -676,7 +655,7 @@ where
                 query_dim: query_vec.len(),
             });
         }
-        let nprobe = self.resolve_nprobe(nprobe);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
 
         let mut q = query_vec.to_vec();
         if self.metric == Dist::Cosine {
@@ -694,21 +673,6 @@ where
         let rot: Vec<&[T]> = q_rot.iter().map(|r| r.as_slice()).collect();
         let mut cluster_dists = self.get_centroids_prenorm(&q_pca, nprobe);
         self.scan_prepared(&q_pca, &rot, &mut cluster_dists, k.min(self.n), nprobe)
-    }
-
-    /// `nprobe` as given, else `sqrt(nlist)`, capped at `nlist`.
-    ///
-    /// ### Params
-    ///
-    /// * `nprobe` - Requested cells, if any
-    ///
-    /// ### Returns
-    ///
-    /// Cells to probe
-    fn resolve_nprobe(&self, nprobe: Option<usize>) -> usize {
-        nprobe
-            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
-            .min(self.nlist)
     }
 
     /// The scan once the query is projected, rotated and ranked against the
@@ -767,38 +731,6 @@ where
 }
 
 /////////////
-// Helpers //
-/////////////
-
-/// CSR layout of the cluster assignments.
-///
-/// ### Params
-///
-/// * `assignments` - Cluster per vector
-/// * `nlist` - Number of clusters
-///
-/// ### Returns
-///
-/// `(offsets, vector_indices)`: cluster `c` holds
-/// `vector_indices[offsets[c]..offsets[c + 1]]`
-fn build_csr(assignments: &[u32], nlist: usize) -> (Vec<u32>, Vec<u32>) {
-    let mut offsets = vec![0u32; nlist + 1];
-    for &a in assignments {
-        offsets[a as usize + 1] += 1;
-    }
-    for c in 0..nlist {
-        offsets[c + 1] += offsets[c];
-    }
-    let mut fill = offsets.clone();
-    let mut vector_indices = vec![0u32; assignments.len()];
-    for (i, &a) in assignments.iter().enumerate() {
-        vector_indices[fill[a as usize] as usize] = i as u32;
-        fill[a as usize] += 1;
-    }
-    (offsets, vector_indices)
-}
-
-/////////////
 // IndexIo //
 /////////////
 
@@ -835,24 +767,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::decaying_data;
     use ann_search_cpu::exhaustive::ExhaustiveIndex;
-    use rand::rngs::StdRng;
-    use rand::{Rng, SeedableRng};
-    use rand_distr::StandardNormal;
-    use std::collections::HashSet;
 
-    /// Low-rank Gaussian data with a decaying spectrum, `n * dim`.
-    fn decaying_data(n: usize, dim: usize, seed: u64) -> Vec<f32> {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let mut out = Vec::with_capacity(n * dim);
-        for _ in 0..n {
-            for d in 0..dim {
-                let z: f64 = rng.sample(StandardNormal);
-                out.push((z / (1.0 + d as f64 / 8.0)) as f32);
-            }
-        }
-        out
-    }
+    use std::collections::HashSet;
 
     /// Mean recall@k of the index against exact search.
     fn recall(
@@ -878,13 +796,6 @@ mod tests {
             hits += got.iter().filter(|i| truth.contains(i)).count();
         }
         hits as f64 / (n_q * k) as f64
-    }
-
-    #[test]
-    fn test_csr_groups_every_vector_once() {
-        let (offsets, idx) = build_csr(&[2, 0, 2, 1, 0], 3);
-        assert_eq!(offsets, vec![0, 2, 3, 5]);
-        assert_eq!(idx, vec![1, 4, 3, 0, 2]);
     }
 
     #[test]

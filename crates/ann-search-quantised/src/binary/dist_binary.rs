@@ -2,14 +2,17 @@
 
 #![allow(dead_code)]
 
+use bytemuck::Pod;
 use num_traits::{Float, FromPrimitive};
 use std::collections::BinaryHeap;
+use std::ops::Range;
 
 use crate::binary::rabitq::ex_bits::{ex_inner_product, excode_bytes};
 #[cfg(test)]
 use crate::binary::rabitq::fastscan::unpack_rabitq_blocked;
 use crate::binary::rabitq::fastscan::{blocked_sign_ip, score_sign_block, SignScanQuery};
 use crate::binary::rabitq::*;
+use crate::binary::vec_store::VectorStore;
 #[allow(unused_imports)]
 use crate::prelude::*;
 
@@ -452,6 +455,55 @@ pub fn hamming_block(query: &[u8], codes: &[u8], n_bytes: usize, out: &mut [u32]
     min
 }
 
+/// Keep the `k` codes nearest to a query by Hamming distance
+///
+/// ### Params
+///
+/// * `query` - Binarised query, `n_bytes` long
+/// * `codes` - All binarised vectors, contiguous
+/// * `n_bytes` - Bytes per vector
+/// * `ranges` - Runs of vector slots to scan
+/// * `k` - Number of neighbours
+///
+/// ### Returns
+///
+/// `(distance, slot)` pairs, nearest first
+pub(crate) fn hamming_top_k(
+    query: &[u8],
+    codes: &[u8],
+    n_bytes: usize,
+    ranges: impl IntoIterator<Item = Range<usize>>,
+    k: usize,
+) -> Vec<(u32, usize)> {
+    let mut heap: BinaryHeap<(u32, usize)> = BinaryHeap::with_capacity(k + 1);
+    let mut block = [0u32; HAMMING_BLOCK];
+
+    for range in ranges {
+        let mut slot = range.start;
+        while slot < range.end {
+            let take = HAMMING_BLOCK.min(range.end - slot);
+            let run = &codes[slot * n_bytes..(slot + take) * n_bytes];
+            let block_min = hamming_block(query, run, n_bytes, &mut block[..take]);
+
+            if heap.len() < k || block_min < heap.peek().unwrap().0 {
+                for (j, &dist) in block[..take].iter().enumerate() {
+                    if heap.len() < k {
+                        heap.push((dist, slot + j));
+                    } else if dist < heap.peek().unwrap().0 {
+                        heap.pop();
+                        heap.push((dist, slot + j));
+                    }
+                }
+            }
+            slot += take;
+        }
+    }
+
+    let mut results = heap.into_vec();
+    results.sort_unstable_by_key(|&(dist, _)| dist);
+    results
+}
+
 /// Trait for computing distances between binarised vectors
 pub trait VectorDistanceBinary {
     /// Get the internal flat vector representation (binarised to u8)
@@ -614,6 +666,129 @@ where
 
     let two = T::one() + T::one();
     two * masked_query_sum(query_vec, binary_code, dim) - query_sum
+}
+
+/// Re-order Hamming candidates by the asymmetric dot product
+///
+/// The score is a similarity, not a distance: the query's own code maximises
+/// it, so the order is descending.
+///
+/// ### Params
+///
+/// * `query_vec` - Float query vector
+/// * `candidates` - Original ids to score
+/// * `slot_of` - Position of an id's code in `codes`
+/// * `codes` - All binarised vectors, contiguous
+/// * `n_bytes` - Bytes per vector
+/// * `k` - Number of candidates to keep
+///
+/// ### Returns
+///
+/// `(ids, scores)`, most similar first
+pub(crate) fn rerank_asymmetric<T: Float>(
+    query_vec: &[T],
+    candidates: &[usize],
+    slot_of: impl Fn(usize) -> usize,
+    codes: &[u8],
+    n_bytes: usize,
+    k: usize,
+) -> (Vec<usize>, Vec<T>) {
+    let query_sum = query_vec.iter().fold(T::zero(), |acc, &x| acc + x);
+    let mut scored: Vec<(usize, T)> = candidates
+        .iter()
+        .map(|&id| {
+            let start = slot_of(id) * n_bytes;
+            let code = &codes[start..start + n_bytes];
+            let score =
+                asymmetric_binary_dot_presummed(query_vec, query_sum, code, query_vec.len());
+            (id, score)
+        })
+        .collect();
+    scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    scored.truncate(k);
+    scored.into_iter().unzip()
+}
+
+/// Scan the probed clusters on the RaBitQ estimates alone
+///
+/// ### Params
+///
+/// * `index` - The index to scan
+/// * `query` - The prepared query
+/// * `probed` - Clusters to scan
+/// * `k` - Number of neighbours to keep
+///
+/// ### Returns
+///
+/// `(indices, distances)`, nearest first. The heap ranks on squared distances;
+/// the root is only taken of the survivors.
+pub(crate) fn rabitq_estimates<T, I>(
+    index: &I,
+    query: &SignScanQuery<T>,
+    probed: &[usize],
+    k: usize,
+) -> (Vec<usize>, Vec<T>)
+where
+    T: AnnSearchFloat,
+    I: VectorDistanceRaBitQ<T>,
+{
+    index
+        .rabitq_scan(
+            query,
+            probed,
+            k,
+            Refine::without_store(index.storage().ex_bits),
+        )
+        .into_iter()
+        .map(|(d, i)| (i, d.0.sqrt()))
+        .unzip()
+}
+
+/// Scan the probed clusters, scoring exactly what the RaBitQ bound lets through
+///
+/// ### Params
+///
+/// * `index` - The index to scan
+/// * `store` - The original vectors
+/// * `query_vec` - The query as given by the caller
+/// * `query` - The prepared query
+/// * `probed` - Clusters to scan
+/// * `k` - Number of neighbours to keep
+///
+/// ### Returns
+///
+/// `(indices, exact distances)`, nearest first
+pub(crate) fn rabitq_exact<T, I>(
+    index: &I,
+    store: &VectorStore<T>,
+    query_vec: &[T],
+    query: &SignScanQuery<T>,
+    probed: &[usize],
+    k: usize,
+) -> (Vec<usize>, Vec<T>)
+where
+    T: AnnSearchFloat + Pod,
+    I: VectorDistanceRaBitQ<T>,
+{
+    // The estimate lives in the normalised space for cosine, where the squared
+    // distance is twice the cosine distance.
+    let metric = index.encoder().metric;
+    let query_norm = compute_l2_norm(query_vec);
+    let two = T::one() + T::one();
+    let exact = |idx: usize| match metric {
+        Dist::Cosine => two * store.cosine_distance_to_query(idx, query_vec, query_norm),
+        Dist::SquaredEuclidean => store.euclidean_distance_to_query(idx, query_vec),
+        Dist::Manhattan => unreachable!("rejected at construction"),
+    };
+
+    index
+        .rabitq_scan(query, probed, k, Refine::Exact(exact))
+        .into_iter()
+        .map(|(d, i)| match metric {
+            Dist::Cosine => (i, d.0 / two),
+            _ => (i, d.0),
+        })
+        .unzip()
 }
 
 /// Asymmetric dot product: query (float) vs binary vector
@@ -988,21 +1163,11 @@ pub fn hamming_distance(a: &[u8], b: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use crate::binary::rabitq::RaBitQQuantiser;
+    use crate::test_utils::create_test_data;
     use ann_search_core::utils::dist::Dist;
     use ann_search_core::utils::SEED_MIX;
     use approx::assert_abs_diff_eq;
     use faer::Mat;
-    use faer_traits::ComplexField;
-
-    fn create_test_data<T: Float + FromPrimitive + ComplexField>(n: usize, dim: usize) -> Mat<T> {
-        let mut data = Mat::zeros(n, dim);
-        for i in 0..n {
-            for j in 0..dim {
-                data[(i, j)] = T::from_f64((i * dim + j) as f64 * 0.1).unwrap();
-            }
-        }
-        data
-    }
 
     struct TestBinaryVectors {
         data: Vec<u8>,

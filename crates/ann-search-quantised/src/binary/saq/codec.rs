@@ -31,22 +31,17 @@ use rayon::prelude::*;
 use crate::binary::rabitq::rotator::DenseRotator;
 use crate::binary::saq::space::*;
 use crate::binary::saq::*;
-use crate::prelude::*;
 use crate::hnsw_quantised::build::GraphBuildParams;
-use crate::hnsw_quantised::codec::GraphCodec;
+use crate::hnsw_quantised::codec::{finalise_sq_dist, GraphCodec};
 use crate::hnsw_quantised::index::HnswQuantisedIndex;
+use crate::prelude::*;
+use crate::utils::{normalise_rows, train_ivf_centroids};
 use ann_search_core::utils::graph_utils::ThreadLocalSearchState;
-use ann_search_core::utils::k_means_utils::{assign_all_parallel, sample_vectors, train_centroids};
+use ann_search_core::utils::k_means_utils::assign_all_parallel;
 use ann_search_core::utils::prefetch_read;
 use ann_search_core::utils::verbosity::BuildLog;
 use std::time::Instant;
 use thousands::*;
-
-/// Training vectors drawn per centroid, matching [`crate::binary::ivf_saq`].
-const TRAIN_PER_CENTROID: usize = 256;
-
-/// Upper bound on the k-means training set.
-const MAX_TRAIN: usize = 250_000;
 
 /// Factors ahead of the per-segment rescales: the query-independent term
 /// and the squared residual norm over dropped segments.
@@ -190,28 +185,16 @@ where
         let nlist = nlist
             .unwrap_or((n as f32).sqrt() as usize)
             .clamp(1, n.max(1));
-        let n_train = (TRAIN_PER_CENTROID * nlist).min(MAX_TRAIN).min(n).max(1);
-        let start = Instant::now();
-        let (training, _) = sample_vectors(&pca, pd, n, n_train, seed);
-        let centroids = train_centroids(
-            &training,
+        let (centroids, _) = train_ivf_centroids(
+            &pca,
             pd,
-            n_train,
+            n,
             nlist,
             &Dist::SquaredEuclidean,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        drop(training);
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
         let centroid_norms: Vec<T> = centroids.chunks_exact(pd).map(compute_l2_norm).collect();
         let cluster = assign_all_parallel(
             &pca,
@@ -248,12 +231,7 @@ where
                 coded
             })
             .collect();
-        let dropped: Vec<SaqSegment> = space
-            .plan
-            .iter()
-            .filter(|s| s.bits == 0)
-            .copied()
-            .collect();
+        let dropped: Vec<SaqSegment> = space.plan.iter().filter(|s| s.bits == 0).copied().collect();
         let row_bytes = offset;
         let n_fac = LEAD_FACTORS + segments.len();
 
@@ -574,13 +552,7 @@ where
 
     #[inline]
     fn finalise(&self, score: T) -> T {
-        // Squared Euclidean on unit vectors is twice the cosine distance; an
-        // estimate can dip below zero for a vertex on the query.
-        let clamped = if score < T::zero() { T::zero() } else { score };
-        match self.metric {
-            Dist::Cosine => clamped / (T::one() + T::one()),
-            _ => clamped,
-        }
+        finalise_sq_dist(self.metric, score)
     }
 }
 
@@ -692,30 +664,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::StdRng;
-    use rand::{Rng, SeedableRng};
-    use rand_distr::StandardNormal;
-
-    /// Low-rank Gaussian data with a decaying spectrum, `n * dim`.
-    fn decaying_data(n: usize, dim: usize, seed: u64) -> Vec<f32> {
-        let mut rng = StdRng::seed_from_u64(seed);
-        (0..n * dim)
-            .map(|i| {
-                let z: f64 = rng.sample(StandardNormal);
-                (z / (1.0 + (i % dim) as f64 / 8.0)) as f32
-            })
-            .collect()
-    }
-
-    fn exact_knn(data: &[f32], dim: usize, q: &[f32], k: usize) -> Vec<usize> {
-        let mut d: Vec<(f32, usize)> = data
-            .chunks_exact(dim)
-            .enumerate()
-            .map(|(i, r)| (f32::euclidean_simd(r, q), i))
-            .collect();
-        d.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        d.into_iter().take(k).map(|(_, i)| i).collect()
-    }
+    use crate::test_utils::{decaying_data, exact_knn};
 
     fn build(data: &[f32], n: usize, dim: usize, bits: f32, metric: Dist) -> HnswSaqIndex<f32> {
         HnswSaqIndex::build_saq(

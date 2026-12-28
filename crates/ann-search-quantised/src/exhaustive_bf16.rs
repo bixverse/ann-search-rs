@@ -4,11 +4,11 @@
 use faer::RowRef;
 use half::bf16;
 use rayon::prelude::*;
-use std::collections::BinaryHeap;
 use std::marker::PhantomData;
 
 use crate::prelude::*;
 use crate::quantisers::*;
+use crate::utils::{row_to_cow, top_k_heap};
 use ann_search_core::utils::pack_knn_results;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 
@@ -171,54 +171,39 @@ where
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
         self.check_dim(query_vec.len())?;
 
-        let n_vectors = self.vectors_flat.len() / self.dim;
-        let k = k.min(n_vectors);
-
-        let mut heap: BinaryHeap<(OrderedFloat<T>, usize)> = BinaryHeap::with_capacity(k + 1);
-
-        match self.metric {
-            Dist::SquaredEuclidean => {
-                for idx in 0..n_vectors {
-                    let dist = self.euclidean_distance_to_query_bf16(idx, query_vec);
-
-                    if heap.len() < k {
-                        heap.push((OrderedFloat(dist), idx));
-                    } else if dist < heap.peek().unwrap().0 .0 {
-                        heap.pop();
-                        heap.push((OrderedFloat(dist), idx));
-                    }
-                }
-            }
+        Ok(match self.metric {
+            Dist::SquaredEuclidean => self.scan(k, |idx| {
+                self.euclidean_distance_to_query_bf16(idx, query_vec)
+            }),
             Dist::Cosine => {
                 let query_norm = query_vec
                     .iter()
                     .map(|v| *v * *v)
                     .fold(T::zero(), |a, b| a + b)
                     .sqrt();
-
-                for idx in 0..n_vectors {
-                    let dist = self.cosine_distance_to_query_bf16(idx, query_vec, query_norm);
-
-                    if heap.len() < k {
-                        heap.push((OrderedFloat(dist), idx));
-                    } else if dist < heap.peek().unwrap().0 .0 {
-                        heap.pop();
-                        heap.push((OrderedFloat(dist), idx));
-                    }
-                }
+                self.scan(k, |idx| {
+                    self.cosine_distance_to_query_bf16(idx, query_vec, query_norm)
+                })
             }
             Dist::Manhattan => unreachable!(),
-        }
+        })
+    }
 
-        let mut results: Vec<_> = heap.into_iter().collect();
+    /// Score every stored vector and keep the `k` nearest
+    ///
+    /// ### Params
+    ///
+    /// * `k` - Number of nearest neighbours to return
+    /// * `score` - Distance of a stored vector
+    ///
+    /// ### Returns
+    ///
+    /// A tuple of `(indices, distances)`, nearest first
+    #[inline]
+    fn scan(&self, k: usize, score: impl Fn(usize) -> T) -> (Vec<usize>, Vec<T>) {
+        let mut results = top_k_heap(0..self.n, k.min(self.n), score).into_vec();
         results.sort_unstable_by_key(|&(dist, _)| dist);
-
-        let (distances, indices): (Vec<_>, Vec<_>) = results
-            .into_iter()
-            .map(|(OrderedFloat(dist), idx)| (dist, idx))
-            .unzip();
-
-        Ok((indices, distances))
+        results.into_iter().map(|(d, idx)| (idx, d.0)).unzip()
     }
 
     /// Query function for row references
@@ -241,14 +226,7 @@ where
         query_row: RowRef<T>,
         k: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k)
+        self.query(&row_to_cow(query_row), k)
     }
 
     /// Internal BF16 query function
@@ -262,58 +240,23 @@ where
     ///
     /// A tuple of `(indices, distances)`
     fn query_bf16(&self, query_vec: &[bf16], k: usize) -> (Vec<usize>, Vec<T>) {
-        let n_vectors = self.vectors_flat.len() / self.dim;
-        let k = k.min(n_vectors);
-
-        let mut heap: BinaryHeap<(OrderedFloat<T>, usize)> = BinaryHeap::with_capacity(k + 1);
-
         match self.metric {
-            Dist::SquaredEuclidean => {
-                for idx in 0..n_vectors {
-                    let dist = self.euclidean_distance_to_query_dual_bf16(idx, query_vec);
-
-                    if heap.len() < k {
-                        heap.push((OrderedFloat(dist), idx));
-                    } else if dist < heap.peek().unwrap().0 .0 {
-                        heap.pop();
-                        heap.push((OrderedFloat(dist), idx));
-                    }
-                }
-            }
+            Dist::SquaredEuclidean => self.scan(k, |idx| {
+                self.euclidean_distance_to_query_dual_bf16(idx, query_vec)
+            }),
             Dist::Cosine => {
                 let query_norm = query_vec
                     .iter()
                     .map(|&v| v.to_f32() * v.to_f32())
                     .fold(0_f32, |a, b| a + b)
                     .sqrt();
-
-                for idx in 0..n_vectors {
-                    let dist = self.cosine_distance_to_query_dual_bf16(
-                        idx,
-                        query_vec,
-                        bf16::from_f32(query_norm),
-                    );
-
-                    if heap.len() < k {
-                        heap.push((OrderedFloat(dist), idx));
-                    } else if dist < heap.peek().unwrap().0 .0 {
-                        heap.pop();
-                        heap.push((OrderedFloat(dist), idx));
-                    }
-                }
+                let query_norm = bf16::from_f32(query_norm);
+                self.scan(k, |idx| {
+                    self.cosine_distance_to_query_dual_bf16(idx, query_vec, query_norm)
+                })
             }
             Dist::Manhattan => unreachable!(),
         }
-
-        let mut results: Vec<_> = heap.into_iter().collect();
-        results.sort_unstable_by_key(|&(dist, _)| dist);
-
-        let (distances, indices): (Vec<_>, Vec<_>) = results
-            .into_iter()
-            .map(|(OrderedFloat(dist), idx)| (dist, idx))
-            .unzip();
-
-        (indices, distances)
     }
 
     /// Generate kNN graph from vectors stored in the index
@@ -368,10 +311,6 @@ where
     }
 }
 
-///////////
-// Tests //
-///////////
-
 /////////////
 // IndexIo //
 /////////////
@@ -389,19 +328,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use faer::Mat;
-    use faer_traits::ComplexField;
-    use num_traits::{Float, FromPrimitive};
-
-    fn create_test_data<T: Float + FromPrimitive + ComplexField>(n: usize, dim: usize) -> Mat<T> {
-        let mut data = Mat::zeros(n, dim);
-        for i in 0..n {
-            for j in 0..dim {
-                data[(i, j)] = T::from_f64((i * dim + j) as f64 * 0.1).unwrap();
-            }
-        }
-        data
-    }
+    use crate::test_utils::create_test_data;
 
     #[test]
     fn test_exhaustive_bf16_construction_euclidean() {

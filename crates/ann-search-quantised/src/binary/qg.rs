@@ -64,12 +64,13 @@ use crate::binary::rabitq::fastscan::{
 use crate::binary::rabitq::rotator::RotatorKind;
 use crate::binary::rabitq::RaBitQEncoder;
 use crate::binary::turboquant::pack::BLOCK;
-use ann_search_cpu::vamana::{VamanaIndex, VamanaState};
 use crate::prelude::*;
+use crate::utils::{normalise_rows, normalised_query, row_to_cow};
 use ann_search_core::utils::graph_utils::ThreadLocalSearchState;
 use ann_search_core::utils::pack_knn_results;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 use ann_search_core::utils::KnnValidation;
+use ann_search_cpu::vamana::{VamanaIndex, VamanaState};
 use std::time::Instant;
 
 ////////////
@@ -386,12 +387,7 @@ where
         // exactly, which keeps the residual geometry the codes assume.
         let normalise = metric == Dist::Cosine;
         if normalise {
-            vectors_flat.par_chunks_mut(dim).for_each(|row| {
-                let norm = compute_l2_norm(row);
-                if norm > T::epsilon() {
-                    row.iter_mut().for_each(|x| *x /= norm);
-                }
-            });
+            normalise_rows(&mut vectors_flat, dim);
         }
         let norms = if normalise {
             vec![T::one(); n]
@@ -588,16 +584,7 @@ where
         let k = k.min(self.n);
         let ef = ef_search.max(k).max(1);
 
-        let query: Vec<T> = if self.metric == Dist::Cosine {
-            let norm = compute_l2_norm(query_vec);
-            if norm > T::epsilon() {
-                query_vec.iter().map(|&x| x / norm).collect()
-            } else {
-                query_vec.to_vec()
-            }
-        } else {
-            query_vec.to_vec()
-        };
+        let query = normalised_query(query_vec, self.metric);
 
         // One rotation and one table for the whole walk. That is the point of
         // folding the per-vertex centre into `f_add` at build time.
@@ -702,13 +689,7 @@ where
         k: usize,
         ef_search: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        match query_row.try_as_row_major() {
-            Some(contiguous) => self.query(contiguous.as_slice(), k, ef_search),
-            None => {
-                let owned: Vec<T> = (0..query_row.ncols()).map(|j| query_row[j]).collect();
-                self.query(&owned, k, ef_search)
-            }
-        }
+        self.query(&row_to_cow(query_row), k, ef_search)
     }
 
     /// Build the full self-kNN graph.
@@ -910,34 +891,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ann_search_core::utils::SEED_MIX;
+    use crate::test_utils::{brute_force, clustered};
+
     use faer::Mat;
-
-    /// Deterministic pseudo-random floats in `[-0.5, 0.5)`.
-    fn rng(seed: u64) -> impl FnMut() -> f32 {
-        let mut state = seed.wrapping_mul(SEED_MIX) | 1;
-        move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 11) as f32 / (1u64 << 53) as f32 - 0.5
-        }
-    }
-
-    /// Clusters whose spread is wider than their separation.
-    ///
-    /// The overlap is deliberate. Well-separated blobs in high dimensions leave
-    /// Vamana's prune with no reason to keep a single cross-cluster edge, so the
-    /// graph splits into one component per cluster and *any* index built on it
-    /// scores exactly `1 / n_clusters`. That measures the generator, not the
-    /// index.
-    fn clustered(n: usize, dim: usize, n_clusters: usize, seed: u64) -> Mat<f32> {
-        let mut next = rng(seed);
-        let centres: Vec<Vec<f32>> = (0..n_clusters)
-            .map(|_| (0..dim).map(|_| next() * 0.3).collect())
-            .collect();
-        Mat::from_fn(n, dim, |i, j| centres[i % n_clusters][j] + next())
-    }
 
     fn build(data: &Mat<f32>, metric: Dist, degree: usize) -> QgIndex<f32> {
         QgIndex::build(
@@ -953,26 +909,6 @@ mod tests {
             Verbosity::Quiet,
         )
         .unwrap()
-    }
-
-    fn brute_force(data: &Mat<f32>, query: &[f32], k: usize, metric: Dist) -> Vec<usize> {
-        let mut scored: Vec<(f32, usize)> = (0..data.nrows())
-            .map(|i| {
-                let row: Vec<f32> = (0..data.ncols()).map(|j| data[(i, j)]).collect();
-                let d = match metric {
-                    Dist::Cosine => {
-                        let dot: f32 = row.iter().zip(query).map(|(a, b)| a * b).sum();
-                        let na = row.iter().map(|x| x * x).sum::<f32>().sqrt();
-                        let nb = query.iter().map(|x| x * x).sum::<f32>().sqrt();
-                        1.0 - dot / (na * nb)
-                    }
-                    _ => row.iter().zip(query).map(|(a, b)| (a - b) * (a - b)).sum(),
-                };
-                (d, i)
-            })
-            .collect();
-        scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        scored.into_iter().take(k).map(|(_, i)| i).collect()
     }
 
     fn recall(index: &QgIndex<f32>, data: &Mat<f32>, k: usize, ef: usize, metric: Dist) -> f64 {

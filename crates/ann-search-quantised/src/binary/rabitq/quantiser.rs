@@ -19,6 +19,7 @@ use crate::binary::rabitq::fastscan::{
 use crate::binary::rabitq::rotator::{RaBitQRotator, RotatorKind};
 use crate::binary::turboquant::pack::BlockedCodes;
 use crate::prelude::*;
+use crate::utils::normalised_query;
 use ann_search_core::utils::k_means_utils::*;
 
 ////////////
@@ -194,18 +195,7 @@ where
     /// The metric-normalised query
     #[inline]
     pub fn normalise_query(&self, query: &[T]) -> Vec<T> {
-        match self.metric {
-            Dist::Cosine => {
-                let norm = compute_l2_norm(query);
-                if norm > T::epsilon() {
-                    query.iter().map(|&x| x / norm).collect()
-                } else {
-                    query.to_vec()
-                }
-            }
-            Dist::SquaredEuclidean => query.to_vec(),
-            Dist::Manhattan => unreachable!(),
-        }
+        normalised_query(query, self.metric)
     }
 
     /// Prepare a query for scanning any number of clusters

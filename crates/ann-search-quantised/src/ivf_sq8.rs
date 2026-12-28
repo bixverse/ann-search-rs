@@ -3,18 +3,15 @@
 
 use faer::RowRef;
 use rayon::prelude::*;
-use std::collections::BinaryHeap;
-use thousands::*;
 
-use crate::prelude::*;
-use ann_search_core::utils::fix_neg_dist;
 use crate::hnsw_quantised::codec::GraphCodec;
+use crate::prelude::*;
 use crate::sq8u_codec::*;
 use crate::uniform_quant::*;
+use crate::utils::{resolve_nprobe, row_to_cow, top_k_heap, train_ivf_centroids};
 use ann_search_core::utils::k_means_utils::*;
-use ann_search_core::utils::permute_rows_in_place;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
-use std::time::Instant;
+use ann_search_core::utils::{pack_knn_results, permute_rows_in_place, rows_to_input_order};
 
 /////////////////
 // IvfSq8Index //
@@ -182,31 +179,16 @@ where
                 .for_each(|chunk| normalise_vector(chunk));
         }
 
-        // 1. subsample training data
-        let n_train = (256 * nlist).min(250_000).min(n).max(1);
-        let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
-
-        // 2. train centroids
-        let start = Instant::now();
-        let mut centroids = train_centroids(
-            &training_data,
+        let (mut centroids, _) = train_ivf_centroids(
+            &vectors_flat,
             dim,
-            n_train,
+            n,
             nlist,
             &metric,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        drop(training_data);
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
 
         // normalise centroids for cosine
         if metric == Dist::Cosine {
@@ -215,7 +197,7 @@ where
                 .for_each(|chunk| normalise_vector(chunk));
         }
 
-        // 3. assign vectors to clusters
+        // assign vectors to clusters
         let data_norms = vec![T::one(); n];
         let centroid_norms = vec![T::one(); nlist];
         let assignments = assign_all_parallel(
@@ -231,7 +213,7 @@ where
 
         let (all_indices, offsets) = build_csr_layout(assignments, n, nlist);
 
-        // 4. reorder into cluster order *before* encoding, so a probed cell is
+        // reorder into cluster order *before* encoding, so a probed cell is
         // one contiguous run of codes. Doing it afterwards would mean
         // permuting the codes and every precomputed per-vector term with them.
         let mut original_ids: Vec<u32> = Vec::with_capacity(n);
@@ -243,7 +225,7 @@ where
 
         permute_rows_in_place(&mut vectors_flat, dim, &original_ids);
 
-        // 5. quantise
+        // quantise
         if verbosity.detailed_verbosity() {
             println!(" Quantising vectors ...");
         }
@@ -292,9 +274,7 @@ where
 
         let mut query_vec = query_vec.to_vec();
 
-        let nprobe = nprobe
-            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
-            .min(self.nlist);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k = k.min(self.n);
 
         if self.metric == Dist::Cosine {
@@ -330,20 +310,9 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, nprobe);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, nprobe)
+        self.query(&row_to_cow(query_row), k, nprobe)
     }
 
-    /// Query using an already-quantised internal vector
-    ///
-    /// Skips the encode step since the vector is already in code space.
-    /// Only decodes for centroid search (which is O(nlist), small).
     /// Scan the probed cells and keep the `k` best
     ///
     /// ### Params
@@ -360,26 +329,13 @@ where
     where
         F: Fn(usize) -> T,
     {
-        let mut heap: BinaryHeap<(OrderedFloat<T>, usize)> = BinaryHeap::with_capacity(k + 1);
-
-        for &cluster_idx in probed {
-            for vec_idx in
-                self.offsets[cluster_idx] as usize..self.offsets[cluster_idx + 1] as usize
-            {
-                let s = score(vec_idx);
-                if heap.len() < k {
-                    heap.push((OrderedFloat(s), vec_idx));
-                } else if s < heap.peek().unwrap().0 .0 {
-                    heap.pop();
-                    heap.push((OrderedFloat(s), vec_idx));
-                }
-            }
-        }
-
-        let mut out: Vec<(OrderedFloat<T>, usize)> = heap.into_vec();
+        let ids = probed
+            .iter()
+            .flat_map(|&c| self.offsets[c] as usize..self.offsets[c + 1] as usize);
+        let mut out = top_k_heap(ids, k, score).into_vec();
         out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         out.into_iter()
-            .map(|(OrderedFloat(s), i)| (self.original_ids[i] as usize, self.codec.finalise(s)))
+            .map(|(s, i)| (self.original_ids[i] as usize, self.codec.finalise(s.0)))
             .unzip()
     }
 
@@ -400,9 +356,7 @@ where
     ///
     /// Tuple of `(original indices, distances)`, nearest first
     fn query_stored(&self, id: usize, k: usize, nprobe: Option<usize>) -> (Vec<usize>, Vec<T>) {
-        let nprobe = nprobe
-            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
-            .min(self.nlist);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k = k.min(self.n);
 
         let as_float = self.codec.decode(id);
@@ -439,35 +393,19 @@ where
     ) -> (Vec<Vec<usize>>, Option<Vec<Vec<T>>>) {
         let progress = QueryProgress::new("IVF-SQ8 index", self.n, true, verbosity);
 
-        let unordered_results: Vec<(usize, Vec<usize>, Vec<T>)> = (0..self.n)
+        let results: Vec<(Vec<usize>, Vec<T>)> = (0..self.n)
             .into_par_iter()
             .map(|i| {
-                let orig_id = self.original_ids[i] as usize;
-
                 progress.tick();
-
-                let (indices, dists) = self.query_stored(i, k, nprobe);
-                (orig_id, indices, dists)
+                self.query_stored(i, k, nprobe)
             })
             .collect();
         progress.finish();
 
-        let mut final_indices = vec![Vec::new(); self.n];
-        let mut final_dists = if return_dist {
-            Some(vec![Vec::new(); self.n])
-        } else {
-            None
-        };
-
-        for (orig_id, indices, dists) in unordered_results {
-            final_indices[orig_id] = indices;
-            if let Some(ref mut fd) = final_dists {
-                fd[orig_id] = dists;
-            }
-        }
-
-        fix_neg_dist(&mut final_dists);
-        (final_indices, final_dists)
+        pack_knn_results(
+            rows_to_input_order(results, &self.original_ids),
+            return_dist,
+        )
     }
 
     /// Returns the size of the index in bytes
@@ -486,10 +424,6 @@ where
     }
 }
 
-///////////
-// Tests //
-///////////
-
 /////////////
 // IndexIo //
 /////////////
@@ -507,29 +441,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{create_simple_dataset, get_default_k_means};
     use faer::Mat;
-
-    fn create_simple_dataset() -> Mat<f32> {
-        let mut data = Vec::new();
-        // Create 6 vectors of 32 dimensions
-        // First 3 near origin
-        for i in 0..3 {
-            for j in 0..32 {
-                data.push(i as f32 * 0.1 + j as f32 * 0.01);
-            }
-        }
-        // Next 3 far from origin
-        for i in 0..3 {
-            for j in 0..32 {
-                data.push(10.0 + i as f32 * 0.1 + j as f32 * 0.01);
-            }
-        }
-        Mat::from_fn(6, 32, |i, j| data[i * 32 + j])
-    }
-
-    fn get_default_k_means() -> Option<KMeansTrainingParams> {
-        Some(KMeansTrainingParams::new(10, None, None))
-    }
 
     #[test]
     fn test_build_euclidean() {

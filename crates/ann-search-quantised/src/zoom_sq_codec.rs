@@ -20,22 +20,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use thousands::*;
 
-use crate::prelude::*;
 use crate::cell_scaled_quant::*;
-use crate::hnsw_quantised::codec::GraphCodec;
+use crate::hnsw_quantised::codec::{finalise_sq_dist, GraphCodec};
 use crate::hnsw_quantised::index::HnswQuantisedIndex;
+use crate::prelude::*;
+use crate::utils::train_ivf_centroids;
 use ann_search_core::utils::graph_utils::ThreadLocalSearchState;
 use ann_search_core::utils::hnsw_graph::build::GraphBuildParams;
-use ann_search_core::utils::k_means_utils::{assign_all_parallel, sample_vectors, train_centroids};
+use ann_search_core::utils::k_means_utils::assign_all_parallel;
 use ann_search_core::utils::prefetch_read;
 use ann_search_core::utils::validate_dim;
 use ann_search_core::utils::verbosity::BuildLog;
-
-/// Training vectors drawn per centroid.
-const TRAIN_PER_CENTROID: usize = 256;
-
-/// Upper bound on the k-means training set.
-const MAX_TRAIN: usize = 250_000;
 
 /// Marks an escaped vertex in [`ZoomSqCodec::cell`].
 const ESC_BIT: u32 = 1 << 31;
@@ -167,29 +162,17 @@ where
         let nlist = nlist
             .unwrap_or((n as f32).sqrt() as usize)
             .clamp(1, n.max(1));
-        let n_train = (TRAIN_PER_CENTROID * nlist).min(MAX_TRAIN).min(n).max(1);
-        let start = Instant::now();
-        let (training, _) = sample_vectors(vectors_flat, dim, n, n_train, seed);
         // Residuals are Euclidean whatever the metric; cosine rows are unit.
-        let centroids = train_centroids(
-            &training,
+        let (centroids, _) = train_ivf_centroids(
+            vectors_flat,
             dim,
-            n_train,
+            n,
             nlist,
             &Dist::SquaredEuclidean,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        drop(training);
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
         let centroid_norms: Vec<T> = centroids
             .chunks_exact(dim)
             .map(T::calculate_l2_norm)
@@ -429,13 +412,7 @@ where
 
     #[inline]
     fn finalise(&self, score: T) -> T {
-        // The factored form can dip just below zero for a vertex on the query.
-        let clamped = if score < T::zero() { T::zero() } else { score };
-        match self.metric {
-            // Unit rows: |a - b|^2 = 2 - 2 cos.
-            Dist::Cosine => clamped / (T::one() + T::one()),
-            _ => clamped,
-        }
+        finalise_sq_dist(self.metric, score)
     }
 }
 
@@ -551,6 +528,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::exact_knn;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
@@ -569,16 +547,6 @@ mod tests {
                 }
             })
             .collect()
-    }
-
-    fn exact_knn(data: &[f32], dim: usize, q: &[f32], k: usize) -> Vec<usize> {
-        let mut d: Vec<(f32, usize)> = data
-            .chunks_exact(dim)
-            .enumerate()
-            .map(|(i, r)| (f32::euclidean_simd(r, q), i))
-            .collect();
-        d.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        d.into_iter().take(k).map(|(_, i)| i).collect()
     }
 
     fn codec(data: &[f32], n: usize, dim: usize, trim: f64, int_query: bool) -> ZoomSqCodec<f32> {

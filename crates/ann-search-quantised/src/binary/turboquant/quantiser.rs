@@ -5,16 +5,11 @@
 //! `Beta((d-1)/2, (d-1)/2)`. Codes are stored in bit-plane format: `bits`
 //! planes of `dim/8` bytes each per vector.
 
-use ann_search_core::utils::gemm::clear_upper_vector_state;
-use faer::Mat;
 use faer_traits::ComplexField;
 use num_traits::{Float, FromPrimitive, ToPrimitive};
-use rand::rngs::StdRng;
-use rand::Rng;
-use rand::SeedableRng;
-use rand_distr::StandardNormal;
 use rayon::prelude::*;
 
+use crate::binary::rabitq::rotator::random_orthogonal;
 use crate::binary::turboquant::codebook::codebook;
 use crate::prelude::*;
 
@@ -100,7 +95,7 @@ where
             return Err(AnnSearchErrors::TQDimMustBe8Multiple { dims: dim });
         }
 
-        let rotation = Self::generate_random_orthogonal(dim, seed);
+        let rotation = random_orthogonal(dim, seed);
         let (boundaries, levels) = codebook::<T>(bits, dim)?;
         let bytes_per_vec = bits * dim / 8;
 
@@ -257,44 +252,6 @@ where
             rotated[i] = T::dot_simd(row, vec);
         }
         rotated
-    }
-
-    /// Generate a deterministic random orthogonal matrix via QR decomposition.
-    ///
-    /// Fills a `dim × dim` matrix with standard-normal samples seeded by
-    /// `seed`, then extracts the Q factor.
-    ///
-    /// ### Params
-    ///
-    /// * `dim` - Matrix dimension
-    /// * `seed` - RNG seed
-    ///
-    /// ### Returns
-    ///
-    /// Row-major flat representation of the `dim × dim` orthogonal matrix
-    /// (length `dim * dim`).
-    fn generate_random_orthogonal(dim: usize, seed: u64) -> Vec<T> {
-        let mut rng = StdRng::seed_from_u64(seed);
-
-        let mut mat = Mat::<T>::zeros(dim, dim);
-        for i in 0..dim {
-            for j in 0..dim {
-                let val: f64 = rng.sample(StandardNormal);
-                mat[(i, j)] = T::from_f64(val).unwrap();
-            }
-        }
-
-        let qr = mat.as_ref().qr();
-        let q = qr.compute_Q();
-        clear_upper_vector_state(faer::get_global_parallelism());
-
-        let mut rotation = Vec::with_capacity(dim * dim);
-        for i in 0..dim {
-            for j in 0..dim {
-                rotation.push(q[(i, j)]);
-            }
-        }
-        rotation
     }
 
     /// Heap memory used by this encoder in bytes.
@@ -497,6 +454,7 @@ where
 mod tests {
     use super::*;
     use approx::assert_abs_diff_eq;
+    use faer::Mat;
 
     #[test]
     fn test_encoder_creation_4bit() {

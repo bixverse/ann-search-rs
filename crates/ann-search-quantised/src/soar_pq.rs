@@ -21,11 +21,12 @@ use faer::RowRef;
 use fixedbitset::FixedBitSet;
 use rayon::prelude::*;
 use std::cell::RefCell;
-use thousands::*;
+use thousands::Separable;
 
-use crate::prelude::*;
 use crate::pq_search::*;
+use crate::prelude::*;
 use crate::quantisers::*;
+use crate::utils::{into_residuals, resolve_nprobe, row_to_cow, train_ivf_centroids};
 use ann_search_core::utils::k_means_utils::*;
 use ann_search_core::utils::pack_knn_results;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
@@ -224,7 +225,7 @@ impl<T> SoarPqIndex<T> {
 /// ### Returns
 ///
 /// The rule to build with.
-fn resolve_soar_pq_rule(rule: Option<SoarRule>, metric: &Dist) -> SoarRule {
+pub(crate) fn resolve_soar_rule(rule: Option<SoarRule>, metric: &Dist) -> SoarRule {
     rule.unwrap_or(match metric {
         Dist::Cosine => SoarRule::Orthogonal {
             lambda: DEFAULT_ORTHOGONAL_LAMBDA,
@@ -294,7 +295,7 @@ where
         let (mut vectors_flat, n, dim) = data.into_row_major();
 
         let nlist = nlist.unwrap_or((n as f32).sqrt() as usize).max(1);
-        let rule = resolve_soar_pq_rule(rule, &metric);
+        let rule = resolve_soar_rule(rule, &metric);
 
         // Cosine is handled by normalising up front, exactly as IvfPqIndex does,
         // which is what lets every norm array below be all-ones.
@@ -304,32 +305,19 @@ where
                 .for_each(|chunk| normalise_vector(chunk));
         }
 
-        let n_train = (256 * nlist).min(250_000).min(n).max(1);
-        let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
-
         if verbosity.detailed_verbosity() {
             println!(" Spilling rule {:?}", rule);
         }
-
-        let start = Instant::now();
-        let mut centroids = train_centroids(
-            &training_data,
+        let (mut centroids, training_data) = train_ivf_centroids(
+            &vectors_flat,
             dim,
-            n_train,
+            n,
             nlist,
             &metric,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
 
         if metric == Dist::Cosine {
             centroids
@@ -337,30 +325,8 @@ where
                 .for_each(|chunk| normalise_vector(chunk));
         }
 
-        let training_norms = vec![T::one(); n_train];
         let centroid_norms = vec![T::one(); nlist];
-
-        let training_primary = assign_all_parallel(
-            &training_data,
-            &training_norms,
-            dim,
-            n_train,
-            &centroids,
-            &centroid_norms,
-            nlist,
-            &metric,
-        );
-
-        // residuals in place: the sample is not needed once they exist
-        let mut training_residuals = training_data;
-        training_residuals
-            .par_chunks_mut(dim)
-            .zip(training_primary.par_iter())
-            .for_each(|(row, &cluster_id)| {
-                let centroid =
-                    &centroids[cluster_id as usize * dim..(cluster_id as usize + 1) * dim];
-                row.iter_mut().zip(centroid).for_each(|(x, &c)| *x -= c);
-            });
+        let training_residuals = into_residuals(training_data, dim, &centroids, nlist, &metric);
 
         let start = Instant::now();
         let codebook = ProductQuantiser::train(
@@ -571,21 +537,6 @@ where
         AdcScratch::new(self.dim, self.codebook.m(), self.codebook.n_centroids())
     }
 
-    /// Resolve the probe count
-    ///
-    /// ### Params
-    ///
-    /// * `nprobe` - Requested cells, `sqrt(nlist)` when `None`
-    ///
-    /// ### Returns
-    ///
-    /// Cells to probe, at most `nlist`
-    fn resolve_nprobe(&self, nprobe: Option<usize>) -> usize {
-        nprobe
-            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
-            .min(self.nlist)
-    }
-
     /// Copy a query into `out` and normalise it under cosine
     ///
     /// ### Params
@@ -694,7 +645,7 @@ where
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
         self.check_dim(query_vec.len())?;
-        let nprobe = self.resolve_nprobe(nprobe);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k = k.min(self.n);
 
         let mut s = self.scratch();
@@ -734,7 +685,7 @@ where
         self.check_dim(query_dim)?;
         let dim = self.dim;
         let nq = queries.len() / dim;
-        let nprobe = self.resolve_nprobe(nprobe);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k = k.min(self.n);
         let progress = QueryProgress::new("SOAR-PQ index", nq, false, verbosity);
 
@@ -789,14 +740,7 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, nprobe);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, nprobe)
+        self.query(&row_to_cow(query_row), k, nprobe)
     }
 
     /// Generate kNN graph from vectors stored in the index
@@ -825,7 +769,7 @@ where
         verbosity: Verbosity,
     ) -> KnnOptionResult<T> {
         let (m, dim) = (self.codebook.m(), self.dim);
-        let nprobe = self.resolve_nprobe(nprobe);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k = k.min(self.n);
         let progress = QueryProgress::new("SOAR-PQ index", self.n, true, verbosity);
 
@@ -901,30 +845,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use faer::Mat;
-    use rand::rngs::StdRng;
-    use rand::{Rng, SeedableRng};
+    use crate::test_utils::{as_mat, clustered_data};
+
     use std::collections::HashSet;
-
-    /// Clustered test data, `dim` must be >= 32 for product quantisation
-    fn clustered_data(n: usize, dim: usize, n_clusters: usize, seed: u64) -> Vec<f32> {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let centres: Vec<Vec<f32>> = (0..n_clusters)
-            .map(|_| (0..dim).map(|_| rng.random_range(-20.0..20.0)).collect())
-            .collect();
-        (0..n)
-            .flat_map(|i| {
-                let c = &centres[i % n_clusters];
-                (0..dim)
-                    .map(|d| c[d] + rng.random_range(-1.0..1.0))
-                    .collect::<Vec<f32>>()
-            })
-            .collect()
-    }
-
-    fn as_mat(data: &[f32], n: usize, dim: usize) -> Mat<f32> {
-        Mat::from_fn(n, dim, |i, j| data[i * dim + j])
-    }
 
     /// Sub-codebook size for the fixtures.
     ///

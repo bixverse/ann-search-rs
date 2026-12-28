@@ -5,18 +5,16 @@ use bytemuck::Pod;
 use faer::RowRef;
 use faer_traits::ComplexField;
 use rayon::prelude::*;
-use std::collections::BinaryHeap;
 use std::path::Path;
-use thousands::Separable;
 
 use crate::binary::binariser::*;
 use crate::binary::dist_binary::*;
 use crate::binary::vec_store::*;
 use crate::prelude::*;
-use ann_search_core::utils::fix_neg_dist;
+use crate::utils::{resolve_nprobe, row_to_cow, train_ivf_centroids};
 use ann_search_core::utils::k_means_utils::*;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
-use std::time::Instant;
+use ann_search_core::utils::{pack_knn_results, rows_to_input_order};
 
 ////////////////////
 // IvfIndexBinary //
@@ -156,128 +154,17 @@ where
         seed: usize,
         verbosity: Verbosity,
     ) -> Result<Self, AnnSearchErrors> {
-        let log = BuildLog::new("IVF-Binary index", verbosity);
-        if !n_bits.is_multiple_of(8) {
-            return Err(AnnSearchErrors::NBitsMustBe8Multiple { n_bits });
-        }
-        if metric == Dist::Manhattan {
-            return Err(AnnSearchErrors::DistanceNotSupported(metric));
-        }
-
-        let (vectors_flat, n, dim) = data.into_row_major();
-
-        let nlist = nlist.unwrap_or((n as f32).sqrt() as usize).max(1);
-
-        // 1. subsample for training if needed
-        let n_train = (256 * nlist).min(250_000).min(n).max(1);
-        let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
-
-        // 2. train float centroids
-        let start = Instant::now();
-        let centroids_float = train_centroids(
-            &training_data,
-            dim,
-            n_train,
+        Self::build_inner(
+            data,
+            binarisation_init,
+            n_bits,
+            metric,
             nlist,
-            &metric,
             k_means_params,
             seed,
-            Verbosity::Quiet,
-        )?;
-        drop(training_data);
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
-
-        let centroids_norm = if metric == Dist::Cosine {
-            (0..nlist)
-                .map(|i| {
-                    let start = i * dim;
-                    let end = start + dim;
-                    T::calculate_l2_norm(&centroids_float[start..end])
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // 3. assign all vectors to centroids in float space
-        let data_norms = if metric == Dist::Cosine {
-            vectors_flat
-                .par_chunks_exact(dim)
-                .map(T::calculate_l2_norm)
-                .collect()
-        } else {
-            vec![T::one(); n]
-        };
-
-        let assignments = assign_all_parallel(
-            &vectors_flat,
-            &data_norms,
-            dim,
-            n,
-            &centroids_float,
-            &centroids_norm,
-            nlist,
-            &metric,
-        );
-
-        // 4. build CSR layout
-        let (all_indices, offsets) = build_csr_layout(assignments, n, nlist);
-
-        // 5. initialise binariser and encode all vectors
-        let init = parse_binarisation_init(binarisation_init).unwrap_or_else(|| {
-            println!("[WARNING] Unknown binarisation string provided. Using the default");
-            BinarisationInit::default()
-        });
-
-        let binariser = match init {
-            BinarisationInit::PcaHashing => {
-                Binariser::new_pca_hashing(&vectors_flat, n, dim, n_bits, seed)?
-            }
-            BinarisationInit::RandomProjections => {
-                Binariser::new_simhash(&vectors_flat, n, dim, n_bits, seed)?
-            }
-            BinarisationInit::SignBased => Binariser::new_sign_based(dim),
-        };
-
-        // Ask the binariser, do not derive from `n_bits`: sign-based ignores
-        // that argument and emits `dim` bits
-        let n_bytes = binariser.n_bytes();
-
-        let mut vectors_flat_binarised = vec![0u8; n * n_bytes];
-        binariser.encode_all(&vectors_flat, n, &mut vectors_flat_binarised)?;
-
-        let mut idx = Self {
-            vectors_flat_binarised,
-            n_bytes,
-            n,
-            dim,
-            binariser,
-            binarisation_type: init,
-            centroids_float,
-            centroids_norm,
-            metric,
-            all_indices,
-            offsets,
-            nlist,
-            vector_store: None,
-            store_fingerprint: None,
-            original_ids: Vec::new(),
-            old_to_new: Vec::new(),
-        };
-
-        let new_to_old = idx.optimise_memory_layout();
-        idx.original_ids = new_to_old;
-
-        log.finish();
-
-        Ok(idx)
+            verbosity,
+            None,
+        )
     }
 
     /// Build an IVF index with binary quantisation and vector store for reranking
@@ -318,6 +205,41 @@ where
         save_path: impl AsRef<Path>,
         store_encoding: StoreEncoding,
     ) -> Result<Self, AnnSearchErrors> {
+        Self::build_inner(
+            data,
+            binarisation_init,
+            n_bits,
+            metric,
+            nlist,
+            k_means_params,
+            seed,
+            verbosity,
+            Some((save_path.as_ref(), store_encoding)),
+        )
+    }
+
+    /// Shared build path.
+    ///
+    /// ### Params
+    ///
+    /// * `store` - Where and how to write the vector store, if one is wanted.
+    ///   The rest as in [`Self::build`].
+    ///
+    /// ### Returns
+    ///
+    /// Constructed index
+    #[allow(clippy::too_many_arguments)]
+    fn build_inner(
+        data: impl AnnMatrix<T>,
+        binarisation_init: &str,
+        n_bits: usize,
+        metric: Dist,
+        nlist: Option<usize>,
+        k_means_params: Option<KMeansTrainingParams>,
+        seed: usize,
+        verbosity: Verbosity,
+        store: Option<(&Path, StoreEncoding)>,
+    ) -> Result<Self, AnnSearchErrors> {
         let log = BuildLog::new("IVF-Binary index", verbosity);
         if !n_bits.is_multiple_of(8) {
             return Err(AnnSearchErrors::NBitsMustBe8Multiple { n_bits });
@@ -330,31 +252,16 @@ where
 
         let nlist = nlist.unwrap_or((n as f32).sqrt() as usize).max(1);
 
-        // 1. subsample for training if needed
-        let n_train = (256 * nlist).min(250_000).min(n).max(1);
-        let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
-
-        // 2. train float centroids
-        let start = Instant::now();
-        let centroids_float = train_centroids(
-            &training_data,
+        let (centroids_float, _) = train_ivf_centroids(
+            &vectors_flat,
             dim,
-            n_train,
+            n,
             nlist,
             &metric,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        drop(training_data);
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
 
         let centroids_norm = if metric == Dist::Cosine {
             centroids_float
@@ -365,7 +272,7 @@ where
             Vec::new()
         };
 
-        // 3. assign all vectors to centroids in float space
+        // assign all vectors to centroids in float space
         let data_norms: Vec<T> = if metric == Dist::Cosine {
             vectors_flat
                 .par_chunks_exact(dim)
@@ -386,48 +293,38 @@ where
             &metric,
         );
 
-        // 4. build CSR layout
+        // build CSR layout
         let (all_indices, offsets) = build_csr_layout(assignments, n, nlist);
 
-        // 5. initialise binariser and encode all vectors
+        // initialise binariser and encode all vectors
         let init = parse_binarisation_init(binarisation_init).unwrap_or_else(|| {
             println!("[WARNING] Unknown binarisation string provided. Using the default");
             BinarisationInit::default()
         });
 
-        let binariser = match init {
-            BinarisationInit::PcaHashing => {
-                Binariser::new_pca_hashing(&vectors_flat, n, dim, n_bits, seed)?
-            }
-            BinarisationInit::RandomProjections => {
-                Binariser::new_simhash(&vectors_flat, n, dim, n_bits, seed)?
-            }
-            BinarisationInit::SignBased => Binariser::new_sign_based(dim),
-        };
+        let binariser = Binariser::from_init(&init, &vectors_flat, n, dim, n_bits, seed)?;
 
-        // Ask the binariser, do not derive from `n_bits`: sign-based ignores
-        // that argument and emits `dim` bits
+        // Not `n_bits / 8`: sign-based ignores `n_bits` and emits `dim` bits
         let n_bytes = binariser.n_bytes();
 
         let mut vectors_flat_binarised = vec![0u8; n * n_bytes];
         binariser.encode_all(&vectors_flat, n, &mut vectors_flat_binarised)?;
 
-        // Save vector store
-
-        // Cosine already computed exactly these for the assignment step; the
-        // other metrics filled `data_norms` with ones and need the real thing.
-        let norms: Vec<T> = if metric == Dist::Cosine {
-            data_norms
-        } else {
-            vectors_flat
-                .par_chunks_exact(dim)
-                .map(T::calculate_l2_norm)
-                .collect()
-        };
-
-        let vector_store =
-            VectorStore::create(&save_path, &vectors_flat, &norms, n, dim, store_encoding)?;
-        let store_fingerprint = Some(vector_store.fingerprint());
+        let vector_store = store
+            .map(|(path, encoding)| {
+                // Only cosine has the real norms at this point
+                let norms: Vec<T> = if metric == Dist::Cosine {
+                    data_norms
+                } else {
+                    vectors_flat
+                        .par_chunks_exact(dim)
+                        .map(T::calculate_l2_norm)
+                        .collect()
+                };
+                VectorStore::create(path, &vectors_flat, &norms, n, dim, encoding)
+            })
+            .transpose()?;
+        let store_fingerprint = vector_store.as_ref().map(VectorStore::fingerprint);
 
         let mut idx = Self {
             vectors_flat_binarised,
@@ -442,14 +339,13 @@ where
             all_indices,
             offsets,
             nlist,
-            vector_store: Some(vector_store),
+            vector_store,
             store_fingerprint,
             original_ids: Vec::new(),
             old_to_new: Vec::new(),
         };
 
-        let new_to_old = idx.optimise_memory_layout();
-        idx.original_ids = new_to_old;
+        idx.original_ids = idx.optimise_memory_layout();
 
         log.finish();
 
@@ -486,9 +382,7 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<u32>), AnnSearchErrors> {
-        let nprobe = nprobe
-            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
-            .min(self.nlist);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k = k.min(self.n);
 
         let query_norm = if matches!(self.metric, Dist::Cosine) {
@@ -499,51 +393,26 @@ where
 
         let query_binary = self.binariser.encode(query_vec)?;
 
-        // 1. Find nprobe nearest centroids using float distance, expanding to
+        // Find nprobe nearest centroids using float distance, expanding to
         //    cover >= k reachable vectors so the query never short-returns.
         let mut cluster_dists = self.get_centroids_dist(query_vec, query_norm, nprobe);
         let probed = select_probed_clusters(&mut cluster_dists, &self.offsets, nprobe, k);
 
-        // 2. Search clusters using Hamming distance
-        let mut heap: BinaryHeap<(u32, usize)> = BinaryHeap::with_capacity(k + 1);
-        let mut block = [0u32; HAMMING_BLOCK];
+        // Search clusters using Hamming distance
+        let hits = hamming_top_k(
+            &query_binary,
+            &self.vectors_flat_binarised,
+            self.n_bytes,
+            probed
+                .into_iter()
+                .map(|c| self.offsets[c] as usize..self.offsets[c + 1] as usize),
+            k,
+        );
 
-        for cluster_idx in probed {
-            let start = self.offsets[cluster_idx] as usize;
-            let end = self.offsets[cluster_idx + 1] as usize;
-
-            let mut vec_idx = start;
-            while vec_idx < end {
-                let take = HAMMING_BLOCK.min(end - vec_idx);
-                let codes = &self.vectors_flat_binarised
-                    [vec_idx * self.n_bytes..(vec_idx + take) * self.n_bytes];
-                let block_min =
-                    hamming_block(&query_binary, codes, self.n_bytes, &mut block[..take]);
-
-                if heap.len() < k || block_min < heap.peek().unwrap().0 {
-                    for (j, &dist) in block[..take].iter().enumerate() {
-                        if heap.len() < k {
-                            heap.push((dist, vec_idx + j));
-                        } else if dist < heap.peek().unwrap().0 {
-                            heap.pop();
-                            heap.push((dist, vec_idx + j));
-                        }
-                    }
-                }
-
-                vec_idx += take;
-            }
-        }
-
-        let mut results: Vec<_> = heap.into_iter().collect();
-        results.sort_unstable_by_key(|&(dist, _)| dist);
-
-        let (distances, indices): (Vec<_>, Vec<_>) = results
+        Ok(hits
             .into_iter()
-            .map(|(d, i)| (d, self.original_ids[i] as usize))
-            .unzip();
-
-        Ok((indices, distances))
+            .map(|(dist, slot)| (self.original_ids[slot] as usize, dist))
+            .unzip())
     }
 
     /// Query using row reference
@@ -566,14 +435,7 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<u32>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, nprobe);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, nprobe)
+        self.query(&row_to_cow(query_row), k, nprobe)
     }
 
     /// Query function for asymmetric querying
@@ -611,42 +473,16 @@ where
 
         let (candidates, _) = self.query(query_vec, k * rerank_factor, nprobe)?;
 
-        // One pass over the query, not one per candidate
-        let query_sum = query_vec.iter().fold(T::zero(), |acc, &x| acc + x);
-
         // `query` hands back original ids; the codes are stored in cell order,
         // so the physical slot has to come back through `old_to_new`
-        let mut scored: Vec<(usize, T)> = candidates
-            .iter()
-            .map(|&idx| {
-                let start_i = self.old_to_new[idx] as usize * self.n_bytes;
-                let vec_i = unsafe {
-                    self.vectors_flat_binarised
-                        .get_unchecked(start_i..start_i + self.n_bytes)
-                };
-
-                (
-                    idx,
-                    asymmetric_binary_dot_presummed(query_vec, query_sum, vec_i, self.dim),
-                )
-            })
-            .collect();
-
-        // `asymmetric_binary_dot` is a similarity, not a distance: the query's
-        // own code maximises it. Descending, or the funnel keeps the k
-        // *least* similar candidates
-        scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-        scored.truncate(k);
-
-        let mut indices: Vec<usize> = Vec::with_capacity(k);
-        let mut dists: Vec<T> = Vec::with_capacity(k);
-
-        for (idx, dist) in scored {
-            indices.push(idx);
-            dists.push(dist);
-        }
-
-        Ok((indices, dists))
+        Ok(rerank_asymmetric(
+            query_vec,
+            &candidates,
+            |idx| self.old_to_new[idx] as usize,
+            &self.vectors_flat_binarised,
+            self.n_bytes,
+            k,
+        ))
     }
 
     /// Query using row reference (asymmetric)
@@ -670,14 +506,7 @@ where
         nprobe: Option<usize>,
         rerank_factor: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query_asymmetric(slice, k, nprobe, rerank_factor);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query_asymmetric(&query_vec, k, nprobe, rerank_factor)
+        self.query_asymmetric(&row_to_cow(query_row), k, nprobe, rerank_factor)
     }
 
     /// Query with reranking using exact distances
@@ -725,40 +554,7 @@ where
             idx
         };
 
-        let query_norm = match self.metric {
-            Dist::Cosine => T::calculate_l2_norm(query_vec),
-            Dist::SquaredEuclidean => T::one(),
-            Dist::Manhattan => unreachable!(),
-        };
-
-        let mut scored: Vec<_> = candidates
-            .iter()
-            .map(|&idx| {
-                let dist = match self.metric {
-                    Dist::Cosine => {
-                        vector_store.cosine_distance_to_query(idx, query_vec, query_norm)
-                    }
-                    Dist::SquaredEuclidean => {
-                        vector_store.euclidean_distance_to_query(idx, query_vec)
-                    }
-                    Dist::Manhattan => unreachable!(),
-                };
-                (dist, idx)
-            })
-            .collect();
-
-        scored.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        scored.truncate(k);
-
-        let mut indices: Vec<usize> = Vec::with_capacity(k);
-        let mut dists: Vec<T> = Vec::with_capacity(k);
-
-        for (dist, idx) in scored {
-            indices.push(idx);
-            dists.push(dist);
-        }
-
-        Ok((indices, dists))
+        Ok(vector_store.rerank(self.metric, query_vec, candidates, k))
     }
 
     /// Query with reranking for row references
@@ -781,14 +577,7 @@ where
         nprobe: Option<usize>,
         rerank_factor: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query_reranking(slice, k, nprobe, rerank_factor);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query_reranking(&query_vec, k, nprobe, rerank_factor)
+        self.query_reranking(&row_to_cow(query_row), k, nprobe, rerank_factor)
     }
 
     /// Generate kNN graph from vectors stored in the index
@@ -817,111 +606,42 @@ where
     ) -> KnnOptionResult<T> {
         let progress = QueryProgress::new("IVF-Binary index", self.n, true, verbosity);
 
-        if let Some(vector_store) = &self.vector_store {
-            let unordered_results: Vec<(usize, Vec<usize>, Vec<T>)> = (0..self.n)
+        let results: Vec<(Vec<usize>, Vec<T>)> = if let Some(vector_store) = &self.vector_store {
+            (0..self.n)
                 .into_par_iter()
                 .map(|i| {
-                    let orig_id = self.original_ids[i] as usize;
-                    let vec = vector_store.row(orig_id);
-
+                    let vec = vector_store.row(self.original_ids[i] as usize);
                     progress.tick();
-
-                    let (indices, dists) = self.query_reranking(&vec, k, nprobe, rerank_factor)?;
-                    Ok((orig_id, indices, dists))
+                    self.query_reranking(&vec, k, nprobe, rerank_factor)
                 })
-                .collect::<Result<Vec<_>, AnnSearchErrors>>()?;
-            progress.finish();
-
-            let mut final_indices = vec![Vec::new(); self.n];
-            let mut final_dists = if return_dist {
-                Some(vec![Vec::new(); self.n])
-            } else {
-                None
-            };
-
-            for (orig_id, indices, dists) in unordered_results {
-                final_indices[orig_id] = indices;
-                if let Some(ref mut fd) = final_dists {
-                    fd[orig_id] = dists;
-                }
-            }
-
-            fix_neg_dist(&mut final_dists);
-            Ok((final_indices, final_dists))
+                .collect::<Result<_, AnnSearchErrors>>()?
         } else {
-            let unordered_results: Vec<(usize, Vec<usize>, Vec<u32>)> = (0..self.n)
+            let k = k.min(self.n);
+            (0..self.n)
                 .into_par_iter()
                 .map(|i| {
-                    let orig_id = self.original_ids[i] as usize;
-                    let start = i * self.n_bytes;
-                    let query_binary = &self.vectors_flat_binarised[start..start + self.n_bytes];
-                    let k = k.min(self.n);
-
                     progress.tick();
-
-                    let mut heap: BinaryHeap<(u32, usize)> = BinaryHeap::with_capacity(k + 1);
-                    let mut block = [0u32; HAMMING_BLOCK];
-
-                    for cluster_idx in 0..self.nlist {
-                        let start_idx = self.offsets[cluster_idx] as usize;
-                        let end_idx = self.offsets[cluster_idx + 1] as usize;
-
-                        let mut vec_idx = start_idx;
-                        while vec_idx < end_idx {
-                            let take = HAMMING_BLOCK.min(end_idx - vec_idx);
-                            let codes = &self.vectors_flat_binarised
-                                [vec_idx * self.n_bytes..(vec_idx + take) * self.n_bytes];
-                            let block_min = hamming_block(
-                                query_binary,
-                                codes,
-                                self.n_bytes,
-                                &mut block[..take],
-                            );
-
-                            if heap.len() < k || block_min < heap.peek().unwrap().0 {
-                                for (j, &dist) in block[..take].iter().enumerate() {
-                                    if heap.len() < k {
-                                        heap.push((dist, vec_idx + j));
-                                    } else if dist < heap.peek().unwrap().0 {
-                                        heap.pop();
-                                        heap.push((dist, vec_idx + j));
-                                    }
-                                }
-                            }
-
-                            vec_idx += take;
-                        }
-                    }
-
-                    let mut results: Vec<_> = heap.into_iter().collect();
-                    progress.finish();
-                    results.sort_unstable_by_key(|&(dist, _)| dist);
-
-                    let (distances, indices): (Vec<_>, Vec<_>) = results
-                        .into_iter()
-                        .map(|(d, i)| (d, self.original_ids[i] as usize))
-                        .unzip();
-
-                    (orig_id, indices, distances)
+                    // Cells are contiguous, so scanning all of them is one run
+                    hamming_top_k(
+                        &self.vectors_flat_binarised[i * self.n_bytes..(i + 1) * self.n_bytes],
+                        &self.vectors_flat_binarised,
+                        self.n_bytes,
+                        std::iter::once(0..self.n),
+                        k,
+                    )
+                    .into_iter()
+                    .map(|(dist, slot)| {
+                        let id = self.original_ids[slot] as usize;
+                        (id, T::from_u32(dist).unwrap())
+                    })
+                    .unzip()
                 })
-                .collect();
+                .collect()
+        };
+        progress.finish();
 
-            let mut final_indices = vec![Vec::new(); self.n];
-            let mut final_dists = if return_dist {
-                Some(vec![Vec::new(); self.n])
-            } else {
-                None
-            };
-
-            for (orig_id, indices, dists) in unordered_results {
-                final_indices[orig_id] = indices.clone();
-                if let Some(ref mut fd) = final_dists {
-                    fd[orig_id] = dists.into_iter().map(|d| T::from_u32(d).unwrap()).collect();
-                }
-            }
-
-            Ok((final_indices, final_dists))
-        }
+        let results = rows_to_input_order(results, &self.original_ids);
+        Ok(pack_knn_results(results, return_dist))
     }
 
     /// Returns the size of the index in bytes
@@ -986,10 +706,6 @@ where
     }
 }
 
-///////////
-// Tests //
-///////////
-
 /////////////
 // IndexIo //
 /////////////
@@ -1023,48 +739,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{
+        brute_force, create_signed_test_data, create_test_data, get_default_k_means,
+    };
     use faer::Mat;
-    use num_traits::{Float, FromPrimitive};
+
     use tempfile::TempDir;
-
-    fn create_test_data<T: Float + FromPrimitive + ComplexField>(n: usize, dim: usize) -> Mat<T> {
-        let mut data = Mat::zeros(n, dim);
-        for i in 0..n {
-            for j in 0..dim {
-                data[(i, j)] = T::from_f64((i * dim + j) as f64 * 0.1).unwrap();
-            }
-        }
-        data
-    }
-
-    /// Deterministic data with both signs present
-    ///
-    /// `create_test_data` ramps upwards from zero, so every sign-based code
-    /// comes out as all ones, every Hamming distance is 0 and any assertion on
-    /// neighbour identity is vacuous. Anything testing the sign path needs
-    /// this instead.
-    ///
-    /// ### Params
-    ///
-    /// * `n` - Rows
-    /// * `dim` - Columns
-    /// * `seed` - Seed for reproducibility
-    ///
-    /// ### Returns
-    ///
-    /// An `n` x `dim` matrix of uniform values in `[-1, 1)`.
-    fn create_signed_test_data(n: usize, dim: usize, seed: u64) -> Mat<f32> {
-        use rand::rngs::StdRng;
-        use rand::{Rng, SeedableRng};
-
-        let mut rng = StdRng::seed_from_u64(seed);
-
-        Mat::from_fn(n, dim, |_, _| rng.random::<f32>() * 2.0 - 1.0)
-    }
-
-    fn get_default_k_means() -> Option<KMeansTrainingParams> {
-        Some(KMeansTrainingParams::new(10, None, None))
-    }
 
     /// Sign-based binarisation ignores `n_bits` and emits `dim` bits, so the
     /// code stride must come from the binariser. Taking it from `n_bits`
@@ -1162,7 +842,7 @@ mod tests {
             let (mut hits, mut total) = (0usize, 0usize);
             for row in (0..n).step_by(53) {
                 let query: Vec<f32> = data.row(row).iter().cloned().collect();
-                let truth = brute_force(&data, &query, k);
+                let truth = brute_force(&data, &query, k, Dist::SquaredEuclidean);
                 let (got, _) = index
                     .query_reranking(&query, k, Some(nprobe), Some(10))
                     .unwrap();
@@ -1179,35 +859,6 @@ mod tests {
             wide >= narrow - 0.02,
             "recall fell from {narrow:.3} at nprobe 4 to {wide:.3} at nprobe 16"
         );
-    }
-
-    /// Brute-force top-k by squared Euclidean distance
-    ///
-    /// Ground truth for the recall assertions below.
-    ///
-    /// ### Params
-    ///
-    /// * `data` - Index matrix
-    /// * `query` - Query vector
-    /// * `k` - Number of neighbours
-    ///
-    /// ### Returns
-    ///
-    /// The `k` nearest row indices, nearest first.
-    fn brute_force(data: &Mat<f32>, query: &[f32], k: usize) -> Vec<usize> {
-        let mut scored: Vec<(usize, f32)> = (0..data.nrows())
-            .map(|i| {
-                let d: f32 = (0..data.ncols())
-                    .map(|j| (data[(i, j)] - query[j]).powi(2))
-                    .sum();
-                (i, d)
-            })
-            .collect();
-
-        scored.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-        scored.truncate(k);
-
-        scored.into_iter().map(|(i, _)| i).collect()
     }
 
     /// Gaussian blobs whose centres sit far from the origin
@@ -1289,7 +940,7 @@ mod tests {
 
         for row in (0..n).step_by(53) {
             let query: Vec<f32> = data.row(row).iter().cloned().collect();
-            let truth = brute_force(&data, &query, k);
+            let truth = brute_force(&data, &query, k, Dist::SquaredEuclidean);
 
             // rerank_factor 10, not 25: at 25 the Hamming stage already returns
             // an eighth of the corpus and pool geometry alone forces 1.0, so
@@ -1342,7 +993,7 @@ mod tests {
 
         for row in (0..n).step_by(37) {
             let query: Vec<f32> = data.row(row).iter().cloned().collect();
-            let truth = brute_force(&data, &query, k);
+            let truth = brute_force(&data, &query, k, Dist::SquaredEuclidean);
 
             // Exactly what the exact stage used to be handed
             let (asym, _) = index

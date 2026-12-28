@@ -3,12 +3,12 @@
 
 use faer::RowRef;
 use rayon::prelude::*;
-use std::collections::BinaryHeap;
 
-use crate::prelude::*;
 use crate::hnsw_quantised::codec::GraphCodec;
+use crate::prelude::*;
 use crate::sq8u_codec::*;
 use crate::uniform_quant::*;
+use crate::utils::{row_to_cow, top_k_heap};
 use ann_search_core::utils::pack_knn_results;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 
@@ -138,30 +138,18 @@ where
     ///
     /// ### Params
     ///
-    /// * `encoded` - The prepared query
     /// * `k` - Number of nearest neighbours to return
+    /// * `score` - Score of a stored vector, before the codec's `finalise`
     ///
     /// ### Returns
     ///
     /// A tuple of `(indices, distances)`, nearest first
-    fn scan(&self, encoded: &Sq8uQuery<T>, k: usize) -> (Vec<usize>, Vec<T>) {
-        let k = k.min(self.n);
-        let mut heap: BinaryHeap<(OrderedFloat<T>, usize)> = BinaryHeap::with_capacity(k + 1);
-
-        for idx in 0..self.n {
-            let score = self.codec.score(encoded, idx);
-            if heap.len() < k {
-                heap.push((OrderedFloat(score), idx));
-            } else if score < heap.peek().unwrap().0 .0 {
-                heap.pop();
-                heap.push((OrderedFloat(score), idx));
-            }
-        }
-
-        let mut out: Vec<(OrderedFloat<T>, usize)> = heap.into_vec();
+    #[inline]
+    fn scan(&self, k: usize, score: impl Fn(usize) -> T) -> (Vec<usize>, Vec<T>) {
+        let mut out = top_k_heap(0..self.n, k.min(self.n), score).into_vec();
         out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         out.into_iter()
-            .map(|(OrderedFloat(s), i)| (i, self.codec.finalise(s)))
+            .map(|(s, i)| (i, self.codec.finalise(s.0)))
             .unzip()
     }
 
@@ -187,7 +175,7 @@ where
         k: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
         let encoded = self.codec.encode_query(query_vec)?;
-        Ok(self.scan(&encoded, k))
+        Ok(self.scan(k, |idx| self.codec.score(&encoded, idx)))
     }
 
     /// Query function for row references
@@ -210,14 +198,7 @@ where
         query_row: RowRef<T>,
         k: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k)
+        self.query(&row_to_cow(query_row), k)
     }
 
     /// Generate the kNN graph over the stored vectors
@@ -242,30 +223,12 @@ where
         verbosity: Verbosity,
     ) -> (Vec<Vec<usize>>, Option<Vec<Vec<T>>>) {
         let progress = QueryProgress::new("Exhaustive-SQ8 index", self.n, true, verbosity);
-        let k = k.min(self.n);
 
         let results: Vec<(Vec<usize>, Vec<T>)> = (0..self.n)
             .into_par_iter()
             .map(|i| {
                 progress.tick();
-
-                let mut heap: BinaryHeap<(OrderedFloat<T>, usize)> =
-                    BinaryHeap::with_capacity(k + 1);
-                for idx in 0..self.n {
-                    let score = self.codec.score_sym(i, idx);
-                    if heap.len() < k {
-                        heap.push((OrderedFloat(score), idx));
-                    } else if score < heap.peek().unwrap().0 .0 {
-                        heap.pop();
-                        heap.push((OrderedFloat(score), idx));
-                    }
-                }
-
-                let mut out: Vec<(OrderedFloat<T>, usize)> = heap.into_vec();
-                out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-                out.into_iter()
-                    .map(|(OrderedFloat(s), idx)| (idx, self.codec.finalise(s)))
-                    .unzip()
+                self.scan(k, |idx| self.codec.score_sym(i, idx))
             })
             .collect();
         progress.finish();

@@ -5,13 +5,13 @@ use bytemuck::Pod;
 use faer::RowRef;
 use faer_traits::ComplexField;
 use rayon::prelude::*;
-use std::collections::BinaryHeap;
 use std::path::Path;
 
 use crate::binary::binariser::*;
 use crate::binary::dist_binary::*;
 use crate::binary::vec_store::*;
 use crate::prelude::*;
+use crate::utils::row_to_cow;
 use ann_search_core::utils::pack_knn_results;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 
@@ -115,51 +115,15 @@ where
         seed: usize,
         verbosity: Verbosity,
     ) -> Result<Self, AnnSearchErrors> {
-        let log = BuildLog::new("Exhaustive-Binary index", verbosity);
-        if !n_bits.is_multiple_of(8) {
-            return Err(AnnSearchErrors::NBitsMustBe8Multiple { n_bits });
-        }
-        if metric == Dist::Manhattan {
-            return Err(AnnSearchErrors::DistanceNotSupported(metric));
-        }
-
-        let init = parse_binarisation_init(binarisation_init).unwrap_or_else(|| {
-            println!("[WARNING] Unknown binarisation string provided. Using the default");
-            BinarisationInit::default()
-        });
-
-        let (vectors_flat, n, dim) = data.into_row_major();
-
-        let binariser = match init {
-            BinarisationInit::PcaHashing => {
-                Binariser::new_pca_hashing(&vectors_flat, n, dim, n_bits, seed)?
-            }
-            BinarisationInit::RandomProjections => {
-                Binariser::new_simhash(&vectors_flat, n, dim, n_bits, seed)?
-            }
-            BinarisationInit::SignBased => Binariser::new_sign_based(dim),
-        };
-
-        // Ask the binariser, do not derive from `n_bits`: sign-based ignores
-        // that argument and emits `dim` bits
-        let n_bytes = binariser.n_bytes();
-
-        let mut vectors_flat_binarised = vec![0u8; n * n_bytes];
-        binariser.encode_all(&vectors_flat, n, &mut vectors_flat_binarised)?;
-
-        log.finish();
-
-        Ok(Self {
-            vectors_flat_binarised,
-            n_bytes,
-            n,
-            dim,
-            binariser,
-            binarisation_type: init,
-            vector_store: None,
-            store_fingerprint: None,
+        Self::build_inner(
+            data,
+            binarisation_init,
+            n_bits,
             metric,
-        })
+            seed,
+            verbosity,
+            None,
+        )
     }
 
     /// Generate a new exhaustive binary index with vector store for reranking
@@ -193,6 +157,36 @@ where
         save_path: impl AsRef<Path>,
         store_encoding: StoreEncoding,
     ) -> Result<Self, AnnSearchErrors> {
+        Self::build_inner(
+            data,
+            binarisation_init,
+            n_bits,
+            metric,
+            seed,
+            verbosity,
+            Some((save_path.as_ref(), store_encoding)),
+        )
+    }
+
+    /// Shared build path.
+    ///
+    /// ### Params
+    ///
+    /// * `store` - Where and how to write the vector store, if one is wanted.
+    ///   The rest as in [`Self::new`].
+    ///
+    /// ### Returns
+    ///
+    /// Initialised index
+    fn build_inner(
+        data: impl AnnMatrix<T>,
+        binarisation_init: &str,
+        n_bits: usize,
+        metric: Dist,
+        seed: usize,
+        verbosity: Verbosity,
+        store: Option<(&Path, StoreEncoding)>,
+    ) -> Result<Self, AnnSearchErrors> {
         let log = BuildLog::new("Exhaustive-Binary index", verbosity);
         if !n_bits.is_multiple_of(8) {
             return Err(AnnSearchErrors::NBitsMustBe8Multiple { n_bits });
@@ -201,37 +195,31 @@ where
             return Err(AnnSearchErrors::DistanceNotSupported(metric));
         }
 
-        let init = parse_binarisation_init(binarisation_init).unwrap_or_default();
+        let init = parse_binarisation_init(binarisation_init).unwrap_or_else(|| {
+            println!("[WARNING] Unknown binarisation string provided. Using the default");
+            BinarisationInit::default()
+        });
 
         let (vectors_flat, n, dim) = data.into_row_major();
 
-        let binariser = match init {
-            BinarisationInit::PcaHashing => {
-                Binariser::new_pca_hashing(&vectors_flat, n, dim, n_bits, seed)?
-            }
-            BinarisationInit::RandomProjections => {
-                Binariser::new_simhash(&vectors_flat, n, dim, n_bits, seed)?
-            }
-            BinarisationInit::SignBased => Binariser::new_sign_based(dim),
-        };
+        let binariser = Binariser::from_init(&init, &vectors_flat, n, dim, n_bits, seed)?;
 
-        // Ask the binariser, do not derive from `n_bits`: sign-based ignores
-        // that argument and emits `dim` bits
+        // Not `n_bits / 8`: sign-based ignores `n_bits` and emits `dim` bits
         let n_bytes = binariser.n_bytes();
 
         let mut vectors_flat_binarised = vec![0u8; n * n_bytes];
         binariser.encode_all(&vectors_flat, n, &mut vectors_flat_binarised)?;
 
-        // Save vector store
-
-        let norms: Vec<T> = vectors_flat
-            .par_chunks_exact(dim)
-            .map(T::calculate_l2_norm)
-            .collect();
-
-        let vector_store =
-            VectorStore::create(&save_path, &vectors_flat, &norms, n, dim, store_encoding)?;
-        let store_fingerprint = Some(vector_store.fingerprint());
+        let vector_store = store
+            .map(|(path, encoding)| {
+                let norms: Vec<T> = vectors_flat
+                    .par_chunks_exact(dim)
+                    .map(T::calculate_l2_norm)
+                    .collect();
+                VectorStore::create(path, &vectors_flat, &norms, n, dim, encoding)
+            })
+            .transpose()?;
+        let store_fingerprint = vector_store.as_ref().map(VectorStore::fingerprint);
 
         log.finish();
 
@@ -242,7 +230,7 @@ where
             dim,
             binariser,
             binarisation_type: init,
-            vector_store: Some(vector_store),
+            vector_store,
             store_fingerprint,
             metric,
         })
@@ -275,38 +263,31 @@ where
         self.check_dim(query_vec.len())?;
 
         let query_binary = self.binariser.encode(query_vec)?;
-        let k = k.min(self.n);
+        Ok(self
+            .scan(&query_binary, k)
+            .into_iter()
+            .map(|(d, i)| (i, d))
+            .unzip())
+    }
 
-        let mut heap: BinaryHeap<(u32, usize)> = BinaryHeap::with_capacity(k + 1);
-        let mut block = [0u32; HAMMING_BLOCK];
-
-        let mut idx = 0;
-        while idx < self.n {
-            let take = HAMMING_BLOCK.min(self.n - idx);
-            let codes =
-                &self.vectors_flat_binarised[idx * self.n_bytes..(idx + take) * self.n_bytes];
-            let block_min = hamming_block(&query_binary, codes, self.n_bytes, &mut block[..take]);
-
-            if heap.len() < k || block_min < heap.peek().unwrap().0 {
-                for (j, &dist) in block[..take].iter().enumerate() {
-                    if heap.len() < k {
-                        heap.push((dist, idx + j));
-                    } else if dist < heap.peek().unwrap().0 {
-                        heap.pop();
-                        heap.push((dist, idx + j));
-                    }
-                }
-            }
-
-            idx += take;
-        }
-
-        let mut results: Vec<_> = heap.into_iter().collect();
-        results.sort_unstable_by_key(|&(dist, _)| dist);
-
-        let (distances, indices): (Vec<_>, Vec<_>) = results.into_iter().unzip();
-
-        Ok((indices, distances))
+    /// Hamming scan over all codes
+    ///
+    /// ### Params
+    ///
+    /// * `query_binary` - Binarised query
+    /// * `k` - Number of nearest neighbours to return
+    ///
+    /// ### Returns
+    ///
+    /// `(distance, index)` pairs, nearest first
+    fn scan(&self, query_binary: &[u8], k: usize) -> Vec<(u32, usize)> {
+        hamming_top_k(
+            query_binary,
+            &self.vectors_flat_binarised,
+            self.n_bytes,
+            std::iter::once(0..self.n),
+            k.min(self.n),
+        )
     }
 
     /// Query function for asymmetric querying
@@ -343,38 +324,14 @@ where
 
         let (candidates, _) = self.query(query_vec, k * rerank_factor)?;
 
-        // One pass over the query, not one per candidate
-        let query_sum = query_vec.iter().fold(T::zero(), |acc, &x| acc + x);
-
-        let mut scored: Vec<(usize, T)> = candidates
-            .iter()
-            .map(|&idx| {
-                let start_i = idx * self.n_bytes;
-                let vec_i = unsafe {
-                    self.vectors_flat_binarised
-                        .get_unchecked(start_i..start_i + self.n_bytes)
-                };
-
-                let dist_i = asymmetric_binary_dot_presummed(query_vec, query_sum, vec_i, self.dim);
-                (idx, dist_i)
-            })
-            .collect();
-
-        // `asymmetric_binary_dot` is a similarity, not a distance: the query's
-        // own code maximises it. Descending, or the funnel keeps the k
-        // *least* similar candidates
-        scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-        scored.truncate(k);
-
-        let mut indices: Vec<usize> = Vec::with_capacity(k);
-        let mut dists: Vec<T> = Vec::with_capacity(k);
-
-        for (idx, dist) in scored {
-            indices.push(idx);
-            dists.push(dist);
-        }
-
-        Ok((indices, dists))
+        Ok(rerank_asymmetric(
+            query_vec,
+            &candidates,
+            |idx| idx,
+            &self.vectors_flat_binarised,
+            self.n_bytes,
+            k,
+        ))
     }
 
     /// Query function for row references
@@ -396,14 +353,7 @@ where
         query_row: RowRef<T>,
         k: usize,
     ) -> Result<(Vec<usize>, Vec<u32>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k)
+        self.query(&row_to_cow(query_row), k)
     }
 
     /// Query function for row references (asymmetric)
@@ -425,14 +375,7 @@ where
         k: usize,
         rerank_factor: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query_asymmetric(slice, k, rerank_factor);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query_asymmetric(&query_vec, k, rerank_factor)
+        self.query_asymmetric(&row_to_cow(query_row), k, rerank_factor)
     }
 
     /// Query with reranking using exact distances
@@ -478,40 +421,7 @@ where
             idx
         };
 
-        // Both constructors reject Manhattan, so the metric is either Cosine or
-        // squared Euclidean by construction
-        let cosine = self.metric == Dist::Cosine;
-
-        let query_norm = if cosine {
-            T::calculate_l2_norm(query_vec)
-        } else {
-            T::one()
-        };
-
-        let mut scored: Vec<_> = candidates
-            .iter()
-            .map(|&idx| {
-                let dist = if cosine {
-                    vector_store.cosine_distance_to_query(idx, query_vec, query_norm)
-                } else {
-                    vector_store.euclidean_distance_to_query(idx, query_vec)
-                };
-                (idx, dist)
-            })
-            .collect();
-
-        scored.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-        scored.truncate(k);
-
-        let mut indices: Vec<usize> = Vec::with_capacity(k);
-        let mut dists: Vec<T> = Vec::with_capacity(k);
-
-        for (idx, dist) in scored {
-            indices.push(idx);
-            dists.push(dist);
-        }
-
-        Ok((indices, dists))
+        Ok(vector_store.rerank(self.metric, query_vec, candidates, k))
     }
 
     /// Query with reranking for row references
@@ -533,14 +443,7 @@ where
         k: usize,
         rerank_factor: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query_reranking(slice, k, rerank_factor);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query_reranking(&query_vec, k, rerank_factor)
+        self.query_reranking(&row_to_cow(query_row), k, rerank_factor)
     }
 
     /// Generate kNN graph from vectors stored in the index
@@ -568,79 +471,29 @@ where
     ) -> KnnOptionResult<T> {
         let progress = QueryProgress::new("Exhaustive-Binary index", self.n, true, verbosity);
 
-        if let Some(vector_store) = &self.vector_store {
-            let results: Vec<(Vec<usize>, Vec<T>)> = (0..self.n)
+        let results: Vec<(Vec<usize>, Vec<T>)> = if let Some(vector_store) = &self.vector_store {
+            (0..self.n)
                 .into_par_iter()
                 .map(|i| {
-                    let vec = vector_store.row(i);
-
                     progress.tick();
-
-                    self.query_reranking(&vec, k, rerank_factor)
+                    self.query_reranking(&vector_store.row(i), k, rerank_factor)
                 })
-                .collect::<Result<Vec<_>, _>>()?;
-            progress.finish();
-
-            Ok(pack_knn_results(results, return_dist))
+                .collect::<Result<_, AnnSearchErrors>>()?
         } else {
-            // Fallback to binary-only search
-            let results: Vec<(Vec<usize>, Vec<u32>)> = (0..self.n)
-                .into_par_iter()
-                .map(|i| {
-                    let start = i * self.n_bytes;
-                    let query_binary = &self.vectors_flat_binarised[start..start + self.n_bytes];
-
+            self.vectors_flat_binarised
+                .par_chunks_exact(self.n_bytes)
+                .map(|code| {
                     progress.tick();
-
-                    let k = k.min(self.n);
-                    let mut heap: BinaryHeap<(u32, usize)> = BinaryHeap::with_capacity(k + 1);
-                    let mut block = [0u32; HAMMING_BLOCK];
-
-                    let mut idx = 0;
-                    while idx < self.n {
-                        let take = HAMMING_BLOCK.min(self.n - idx);
-                        let codes = &self.vectors_flat_binarised
-                            [idx * self.n_bytes..(idx + take) * self.n_bytes];
-                        let block_min =
-                            hamming_block(query_binary, codes, self.n_bytes, &mut block[..take]);
-
-                        if heap.len() < k || block_min < heap.peek().unwrap().0 {
-                            for (j, &dist) in block[..take].iter().enumerate() {
-                                if heap.len() < k {
-                                    heap.push((dist, idx + j));
-                                } else if dist < heap.peek().unwrap().0 {
-                                    heap.pop();
-                                    heap.push((dist, idx + j));
-                                }
-                            }
-                        }
-
-                        idx += take;
-                    }
-
-                    let mut results: Vec<(u32, usize)> = heap.into_iter().collect();
-                    progress.finish();
-                    results.sort_unstable_by_key(|&(dist, _)| dist);
-
-                    let (distances, indices): (Vec<_>, Vec<_>) = results.into_iter().unzip();
-
-                    (indices, distances)
+                    self.scan(code, k)
+                        .into_iter()
+                        .map(|(dist, idx)| (idx, T::from_u32(dist).unwrap()))
+                        .unzip()
                 })
-                .collect();
+                .collect()
+        };
+        progress.finish();
 
-            if return_dist {
-                let (indices, distances): (Vec<Vec<usize>>, Vec<Vec<u32>>) =
-                    results.into_iter().unzip();
-                let distances_converted: Vec<Vec<T>> = distances
-                    .into_iter()
-                    .map(|v| v.into_iter().map(|d| T::from_u32(d).unwrap()).collect())
-                    .collect();
-                Ok((indices, Some(distances_converted)))
-            } else {
-                let indices: Vec<Vec<usize>> = results.into_iter().map(|(idx, _)| idx).collect();
-                Ok((indices, None))
-            }
-        }
+        Ok(pack_knn_results(results, return_dist))
     }
 
     /// Returns the size of the index in bytes
@@ -663,10 +516,6 @@ where
         matches!(self.binarisation_type, BinarisationInit::SignBased)
     }
 }
-
-///////////
-// Tests //
-///////////
 
 /////////////
 // IndexIo //
@@ -701,43 +550,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use faer::Mat;
-    use num_traits::{Float, FromPrimitive};
+    use crate::test_utils::{brute_force, create_signed_test_data, create_test_data};
+
     use tempfile::TempDir;
-
-    fn create_test_data<T: Float + FromPrimitive + ComplexField>(n: usize, dim: usize) -> Mat<T> {
-        let mut data = Mat::zeros(n, dim);
-        for i in 0..n {
-            for j in 0..dim {
-                data[(i, j)] = T::from_f64((i * dim + j) as f64 * 0.1).unwrap();
-            }
-        }
-        data
-    }
-
-    /// Deterministic data with both signs present
-    ///
-    /// `create_test_data` ramps upwards from zero, so every sign-based code
-    /// comes out as all ones and every Hamming distance is 0. Anything testing
-    /// the sign path needs this instead.
-    ///
-    /// ### Params
-    ///
-    /// * `n` - Rows
-    /// * `dim` - Columns
-    /// * `seed` - Seed for reproducibility
-    ///
-    /// ### Returns
-    ///
-    /// An `n` x `dim` matrix of uniform values in `[-1, 1)`.
-    fn create_signed_test_data(n: usize, dim: usize, seed: u64) -> Mat<f32> {
-        use rand::rngs::StdRng;
-        use rand::{Rng, SeedableRng};
-
-        let mut rng = StdRng::seed_from_u64(seed);
-
-        Mat::from_fn(n, dim, |_, _| rng.random::<f32>() * 2.0 - 1.0)
-    }
 
     /// Sign-based binarisation ignores `n_bits` and emits `dim` bits, so the
     /// code stride must come from the binariser. Taking it from `n_bits`
@@ -809,35 +624,6 @@ mod tests {
         }
     }
 
-    /// Brute-force top-k by squared Euclidean distance
-    ///
-    /// Ground truth for the recall assertions below.
-    ///
-    /// ### Params
-    ///
-    /// * `data` - Index matrix
-    /// * `query` - Query vector
-    /// * `k` - Number of neighbours
-    ///
-    /// ### Returns
-    ///
-    /// The `k` nearest row indices, nearest first.
-    fn brute_force(data: &Mat<f32>, query: &[f32], k: usize) -> Vec<usize> {
-        let mut scored: Vec<(usize, f32)> = (0..data.nrows())
-            .map(|i| {
-                let d: f32 = (0..data.ncols())
-                    .map(|j| (data[(i, j)] - query[j]).powi(2))
-                    .sum();
-                (i, d)
-            })
-            .collect();
-
-        scored.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-        scored.truncate(k);
-
-        scored.into_iter().map(|(i, _)| i).collect()
-    }
-
     /// `query_reranking` used to pass `k` as the *k* argument to
     /// `query_asymmetric`, which truncates to that argument internally. The
     /// exact stage was then handed exactly `k` candidates and could only
@@ -867,7 +653,7 @@ mod tests {
 
         for row in (0..n).step_by(37) {
             let query: Vec<f32> = data.row(row).iter().cloned().collect();
-            let truth = brute_force(&data, &query, k);
+            let truth = brute_force(&data, &query, k, Dist::SquaredEuclidean);
 
             // Exactly what the exact stage used to be handed
             let (asym, _) = index
@@ -924,7 +710,7 @@ mod tests {
 
         for row in (0..n).step_by(53) {
             let query: Vec<f32> = data.row(row).iter().cloned().collect();
-            let truth = brute_force(&data, &query, k);
+            let truth = brute_force(&data, &query, k, Dist::SquaredEuclidean);
 
             let (got, _) = index.query_reranking(&query, k, Some(25)).unwrap();
 
