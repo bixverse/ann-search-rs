@@ -3,7 +3,7 @@
 //! algorithm for fast querying.
 
 use faer::RowRef;
-use rand::{rng, rngs::SmallRng, seq::SliceRandom, Rng, SeedableRng};
+use rand::{rngs::SmallRng, seq::SliceRandom, Rng, SeedableRng};
 use rayon::prelude::*;
 use std::cell::{RefCell, UnsafeCell};
 use std::cmp::{Ordering, Reverse};
@@ -513,7 +513,8 @@ where
     ///   symmetric behaviour.
     /// * `alpha_pass1` - Pruning alpha for pass 1
     /// * `alpha_pass2` - Pruning alpha for pass 2
-    /// * `seed` - Random seed
+    /// * `seed` - Random seed. Threads update the graph concurrently, so a
+    ///   build only repeats exactly on one thread
     /// * `verbosity` - Prints start and end at `Normal`
     ///
     /// ### Returns
@@ -566,11 +567,12 @@ where
             (alpha_pass2, l_build),
         ];
 
+        let mut rng = SmallRng::seed_from_u64(seed as u64 ^ SEED_MIX);
         for (pass, (alpha, l_build)) in passes.into_iter().enumerate() {
             let start = Instant::now();
             // random permutation of nodes for unbiased parallel updates
             let mut permutation: Vec<u32> = (0..n as u32).collect();
-            permutation.shuffle(&mut rng());
+            permutation.shuffle(&mut rng);
 
             permutation.par_iter().for_each(|&p| {
                 let p = p as usize;
@@ -1488,6 +1490,34 @@ mod tests {
         let (i1, _) = idx1.query(&query, 3, None).unwrap();
         let (i2, _) = idx2.query(&query, 3, None).unwrap();
         assert_eq!(i1, i2);
+    }
+
+    #[test]
+    fn test_same_seed_same_graph_on_one_thread() {
+        let mut rng = SmallRng::seed_from_u64(1);
+        let data: Vec<f32> = (0..500 * 8).map(|_| rng.random()).collect();
+        let build = |seed| {
+            VamanaIndex::<f32>::build(
+                (&data[..], 500, 8),
+                Dist::SquaredEuclidean,
+                8,
+                20,
+                None,
+                1.0,
+                1.2,
+                seed,
+                Verbosity::Quiet,
+            )
+            .graph
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            assert_eq!(build(42), build(42));
+            assert_ne!(build(42), build(43));
+        });
     }
 
     #[test]

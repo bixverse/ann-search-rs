@@ -33,7 +33,7 @@ use ann_search_core::utils::gemm::gemm;
 use faer::{Accum, Mat, MatRef, Par, RowRef};
 use fixedbitset::FixedBitSet;
 use num_traits::Float;
-use rand::{prelude::*, rng};
+use rand::prelude::*;
 use rand_distr::StandardNormal;
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -904,6 +904,27 @@ where
         true
     }
 
+    /// Seed for the random sample drawn when no bucket held a candidate.
+    ///
+    /// The projections carry the build seed, so it needs no field of its own.
+    /// The query is mixed in so that queries draw different samples.
+    ///
+    /// ### Params
+    ///
+    /// * `query_vec` - The query vector
+    ///
+    /// ### Returns
+    ///
+    /// The seed
+    fn fallback_seed(&self, query_vec: &[T]) -> u64 {
+        self.random_vecs[..self.dim]
+            .iter()
+            .chain(query_vec)
+            .fold(0, |seed: u64, v| {
+                (seed.rotate_left(5) ^ v.to_f64().unwrap().to_bits()).wrapping_mul(SEED_MIX)
+            })
+    }
+
     /// Shared search over pre-computed projections
     ///
     /// Both the cross-set and the self-query path land here; they differ only
@@ -1008,7 +1029,7 @@ where
 
                 let fallback_triggered = touched.is_empty();
                 if fallback_triggered {
-                    let mut rng = rng();
+                    let mut rng = StdRng::seed_from_u64(self.fallback_seed(query_vec));
                     let sample_size = FALLBACK_SAMPLE.min(self.n);
                     for idx in (0..self.n).choose_multiple(&mut rng, sample_size) {
                         let dist = match self.metric {
@@ -1808,6 +1829,37 @@ mod tests {
         let (indices2, _, _) = index2.query(&query, 3, None, 4).unwrap();
 
         assert_eq!(indices1, indices2);
+    }
+
+    #[test]
+    fn test_fallback_follows_seed() {
+        // more rows than the fallback samples, so the draw decides the result
+        let (n, dim) = (5 * FALLBACK_SAMPLE, 8);
+        let mut rng = StdRng::seed_from_u64(1);
+        let data: Vec<f32> = (0..n * dim).map(|_| rng.random()).collect();
+        let query_all = |seed| {
+            let index = LSHIndex::new(
+                (&data[..], n, dim),
+                Dist::SquaredEuclidean,
+                1,
+                16,
+                None,
+                seed,
+                Verbosity::Quiet,
+            )
+            .unwrap();
+            let mut rng = StdRng::seed_from_u64(2);
+            (0..200)
+                .map(|_| {
+                    let query: Vec<f32> = (0..dim).map(|_| rng.random()).collect();
+                    index.query(&query, 5, None, 0).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let first = query_all(42);
+        assert!(first.iter().any(|(_, _, fallback)| *fallback));
+        assert_eq!(first, query_all(42));
     }
 
     #[test]
