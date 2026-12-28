@@ -939,15 +939,14 @@ pub fn router_entry_points<T: AnnSearchFloat>(
         .collect()
 }
 
-/// Self-query entry points, the scheme `NNDescentGpu::self_query_gpu` uses:
-/// the node itself, then `n_entry - 1` strided picks from its row of
-/// `rows`, topped up with LCG-random nodes.
+/// Self-query entry points: the node itself, then `n_entry - 1` strided picks
+/// from its row of `rows`, topped up with LCG-random nodes.
 ///
 /// ### Params
 ///
-/// * `rows` - Flat `n * row_len` neighbour ids, `0x7FFFFFFF` in empty slots
-///   (the wgpu path passes the NN-Descent kNN graph)
-/// * `row_len` - Ids per row
+/// * `rows` - Flat `n * row_len` neighbours
+/// * `id` - Node id of a neighbour, `0x7FFFFFFF` in empty slots
+/// * `row_len` - Neighbours per row
 /// * `n` - Number of nodes
 /// * `n_entry` - Entry points per node, at least 1
 /// * `seed` - Seed for the top-up
@@ -955,31 +954,34 @@ pub fn router_entry_points<T: AnnSearchFloat>(
 /// ### Returns
 ///
 /// Flat `[n * n_entry]` node ids
-pub fn self_entry_points(
-    rows: &[u32],
+pub fn self_entry_points<R: Sync>(
+    rows: &[R],
+    id: impl Fn(&R) -> u32 + Sync,
     row_len: usize,
     n: usize,
     n_entry: usize,
     seed: usize,
 ) -> Vec<u32> {
-    let mut out = Vec::with_capacity(n * n_entry);
-    for i in 0..n {
-        let valid: Vec<u32> = rows[i * row_len..(i + 1) * row_len]
-            .iter()
-            .copied()
-            .filter(|&p| p != 0x7FFF_FFFF)
-            .collect();
-        let remaining = n_entry - 1;
-        let stride = (valid.len() / remaining.max(1)).max(1);
-        let start = out.len();
-        out.push(i as u32);
-        out.extend((0..remaining).filter_map(|j| valid.get(j * stride).copied()));
-        let mut rng_val = (i as u32) ^ (seed as u32);
-        while out.len() - start < n_entry {
-            rng_val = rng_val.wrapping_mul(1664525).wrapping_add(1013904223);
-            out.push(rng_val % n as u32);
-        }
-    }
+    let mut out = vec![0u32; n * n_entry];
+    out.par_chunks_exact_mut(n_entry)
+        .enumerate()
+        .for_each(|(i, entries)| {
+            let row = &rows[i * row_len..(i + 1) * row_len];
+            let valid = || row.iter().map(&id).filter(|&p| p != 0x7FFF_FFFF);
+            let remaining = n_entry - 1;
+            let stride = (valid().count() / remaining.max(1)).max(1);
+            entries[0] = i as u32;
+            let mut filled = 1;
+            for (slot, p) in entries[1..].iter_mut().zip(valid().step_by(stride)) {
+                *slot = p;
+                filled += 1;
+            }
+            let mut rng_val = (i as u32) ^ (seed as u32);
+            for slot in &mut entries[filled..] {
+                rng_val = rng_val.wrapping_mul(1664525).wrapping_add(1013904223);
+                *slot = rng_val % n as u32;
+            }
+        });
     out
 }
 

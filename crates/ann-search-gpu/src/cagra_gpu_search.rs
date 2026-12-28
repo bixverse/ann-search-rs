@@ -10,6 +10,7 @@ use cubecl::frontend::{Float, Shared};
 use cubecl::prelude::*;
 use cubecl_utils_rs::prelude::*;
 use rand::{rngs::SmallRng, Rng, SeedableRng};
+use std::borrow::Cow;
 use std::sync::Mutex;
 
 use cubecl::MemoryScope;
@@ -17,6 +18,7 @@ use cubecl::MemoryScope;
 use crate::*;
 use crate::prelude::*;
 use ann_search_core::utils::rp_forest::{flatten_router, ForestRouter};
+use ann_search_core::utils::unpack_knn_rows;
 
 ///////////
 // Const //
@@ -1514,16 +1516,7 @@ pub fn cagra_search_batch_gpu<T>(
 where
     T: CubeclFloat + AnnSearchFloat,
 {
-    let limits = GpuLimits::from_client(client);
-    let line = LINE_SIZE;
-    let dim_padded = dim.next_multiple_of(line);
-    let dim_vec = dim_padded / line;
-
-    let (width, iters, n_entry, expand) = query_params.get_vals();
-    let use_plane = plane_search_available(&limits);
-    let routed = routed.filter(|_| use_plane);
-    let n_entry = if routed.is_some() { 1 } else { n_entry };
-
+    let dim_padded = dim.next_multiple_of(LINE_SIZE);
     // Pad queries
     let mut queries_padded = if dim_padded != dim {
         let mut padded = vec![T::zero(); n_queries * dim_padded];
@@ -1539,16 +1532,77 @@ where
     if use_cosine {
         normalise_rows(&mut queries_padded, dim_padded);
     }
-
     let queries_gpu =
         GpuTensor::<T>::from_slice(&queries_padded, vec![n_queries, dim_padded], client)?;
+    cagra_search_resident(
+        queries_gpu,
+        n_queries,
+        dim,
+        vectors_gpu,
+        vectors_half,
+        graph_gpu,
+        n,
+        k_graph,
+        k_out,
+        use_cosine,
+        seed,
+        query_params,
+        entry_points,
+        routed,
+        client,
+    )
+}
+
+/// [`cagra_search_batch_gpu`] over queries already on the device, so that a
+/// self-search can pass the indexed vectors.
+///
+/// ### Params
+///
+/// * `queries_gpu` - Queries `[n_queries, dim_padded]`, unit-normalised under
+///   cosine
+///
+/// The others as in [`cagra_search_batch_gpu`].
+///
+/// ### Returns
+///
+/// `(indices, distances)` per query, sorted by distance ascending
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cagra_search_resident<T>(
+    queries_gpu: GpuTensor<T>,
+    n_queries: usize,
+    dim: usize,
+    vectors_gpu: &GpuTensor<T>,
+    vectors_half: Option<&GpuTensor<half::f16>>,
+    graph_gpu: &GpuTensor<u32>,
+    n: usize,
+    k_graph: usize,
+    k_out: usize,
+    use_cosine: bool,
+    seed: usize,
+    query_params: &CagraGpuSearchParams,
+    entry_points: Option<&[u32]>,
+    routed: Option<(&RouterGpu<T>, u32)>,
+    client: &Client,
+) -> KnnResult<T>
+where
+    T: CubeclFloat + AnnSearchFloat,
+{
+    let limits = GpuLimits::from_client(client);
+    let line = LINE_SIZE;
+    let dim_padded = dim.next_multiple_of(line);
+    let dim_vec = dim_padded / line;
+
+    let (width, iters, n_entry, expand) = query_params.get_vals();
+    let use_plane = plane_search_available(&limits);
+    let routed = routed.filter(|_| use_plane);
+    let n_entry = if routed.is_some() { 1 } else { n_entry };
 
     // Entry points: use provided or fall back to random
-    let entry_flat = match (routed, entry_points) {
-        (Some((_, medoid)), _) => vec![medoid; n_queries],
+    let entry_flat: Cow<[u32]> = match (routed, entry_points) {
+        (Some((_, medoid)), _) => vec![medoid; n_queries].into(),
         (None, Some(pts)) => {
             assert_eq!(pts.len(), n_queries * n_entry);
-            pts.to_vec()
+            pts.into()
         }
         (None, None) => {
             let mut rng = SmallRng::seed_from_u64(seed as u64);
@@ -1690,38 +1744,8 @@ where
     // Download
     let idx_flat = out_idx_gpu.read(client)?;
     let dist_flat = out_dist_gpu.read(client)?;
-    let sentinel_usize = 0x7FFFFFFFusize;
 
-    let indices: Vec<Vec<usize>> = (0..n_queries)
-        .map(|i| {
-            (0..k_out)
-                .map(|j| (idx_flat[i * k_out + j] & 0x7FFFFFFFu32) as usize)
-                .filter(|&pid| pid < n && pid != sentinel_usize)
-                .collect()
-        })
-        .collect();
-
-    // Cosine can round a self-distance to just under zero.
-    let distances: Vec<Vec<T>> = (0..n_queries)
-        .map(|i| {
-            (0..k_out)
-                .filter(|&j| {
-                    let pid = (idx_flat[i * k_out + j] & 0x7FFFFFFFu32) as usize;
-                    pid < n && pid != sentinel_usize
-                })
-                .map(|j| {
-                    let d = dist_flat[i * k_out + j];
-                    if d < T::zero() {
-                        T::zero()
-                    } else {
-                        d
-                    }
-                })
-                .collect()
-        })
-        .collect();
-
-    Ok((indices, distances))
+    Ok(unpack_knn_rows(&idx_flat, &dist_flat, k_out, n))
 }
 
 ///////////

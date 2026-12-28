@@ -53,9 +53,9 @@ use crate::cagra_gpu_search::*;
 use crate::forest_gpu::*;
 use crate::*;
 use crate::prelude::*;
-use ann_search_core::utils::nndescent_utils::{unpack_knn_graph, SENTINEL_PID};
+use ann_search_core::utils::nndescent_utils::unpack_knn_graph;
 use ann_search_core::utils::{ids_to_input, permute_rows_in_place, rows_to_input_order};
-use ann_search_core::utils::rp_forest::{router_entry_points, unpermute_knn_rows};
+use ann_search_core::utils::rp_forest::{router_entry_points, self_entry_points, unpermute_knn_rows};
 pub use ann_search_core::utils::rp_forest::{compact_knn_rows, default_forest_trees};
 use ann_search_core::utils::verbosity::BuildLog;
 use ann_search_core::utils::SEED_MIX_32;
@@ -2531,32 +2531,19 @@ where
         let client = self._device.client();
         let use_cosine = self.metric == Dist::Cosine;
 
-        let entry_flat: Vec<u32> = (0..self.n)
-            .flat_map(|i| {
-                let row = &self.knn_graph[i * self.k..(i + 1) * self.k];
-                let valid: Vec<u32> = row
-                    .iter()
-                    .filter(|&&(pid, _)| pid != SENTINEL_PID as u32)
-                    .map(|&(pid, _)| pid)
-                    .collect();
-                // Slot 0 is the node itself: guarantees the beam lands on it
-                // (distance 0) and expands its own adjacency list immediately.
-                let remaining = n_entry - 1;
-                let stride = (valid.len() / remaining.max(1)).max(1);
-                let mut entries: Vec<u32> = vec![i as u32];
-                entries.extend((0..remaining).filter_map(|j| valid.get(j * stride).copied()));
-                let mut rng_val = (i as u32) ^ (seed as u32);
-                while entries.len() < n_entry {
-                    rng_val = rng_val.wrapping_mul(1664525).wrapping_add(1013904223);
-                    entries.push(rng_val % self.n as u32);
-                }
-                entries
-            })
-            .collect();
+        // Slot 0 is the node itself, so the beam lands on it at once.
+        let entry_flat = self_entry_points(
+            &self.knn_graph,
+            |&(pid, _)| pid,
+            self.k,
+            self.n,
+            n_entry,
+            seed,
+        );
 
         let half = self.half_rows(query_params.half_vectors, &client)?;
-        let (mut indices, distances) = cagra_search_batch_gpu(
-            &self.vectors_flat,
+        let (mut indices, distances) = cagra_search_resident(
+            self.vectors_gpu.clone().unwrap(),
             self.n,
             self.dim,
             self.vectors_gpu.as_ref().unwrap(),

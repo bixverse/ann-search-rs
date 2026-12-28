@@ -137,7 +137,7 @@ fn main() {
         .0
     });
     let (ms_cold, ms_warm, mut ms_nn) = time_cold_warm(|| {
-        let entries = self_entry_points(&knn_rows, wgpu.k, n, n_entry, 42);
+        let entries = self_entry_points(&knn_rows, |&p| p, wgpu.k, n, n_entry, 42);
         query_cagra_index_mlx_self(&mlx, cli.k, None, Some(&entries), false, Verbosity::Quiet)
             .unwrap()
             .0

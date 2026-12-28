@@ -8,7 +8,7 @@ use crate::cagra_mlx::*;
 use crate::prelude::*;
 use ann_search_core::utils::rp_forest::host_forest_router;
 use ann_search_core::utils::verbosity::BuildLog;
-use ann_search_core::utils::DimensionValidation;
+use ann_search_core::utils::{ids_to_input, rows_to_input_order, DimensionValidation};
 use std::time::Instant;
 
 /// Router leaf size the forest depth aims for, as the MLX NN-Descent forest
@@ -123,10 +123,7 @@ impl PipnnIndexMlx {
         let (mut idx, dist) =
             self.searcher
                 .search(queries_flat, n_queries, k, query_params, None, 0)?;
-        for row in idx.iter_mut() {
-            row.iter_mut()
-                .for_each(|j| *j = self.original_ids[*j] as usize);
-        }
+        ids_to_input(&mut idx, &self.original_ids);
         Ok((idx, dist))
     }
 
@@ -149,21 +146,15 @@ impl PipnnIndexMlx {
         seed: usize,
     ) -> KnnResult<f32> {
         let params = query_params.unwrap_or_else(|| CagraMlxSearchParams::from_k(k));
-        let entries = self_entry_points(&self.graph, self.r, self.n, params.get_n_entry(), seed);
-        let (idx, dist) = self
+        let entries = self_entry_points(&self.graph, |&p| p, self.r, self.n, params.get_n_entry(), seed);
+        let (mut idx, dist) = self
             .searcher
             .self_search(k, Some(params), Some(&entries), seed)?;
-        let mut out_idx = vec![Vec::new(); self.n];
-        let mut out_dist = vec![Vec::new(); self.n];
-        for (i, (row, d)) in idx.into_iter().zip(dist).enumerate() {
-            let o = self.original_ids[i] as usize;
-            out_idx[o] = row
-                .into_iter()
-                .map(|j| self.original_ids[j] as usize)
-                .collect();
-            out_dist[o] = d;
-        }
-        Ok((out_idx, out_dist))
+        ids_to_input(&mut idx, &self.original_ids);
+        Ok((
+            rows_to_input_order(idx, &self.original_ids),
+            rows_to_input_order(dist, &self.original_ids),
+        ))
     }
 
     /// Distance metric the index was built with.

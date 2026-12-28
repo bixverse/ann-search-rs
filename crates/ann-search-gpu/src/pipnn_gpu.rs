@@ -15,7 +15,7 @@ use crate::nndescent_gpu::device_rows;
 use crate::prelude::*;
 use ann_search_core::utils::rp_forest::{host_forest_router, router_entry_points, self_entry_points, ForestRouter};
 use ann_search_core::utils::verbosity::BuildLog;
-use ann_search_core::utils::DimensionValidation;
+use ann_search_core::utils::{ids_to_input, rows_to_input_order, DimensionValidation};
 
 /// Router leaf size the forest depth aims for
 const ROUTER_TARGET_LEAF: usize = 64;
@@ -196,10 +196,7 @@ where
             routed,
             &client,
         )?;
-        for row in idx.iter_mut() {
-            row.iter_mut()
-                .for_each(|j| *j = self.original_ids[*j] as usize);
-        }
+        ids_to_input(&mut idx, &self.original_ids);
         Ok((idx, dist))
     }
 
@@ -250,6 +247,7 @@ where
         let params = query_params.unwrap_or_else(|| CagraGpuSearchParams::from_k(k));
         let entries = self_entry_points(
             &self.graph,
+            |&p| p,
             self.r,
             self.n,
             params.get_n_entry(),
@@ -257,8 +255,8 @@ where
         );
         let client = self.device.client();
         let half = self.half_rows(params.half_vectors, &client)?;
-        let (idx, dist) = cagra_search_batch_gpu(
-            &self.vectors_flat,
+        let (mut idx, dist) = cagra_search_resident(
+            self.vectors_gpu.clone(),
             self.n,
             self.dim,
             &self.vectors_gpu,
@@ -274,17 +272,11 @@ where
             None,
             &client,
         )?;
-        let mut out_idx = vec![Vec::new(); self.n];
-        let mut out_dist = vec![Vec::new(); self.n];
-        for (i, (row, d)) in idx.into_iter().zip(dist).enumerate() {
-            let o = self.original_ids[i] as usize;
-            out_idx[o] = row
-                .into_iter()
-                .map(|j| self.original_ids[j] as usize)
-                .collect();
-            out_dist[o] = d;
-        }
-        Ok((out_idx, out_dist))
+        ids_to_input(&mut idx, &self.original_ids);
+        Ok((
+            rows_to_input_order(idx, &self.original_ids),
+            rows_to_input_order(dist, &self.original_ids),
+        ))
     }
 
     /// Distance metric the index was built with.

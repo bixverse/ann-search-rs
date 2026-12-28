@@ -252,9 +252,14 @@ impl NNDescentIndexMlx {
     ) -> KnnResult<f32> {
         let query_params = query_params.unwrap_or_else(|| CagraMlxSearchParams::from_k(k));
         let n_entry = query_params.get_n_entry();
-        // `SENTINEL_PID` narrows to the `0x7FFFFFFF` the helper skips.
-        let rows: Vec<u32> = self.knn_graph.iter().map(|&(p, _)| p).collect();
-        let entries = self_entry_points(&rows, self.k, self.n, n_entry, seed);
+        let entries = self_entry_points(
+            &self.knn_graph,
+            |&(pid, _)| pid,
+            self.k,
+            self.n,
+            n_entry,
+            seed,
+        );
         let (mut indices, distances) =
             self.searcher
                 .self_search(k, Some(query_params), Some(&entries), seed)?;
