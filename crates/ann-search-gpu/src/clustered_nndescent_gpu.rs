@@ -697,7 +697,7 @@ mod tests {
 #[cfg(feature = "gpu-tests")]
 mod device_tests {
     use super::*;
-    use crate::nndescent_gpu::{build_knn_graph_gpu, plan_proposal_passes};
+    use crate::nndescent_gpu::{build_knn_graph_gpu, plan_proposals};
     use cubecl::wgpu::WgpuDevice;
     use faer::Mat;
 
@@ -1033,8 +1033,8 @@ mod device_tests {
             max_binding_bytes: (n.div_ceil(3) * MAX_PROPOSALS * 4) as u64,
             ..real
         };
-        assert_eq!(plan_proposal_passes(n, 4, &real), 1);
-        assert_eq!(plan_proposal_passes(n, 4, &forced), 3);
+        assert_eq!(plan_proposals(n, 4, &real).passes, 1);
+        assert_eq!(plan_proposals(n, 4, &forced).passes, 3);
 
         let cfg = NnDescentCfg {
             build_k,

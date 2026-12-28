@@ -53,9 +53,9 @@ use crate::cagra_gpu_search::*;
 use crate::forest_gpu::*;
 use crate::*;
 use crate::prelude::*;
-use ann_search_core::utils::nndescent_utils::{unpack_knn_graph, SENTINEL_PID};
-use ann_search_core::utils::permute_rows_in_place;
-use ann_search_core::utils::rp_forest::{router_entry_points, unpermute_knn_rows};
+use ann_search_core::utils::nndescent_utils::unpack_knn_graph;
+use ann_search_core::utils::{ids_to_input, permute_rows_in_place, rows_to_input_order};
+use ann_search_core::utils::rp_forest::{router_entry_points, self_entry_points, unpermute_knn_rows};
 pub use ann_search_core::utils::rp_forest::{compact_knn_rows, default_forest_trees};
 use ann_search_core::utils::verbosity::BuildLog;
 use ann_search_core::utils::SEED_MIX_32;
@@ -66,6 +66,12 @@ use ann_search_core::utils::SEED_MIX_32;
 
 /// Max proposals per node per iteration. Overflow is silently dropped.
 pub const MAX_PROPOSALS: usize = 128;
+
+/// Fewest proposal slots per node [`plan_proposals`] settles for before it adds
+/// a pass. A pass repeats all of the join's distance work, while the slots
+/// between this and [`MAX_PROPOSALS`] rarely change the graph; below it recall
+/// starts to drop.
+pub const MIN_PROPOSALS: usize = 96;
 
 /// Most proposal passes the clustered planner lets one cluster take before it
 /// splits into more clusters instead. Every extra pass repeats the join's
@@ -78,12 +84,22 @@ pub const MAX_PROPOSAL_PASSES: usize = 4;
 /// it and never be allocated.
 const BINDING_ALIGN: u64 = 256;
 
-/// Proposal passes the build needs so one proposal plane fits one binding.
+/// Shape of the proposal buffers, `[ceil(n / passes), slots]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProposalPlan {
+    /// Proposals kept per node and pass
+    pub slots: usize,
+    /// Proposal passes per iteration
+    pub passes: usize,
+}
+
+/// Proposal slots and passes the build needs so one proposal plane fits one
+/// binding.
 ///
-/// The proposal buffers are `[ceil(n / passes), MAX_PROPOSALS]`. Pass `p`
-/// keeps only the proposals whose receiving node is `p` modulo `passes`, so
-/// every node still sees exactly the proposals it would with one pass, at the
-/// cost of `passes` local joins per iteration.
+/// Slots go first, down to [`MIN_PROPOSALS`], passes after. Pass `p` keeps only
+/// the proposals whose receiving node is `p` modulo `passes`, so every node
+/// still sees exactly the proposals it would with one pass, at the cost of
+/// `passes` local joins per iteration.
 ///
 /// ### Params
 ///
@@ -93,12 +109,14 @@ const BINDING_ALIGN: u64 = 256;
 ///
 /// ### Returns
 ///
-/// The smallest pass count whose proposal plane fits, at least 1.
-pub fn plan_proposal_passes(n: usize, elem_bytes: usize, limits: &GpuLimits) -> usize {
+/// The fewest passes that fit at [`MIN_PROPOSALS`] slots, with as many slots as
+/// then fit, at most [`MAX_PROPOSALS`].
+pub fn plan_proposals(n: usize, elem_bytes: usize, limits: &GpuLimits) -> ProposalPlan {
     let budget = (limits.max_binding_bytes / BINDING_ALIGN * BINDING_ALIGN) as usize;
-    let row_bytes = MAX_PROPOSALS * elem_bytes.max(4);
-    let max_rows = (budget / row_bytes).max(1);
-    n.div_ceil(max_rows).max(1)
+    let elems = budget / elem_bytes.max(4);
+    let passes = n.div_ceil((elems / MIN_PROPOSALS).max(1)).max(1);
+    let slots = (elems / n.div_ceil(passes).max(1)).clamp(MIN_PROPOSALS, MAX_PROPOSALS);
+    ProposalPlan { slots, passes }
 }
 
 /// Most new, and separately most old, candidates `local_join_shared` joins
@@ -653,7 +671,7 @@ pub(crate) fn emit_pair<F: Float>(
 /// * `rho_thresh` - Sampling threshold (scaled to 16-bit range)
 /// * `iter_seed` - Per-iteration seed for deterministic sampling
 /// * `cand_cap` - Most new, and separately most old, candidates joined
-/// * `pass` - Proposal pass; see [`plan_proposal_passes`]. Only pass 0 clears
+/// * `pass` - Proposal pass; see [`plan_proposals`]. Only pass 0 clears
 ///   the is-new flags of the sampled entries
 /// * `max_proposals` - Proposal buffer capacity per node (comptime)
 /// * `passes` - Proposal passes per iteration (comptime)
@@ -1097,7 +1115,7 @@ pub fn local_join_shared<F: Float, N: Size>(
 ///
 /// One thread per node. For each node:
 ///
-/// 1. Iterates over received proposals (up to MAX_PROPOSALS).
+/// 1. Iterates over received proposals (up to `max_proposals`).
 /// 2. Skips duplicates already in the graph.
 /// 3. Inserts improvements into the sorted list, flagged as new. Existing
 ///    entries keep their flag: `local_join_shared` clears it on the ones it
@@ -1460,7 +1478,7 @@ pub fn merge_coop_smem_bytes(build_k: usize, max_proposals: usize, elem_bytes: u
 /// * `limits` - Device limits from `GpuLimits::from_client`
 /// * `graph_idx` - kNN graph indices `[n, build_k]`
 /// * `graph_dist` - kNN graph distances `[n, build_k]`
-/// * `prop_idx` - Proposal indices `[ceil(n / passes), MAX_PROPOSALS]`
+/// * `prop_idx` - Proposal indices `[ceil(n / passes), slots]`
 /// * `prop_dist` - Proposal distances, matching layout to `prop_idx`
 /// * `prop_count` - Proposals received per row `[ceil(n / passes)]`, zeroed
 ///   by the merge
@@ -1468,7 +1486,7 @@ pub fn merge_coop_smem_bytes(build_k: usize, max_proposals: usize, elem_bytes: u
 /// * `n` - Number of nodes
 /// * `build_k` - Degree of the graph
 /// * `pass` - Proposal pass whose rows are merged
-/// * `passes` - Proposal passes per iteration, see [`plan_proposal_passes`]
+/// * `passes` - Proposal passes per iteration, see [`plan_proposals`]
 ///
 /// ### Returns
 ///
@@ -1492,7 +1510,8 @@ where
     T: AnnSearchFloat + CubeclFloat,
 {
     let rows = n.div_ceil(passes) as u32;
-    if merge_coop_smem_bytes(build_k, MAX_PROPOSALS, size_of::<T>()) <= limits.max_shared_bytes {
+    let slots = prop_idx.shape()[1];
+    if merge_coop_smem_bytes(build_k, slots, size_of::<T>()) <= limits.max_shared_bytes {
         let (cx, cy) = grid_2d(rows, limits)?;
         unsafe {
             merge_proposals_coop::launch_unchecked::<T>(
@@ -1507,7 +1526,7 @@ where
                 update_counter.clone().into_tensor_arg(),
                 n as u32,
                 pass as u32,
-                MAX_PROPOSALS as u32,
+                slots as u32,
                 passes as u32,
                 build_k,
             );
@@ -1527,7 +1546,7 @@ where
                 update_counter.clone().into_tensor_arg(),
                 n as u32,
                 pass as u32,
-                MAX_PROPOSALS as u32,
+                slots as u32,
                 passes as u32,
                 build_k,
             );
@@ -1946,8 +1965,10 @@ pub fn cagra_merge_graphs(
 /// degree). Internally, NNDescent runs at a higher degree (`build_k`, default
 /// `1.5*k`) which CAGRA then prunes down to `k`.
 pub struct NNDescentGpu<T: AnnSearchFloat + CubeclFloat> {
-    /// Original (unpadded) vector data, flattened row-major
+    /// Original (unpadded) vector data, flattened row-major, in leaf order
     pub vectors_flat: Vec<T>,
+    /// Input row of each stored row
+    original_ids: Vec<u32>,
     /// Original embedding dimensionality
     pub dim: usize,
     /// Number of vectors
@@ -1958,7 +1979,7 @@ pub struct NNDescentGpu<T: AnnSearchFloat + CubeclFloat> {
     pub norms: Vec<T>,
     /// Distance metric
     metric: Dist,
-    /// The medoid of the graph as entry point
+    /// The medoid of the graph as entry point, a stored id
     pub medoid: u32,
     /// True kNN graph of size n * k, sorted by distance per row.
     /// Extracted from NNDescent output before CAGRA pruning.
@@ -2038,7 +2059,18 @@ where
         self.metric
     }
 
-    /// Borrow the flat kNN graph produced by NN-Descent.
+    /// Input row of each stored row. The index keeps its rows in leaf order,
+    /// and [`Self::knn_graph`], [`Self::nav_graph`] and `vectors_flat` are in
+    /// that order.
+    ///
+    /// ### Returns
+    ///
+    /// Stored id to input id
+    pub fn original_ids(&self) -> &[u32] {
+        &self.original_ids
+    }
+
+    /// Borrow the flat kNN graph produced by NN-Descent, in stored ids.
     ///
     /// Layout is `n * k` `(pid, distance)` pairs, sorted by distance
     /// ascending within each node's slot. Sentinel entries mark unused
@@ -2111,7 +2143,10 @@ where
         }
         let log = BuildLog::new("NNDescent-GPU index", verbosity);
 
-        let (vectors_flat, n, dim) = data.into_row_major();
+        let (mut vectors_flat, n, dim) = data.into_row_major();
+        // The search gathers rows by neighbour id, so neighbours are stored
+        // near each other.
+        let original_ids = permute_to_leaf_order(&mut vectors_flat, dim, metric, seed, verbosity);
         let k = k.unwrap_or(30);
         let build_k = build_k.unwrap_or((1.5 * k as f32) as usize).max(k);
         let max_iters = max_iters.unwrap_or(DEFAULT_MAX_ITERS);
@@ -2255,6 +2290,7 @@ where
 
         Ok(Self {
             vectors_flat,
+            original_ids,
             dim,
             dim_padded,
             n,
@@ -2331,7 +2367,7 @@ where
         };
 
         let half = self.half_rows(query_params.half_vectors, &client)?;
-        let result = cagra_search_batch_gpu(
+        let (mut indices, distances) = cagra_search_batch_gpu(
             queries_flat,
             n_queries,
             self.dim,
@@ -2349,7 +2385,8 @@ where
             &client,
         )?;
 
-        Ok(result)
+        ids_to_input(&mut indices, &self.original_ids);
+        Ok((indices, distances))
     }
 
     /// Entry points the GPU beam search starts from for a batch of queries:
@@ -2363,7 +2400,7 @@ where
     ///
     /// ### Returns
     ///
-    /// Flat `[n_queries * n_entry]` node ids
+    /// Flat `[n_queries * n_entry]` stored ids
     pub fn query_entry_points(
         &self,
         queries_flat: &[T],
@@ -2383,7 +2420,7 @@ where
         )
     }
 
-    /// CAGRA navigational graph, `n * k` node ids with `0x7FFFFFFF` in unfilled
+    /// CAGRA navigational graph, `n * k` stored ids with `0x7FFFFFFF` in unfilled
     /// slots.
     ///
     /// ### Returns
@@ -2419,13 +2456,14 @@ where
         std::mem::size_of_val(self)
             + self.vectors_flat.capacity() * std::mem::size_of::<T>()
             + self.norms.capacity() * std::mem::size_of::<T>()
+            + self.original_ids.capacity() * std::mem::size_of::<u32>()
             + self.nav_graph.capacity() * std::mem::size_of::<u32>()
             + self.knn_graph.capacity() * std::mem::size_of::<(u32, T)>()
     }
 
     /// Extract the kNN graph as index/distance vectors.
     ///
-    /// This is a zero-copy reshape of the internal graph -- no search
+    /// Reshapes the internal graph into input order and input ids; no search
     /// or distance computation is performed.
     ///
     /// ### Params
@@ -2448,13 +2486,18 @@ where
         include_self: bool,
         return_dist: bool,
     ) -> (Vec<Vec<usize>>, Option<Vec<Vec<T>>>) {
-        unpack_knn_graph(
+        let (mut idx, dist) = unpack_knn_graph(
             &self.knn_graph,
             self.n,
             self.k,
             k,
             include_self,
             return_dist,
+        );
+        ids_to_input(&mut idx, &self.original_ids);
+        (
+            rows_to_input_order(idx, &self.original_ids),
+            dist.map(|d| rows_to_input_order(d, &self.original_ids)),
         )
     }
 
@@ -2488,32 +2531,19 @@ where
         let client = self._device.client();
         let use_cosine = self.metric == Dist::Cosine;
 
-        let entry_flat: Vec<u32> = (0..self.n)
-            .flat_map(|i| {
-                let row = &self.knn_graph[i * self.k..(i + 1) * self.k];
-                let valid: Vec<u32> = row
-                    .iter()
-                    .filter(|&&(pid, _)| pid != SENTINEL_PID as u32)
-                    .map(|&(pid, _)| pid)
-                    .collect();
-                // Slot 0 is the node itself: guarantees the beam lands on it
-                // (distance 0) and expands its own adjacency list immediately.
-                let remaining = n_entry - 1;
-                let stride = (valid.len() / remaining.max(1)).max(1);
-                let mut entries: Vec<u32> = vec![i as u32];
-                entries.extend((0..remaining).filter_map(|j| valid.get(j * stride).copied()));
-                let mut rng_val = (i as u32) ^ (seed as u32);
-                while entries.len() < n_entry {
-                    rng_val = rng_val.wrapping_mul(1664525).wrapping_add(1013904223);
-                    entries.push(rng_val % self.n as u32);
-                }
-                entries
-            })
-            .collect();
+        // Slot 0 is the node itself, so the beam lands on it at once.
+        let entry_flat = self_entry_points(
+            &self.knn_graph,
+            |&(pid, _)| pid,
+            self.k,
+            self.n,
+            n_entry,
+            seed,
+        );
 
         let half = self.half_rows(query_params.half_vectors, &client)?;
-        cagra_search_batch_gpu(
-            &self.vectors_flat,
+        let (mut indices, distances) = cagra_search_resident(
+            self.vectors_gpu.clone().unwrap(),
             self.n,
             self.dim,
             self.vectors_gpu.as_ref().unwrap(),
@@ -2528,7 +2558,12 @@ where
             Some(&entry_flat),
             None,
             &client,
-        )
+        )?;
+        ids_to_input(&mut indices, &self.original_ids);
+        Ok((
+            rows_to_input_order(indices, &self.original_ids),
+            rows_to_input_order(distances, &self.original_ids),
+        ))
     }
 
     /// The fp16 copy this search walks on, made on first use.
@@ -3100,10 +3135,10 @@ where
         client,
     )?;
 
-    let passes = plan_proposal_passes(n, size_of::<T>(), limits);
+    let ProposalPlan { slots, passes } = plan_proposals(n, size_of::<T>(), limits);
     let prop_rows = n.div_ceil(passes);
-    let prop_idx_gpu = GpuTensor::<u32>::empty(vec![prop_rows, MAX_PROPOSALS], client)?;
-    let prop_dist_gpu = GpuTensor::<T>::empty(vec![prop_rows, MAX_PROPOSALS], client)?;
+    let prop_idx_gpu = GpuTensor::<u32>::empty(vec![prop_rows, slots], client)?;
+    let prop_dist_gpu = GpuTensor::<T>::empty(vec![prop_rows, slots], client)?;
     let prop_count_gpu = GpuTensor::<u32>::empty(vec![prop_rows], client)?;
     let update_counter_gpu = GpuTensor::<u32>::empty(vec![1], client)?;
 
@@ -3144,11 +3179,12 @@ where
     // ---- Random graph initialisation ----
 
     let detailed = verbosity.detailed_verbosity();
-    if detailed && passes > 1 {
+    if detailed && (passes > 1 || slots < MAX_PROPOSALS) {
         println!(
-            " {} proposal passes per iteration ({} rows each)",
+            " {} proposal pass(es) per iteration, {} rows of {} slots each",
             passes,
-            prop_rows.separate_with_underscores()
+            prop_rows.separate_with_underscores(),
+            slots
         );
     }
     unsafe {
@@ -3276,7 +3312,7 @@ where
                     iter_seed,
                     nnd_cand_cap(build_k),
                     pass as u32,
-                    MAX_PROPOSALS as u32,
+                    slots as u32,
                     passes as u32,
                     use_cosine,
                     dim_vec,
@@ -3380,7 +3416,7 @@ where
                     prop_count_gpu.clone().into_tensor_arg(),
                     n as u32,
                     pass as u32,
-                    MAX_PROPOSALS as u32,
+                    slots as u32,
                     passes as u32,
                     use_cosine,
                     dim_vec,
@@ -3455,24 +3491,33 @@ mod proposal_pass_tests {
     }
 
     #[test]
-    fn test_plan_proposal_passes_is_one_when_the_plane_fits() {
+    fn test_plan_proposals_is_one_full_pass_when_the_plane_fits() {
         let limits = limits_with_binding(4_294_967_292);
-        assert_eq!(plan_proposal_passes(1_000_000, 4, &limits), 1);
-        assert_eq!(plan_proposal_passes(0, 4, &limits), 1);
+        let full = ProposalPlan {
+            slots: MAX_PROPOSALS,
+            passes: 1,
+        };
+        assert_eq!(plan_proposals(1_000_000, 4, &limits), full);
+        assert_eq!(plan_proposals(0, 4, &limits), full);
     }
 
     #[test]
-    fn test_plan_proposal_passes_fits_at_p_and_not_at_p_minus_one() {
+    fn test_plan_proposals_fits_with_the_fewest_passes() {
         for &bytes in &[16u64 << 20, 128 << 20, 4_294_967_292] {
             let limits = limits_with_binding(bytes);
             let budget = (bytes / BINDING_ALIGN * BINDING_ALIGN) as usize;
             for &elem in &[4usize, 8] {
                 for &n in &[1_000usize, 1_000_000, 9_284_886, 30_000_000] {
-                    let p = plan_proposal_passes(n, elem, &limits);
-                    let plane = |p: usize| n.div_ceil(p) * MAX_PROPOSALS * elem;
-                    assert!(plane(p) <= budget, "n {n} elem {elem} bytes {bytes}");
-                    if p > 1 {
-                        assert!(plane(p - 1) > budget, "n {n} elem {elem} bytes {bytes}");
+                    let ProposalPlan { slots, passes } = plan_proposals(n, elem, &limits);
+                    let tag = format!("n {n} elem {elem} bytes {bytes}");
+                    let plane = |p: usize, slots: usize| n.div_ceil(p) * slots * elem;
+                    assert!((MIN_PROPOSALS..=MAX_PROPOSALS).contains(&slots), "{tag}");
+                    assert!(plane(passes, slots) <= budget, "{tag}");
+                    if slots < MAX_PROPOSALS {
+                        assert!(plane(passes, slots + 1) > budget, "{tag}");
+                    }
+                    if passes > 1 {
+                        assert!(plane(passes - 1, MIN_PROPOSALS) > budget, "{tag}");
                     }
                 }
             }
@@ -3480,15 +3525,13 @@ mod proposal_pass_tests {
     }
 
     #[test]
-    fn test_plan_proposal_passes_floors_the_reported_limit() {
+    fn test_plan_proposals_floors_the_reported_limit() {
         // A plane of exactly the reported, unaligned limit would round up past
         // it at allocation, so it must take a second pass.
-        let rows = 4_294_967_292 / (MAX_PROPOSALS * 4);
+        let rows = 4_294_967_292 / (MIN_PROPOSALS * 4);
         let limits = limits_with_binding(4_294_967_292);
-        assert_eq!(plan_proposal_passes(rows, 4, &limits), 1);
-        assert_eq!(plan_proposal_passes(rows + 1, 4, &limits), 2);
-        // The 10M single-cell run that motivated the split.
-        assert_eq!(plan_proposal_passes(9_284_886, 4, &limits), 2);
+        assert_eq!(plan_proposals(rows, 4, &limits).passes, 1);
+        assert_eq!(plan_proposals(rows + 1, 4, &limits).passes, 2);
     }
 }
 

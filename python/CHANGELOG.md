@@ -3,6 +3,22 @@
 Changes to the `ann-search` Python package. The Rust crate it wraps,
 `ann-search-rs`, has its own changelog at [`../CHANGELOG.md`](../CHANGELOG.md).
 
+## 0.8.3
+
+Requires `ann-search-rs` 0.16.0
+
+- Faster `CagraGpuIndex`, `CagraMlxIndex`, `PipnnGpuIndex` and `PipnnMlxIndex`
+  queries, self-queries most. The CAGRA indices give different results at the
+  same seed.
+- Faster `IvfGpuIndex`, `IvfMlxIndex`, `ExhaustiveGpuIndex` and
+  `ExhaustiveMlxIndex` queries. Same neighbours, though ties can resolve
+  differently.
+- `knn_graph_nndescent_mlx()` also splits the data when one build would exceed
+  the device's recommended memory. Results differ at the same seed where that
+  adds a split.
+- `knn_graph_nndescent_gpu()` and the `CagraGpuIndex` build give different
+  results at the same seed past ~8.4M points.
+
 ## 0.8.2
 
 Requires `ann-search-rs` 0.15.1

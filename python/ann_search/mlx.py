@@ -414,11 +414,11 @@ def knn_graph_nndescent_mlx(
 
     The graph-only counterpart of `CagraMlxIndex`: no CAGRA prune, and
     nothing is kept on the device, so unlike the estimators there is no
-    thread to stay on afterwards. A dataset too large for one MLX buffer is
-    split into overlapping k-means clusters, each descended on its own and
-    merged on the host. Below that limit the build runs in one piece and
-    `sample_frac` and `n_assign` do nothing, unless `n_clusters` forces a
-    split.
+    thread to stay on afterwards. A dataset too large for one MLX buffer, or
+    for the memory the device recommends staying within, is split into
+    overlapping k-means clusters, each descended on its own and merged on the
+    host. Below those limits the build runs in one piece and `sample_frac` and
+    `n_assign` do nothing, unless `n_clusters` forces a split.
 
     Args:
         X: Samples by features. Cast to float32.
@@ -436,10 +436,10 @@ def knn_graph_nndescent_mlx(
         rho: Local-join sampling rate. ``None`` defaults to 1.0, no sampling.
         refine_knn: Two-hop refinement sweeps. ``None`` defaults to 0.
         n_clusters: Clusters for the split build. ``None`` plans the count
-            from the device's largest buffer and splits any cluster that
-            outgrows it. A value forces that split as given and is not checked
-            against the device: you guarantee that ``n_assign * n /
-            n_clusters`` points fit. ``1`` builds in one piece.
+            from the device's largest buffer and its recommended memory, and
+            splits any cluster that outgrows them. A value forces that split as
+            given and is not checked against the device: you guarantee that
+            ``n_assign * n / n_clusters`` points fit. ``1`` builds in one piece.
         sample_frac: Fraction of the data the cluster centroids train on.
             ``None`` defaults to 0.1.
         n_assign: Clusters each point joins at most; a further one is

@@ -12,6 +12,7 @@ mod commons;
 use ann_search_rs::mlx::cagra_mlx::*;
 use ann_search_rs::prelude::*;
 use ann_search_rs::synthetic::subsample_with_noise;
+use ann_search_rs::utils::{ids_to_input, rows_to_input_order};
 use ann_search_rs::*;
 use clap::Parser;
 use commons::*;
@@ -87,10 +88,10 @@ fn main() {
     .unwrap();
     let wgpu_build = start.elapsed().as_secs_f64() * 1e3;
 
-    let (vec_flat, n, _) = data.as_ref().into_row_major();
+    let n = wgpu.n;
     let start = Instant::now();
     let mlx = CagraSearchMlx::new(
-        &vec_flat,
+        &wgpu.vectors_flat,
         n,
         dim,
         wgpu.metric(),
@@ -121,7 +122,7 @@ fn main() {
             .0
     });
     // Entry selection is host work on both paths, so it sits inside the timing.
-    let (mq_cold, mq_warm, mq_nn) = time_cold_warm(|| {
+    let (mq_cold, mq_warm, mut mq_nn) = time_cold_warm(|| {
         let entries = wgpu.query_entry_points(&q_flat, n_q, n_entry);
         query_cagra_index_mlx(
             queries.as_ref(),
@@ -135,12 +136,15 @@ fn main() {
         .unwrap()
         .0
     });
-    let (ms_cold, ms_warm, ms_nn) = time_cold_warm(|| {
-        let entries = self_entry_points(&knn_rows, wgpu.k, n, n_entry, 42);
+    let (ms_cold, ms_warm, mut ms_nn) = time_cold_warm(|| {
+        let entries = self_entry_points(&knn_rows, |&p| p, wgpu.k, n, n_entry, 42);
         query_cagra_index_mlx_self(&mlx, cli.k, None, Some(&entries), false, Verbosity::Quiet)
             .unwrap()
             .0
     });
+    ids_to_input(&mut mq_nn, wgpu.original_ids());
+    ids_to_input(&mut ms_nn, wgpu.original_ids());
+    let ms_nn = rows_to_input_order(ms_nn, wgpu.original_ids());
 
     println!();
     println!(

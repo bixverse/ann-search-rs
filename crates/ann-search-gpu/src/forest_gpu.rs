@@ -12,11 +12,9 @@ use cubecl::prelude::*;
 use cubecl_utils_rs::prelude::*;
 use std::time::Instant;
 
-use crate::nndescent_gpu::{
-    emit_pair, launch_merge_proposals, reset_proposals, MAX_PROPOSALS,
-};
-use crate::*;
+use crate::nndescent_gpu::{emit_pair, launch_merge_proposals, reset_proposals};
 use crate::prelude::*;
+use crate::*;
 pub use ann_search_core::utils::rp_forest::ForestRouter;
 use ann_search_core::utils::rp_forest::*;
 
@@ -170,7 +168,7 @@ fn compute_max_leaf_size(
 /// * `n_pts` - Total number of points in the dataset
 /// * `n_leaves` - Number of leaves in the current batch
 /// * `pass` - Proposal pass, see
-///   [`plan_proposal_passes`](crate::nndescent_gpu::plan_proposal_passes)
+///   [`plan_proposals`](crate::nndescent_gpu::plan_proposals)
 /// * `max_proposals` - Proposal buffer capacity per node (comptime)
 /// * `passes` - Proposal passes (comptime)
 /// * `use_cosine` - Whether to compute cosine distance instead of squared
@@ -371,14 +369,14 @@ pub fn mark_all_new(graph_idx: &mut Tensor<u32>, total_entries: u32) {
 /// * `graph_idx_gpu` - kNN graph index buffer `[n, k]`; updated in-place
 /// * `graph_dist_gpu` - kNN graph distance buffer `[n, k]`; updated in-place
 /// * `prop_idx_gpu` - Proposal index scratch buffer
-///   `[ceil(n / passes), MAX_PROPOSALS]`
+///   `[ceil(n / passes), slots]`
 /// * `prop_dist_gpu` - Proposal distance scratch buffer, same layout
 /// * `prop_count_gpu` - Atomic proposal counter scratch buffer
 ///   `[ceil(n / passes)]`
 /// * `update_counter_gpu` - Global update counter used by
 ///   `merge_proposals` `[1]`
 /// * `passes` - Proposal passes, see
-///   [`plan_proposal_passes`](crate::nndescent_gpu::plan_proposal_passes);
+///   [`plan_proposals`](crate::nndescent_gpu::plan_proposals);
 ///   each leaf batch is joined once per pass
 /// * `n` - Number of points
 /// * `dim` - Original (unpadded) vector dimensionality
@@ -450,8 +448,8 @@ where
 
     // Projections for the whole forest are tiny; their dot products are not.
     // Those go a batch of trees at a time: one upload, one launch and one
-    // readback per batch, then the batch is partitioned, proposed and merged
-    // before the next is projected.
+    // readback per batch, with the next batch projected while this one is
+    // partitioned, proposed and merged.
     let (projections_flat, tree_level_vecs) =
         forest_projections::<T>(n_trees, max_depth, dim, dim_padded, seed);
     let trees_per_batch = plan_forest_batch(n, max_depth, size_of::<T>(), FOREST_DOTS_BUDGET_BYTES);
@@ -459,47 +457,61 @@ where
     let mut level_vecs = tree_level_vecs.into_iter();
     let mut router = ForestRouter::empty(max_depth, dim);
 
+    let batch_len = |batch: usize| trees_per_batch.min(n_trees - batch * trees_per_batch);
+    // The read-back is started here rather than when its result is needed: it is
+    // queued behind whatever was launched before the call.
+    let project = |batch: usize| -> Result<_, AnnSearchErrors> {
+        if max_depth == 0 || batch == n_batches {
+            return Ok(None);
+        }
+        let rows = batch_len(batch) * max_depth;
+        let off = batch * trees_per_batch * max_depth * dim_padded;
+        let projections_gpu = GpuTensor::<T>::from_slice(
+            &projections_flat[off..off + rows * dim_padded],
+            vec![rows, dim_padded],
+            client,
+        )?;
+        let dots_gpu = GpuTensor::<T>::empty(vec![rows, n], client)?;
+        let dot_count = checked_cube_count(
+            "compute_dot_products_multi",
+            dot_grid_x,
+            dot_grid_y,
+            batch_len(batch) as u32,
+            limits,
+        )?;
+        unsafe {
+            compute_dot_products_multi::launch_unchecked::<T>(
+                client,
+                dot_count,
+                CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
+                line,
+                vectors_gpu.clone().into_tensor_arg(),
+                projections_gpu.into_tensor_arg(),
+                dots_gpu.clone().into_tensor_arg(),
+                n as u32,
+                dim_vec,
+                max_depth,
+            );
+        }
+        Ok(Some(client.read_async(vec![dots_gpu.handle().clone()])))
+    };
+    let mut queued = project(0)?;
+
     for batch_idx in 0..n_batches {
         let batch_start = batch_idx * trees_per_batch;
-        let batch_trees = trees_per_batch.min(n_trees - batch_start);
+        let batch_trees = batch_len(batch_idx);
 
         let cpu_start = Instant::now();
-        let dots = if max_depth > 0 {
-            let rows = batch_trees * max_depth;
-            let off = batch_start * max_depth * dim_padded;
-            let projections_gpu = GpuTensor::<T>::from_slice(
-                &projections_flat[off..off + rows * dim_padded],
-                vec![rows, dim_padded],
-                client,
-            )?;
-            let dots_gpu = GpuTensor::<T>::empty(vec![rows, n], client)?;
-            let dot_count = checked_cube_count(
-                "compute_dot_products_multi",
-                dot_grid_x,
-                dot_grid_y,
-                batch_trees as u32,
-                limits,
-            )?;
-            unsafe {
-                compute_dot_products_multi::launch_unchecked::<T>(
-                    client,
-                    dot_count,
-                    CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
-                    line,
-                    vectors_gpu.clone().into_tensor_arg(),
-                    projections_gpu.into_tensor_arg(),
-                    dots_gpu.clone().into_tensor_arg(),
-                    n as u32,
-                    dim_vec,
-                    max_depth,
-                );
-            }
-            dots_gpu.read(client)?
-        } else {
-            Vec::new()
+        let dots = match queued.take() {
+            Some(read) => Some(cubecl::future::block_on(read)?.remove(0)),
+            None => None,
         };
+        // Ahead of this batch's leaf join, so the host partitions the next
+        // batch while the device joins this one.
+        queued = project(batch_idx + 1)?;
         let leaf_structures = partition_trees(
-            &dots,
+            dots.as_deref()
+                .map_or(&[], |b| &T::from_bytes(b)[..batch_trees * max_depth * n]),
             level_vecs.by_ref().take(batch_trees).collect(),
             batch_start,
             n,
@@ -592,7 +604,7 @@ where
                     n as u32,
                     batch_leaves as u32,
                     pass as u32,
-                    MAX_PROPOSALS as u32,
+                    prop_idx_gpu.shape()[1] as u32,
                     passes as u32,
                     use_cosine,
                     dim_vec,
@@ -719,6 +731,7 @@ mod budget_tests {
 #[cfg(feature = "gpu-tests")]
 mod tests {
     use super::*;
+    use crate::nndescent_gpu::MAX_PROPOSALS;
     use cubecl::wgpu::WgpuDevice;
 
     fn try_device() -> Option<WgpuDevice> {
@@ -1330,32 +1343,6 @@ mod tests {
         let recall = total_hits as f64 / total_possible as f64;
         println!("Forest init recall@{build_k} ({n_trees} trees): {recall:.4}");
         assert!(recall > 0.3, "Forest init recall too low: {recall:.4}");
-    }
-
-    #[test]
-    fn test_build_leaf_structure() {
-        let partition_ids = vec![2u32, 0, 1, 0, 2, 1, 0, 2];
-        let (leaf_points, leaf_offsets, n_leaves) = build_leaf_structure(&partition_ids, 8);
-
-        assert_eq!(n_leaves, 3);
-        let mut all_points: Vec<u32> = leaf_points.clone();
-        all_points.sort();
-        assert_eq!(all_points, vec![0, 1, 2, 3, 4, 5, 6, 7]);
-
-        let mut sizes: Vec<u32> = (0..n_leaves)
-            .map(|i| leaf_offsets[i + 1] - leaf_offsets[i])
-            .collect();
-        sizes.sort();
-        assert_eq!(sizes, vec![2, 3, 3]);
-    }
-
-    #[test]
-    fn test_compute_partition_medians() {
-        let partition_ids = vec![0u32, 0, 0, 0, 1, 1, 1, 1];
-        let dot_values = vec![1.0f32, 3.0, 5.0, 7.0, 2.0, 4.0, 6.0, 8.0];
-        let medians = compute_partition_medians(&partition_ids, &dot_values, 2);
-        assert!((medians[0] - 5.0).abs() < 1e-6);
-        assert!((medians[1] - 6.0).abs() < 1e-6);
     }
 
     #[test]

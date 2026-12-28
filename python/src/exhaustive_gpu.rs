@@ -14,7 +14,7 @@ use crate::dispatch::QueryOut;
 use crate::gpu_handle::{default_device, f32_array, gpu_handle};
 
 gpu_handle!(PyExhaustiveGpu, ExhaustiveIndexGpu, "ExhaustiveGpu", {
-    /// Upload the data and record its norms.
+    /// Pad the data; the first query uploads it.
     ///
     /// ### Params
     ///

@@ -28,6 +28,7 @@ use num_traits::{Float, FromPrimitive, ToPrimitive};
 use rand::rngs::StdRng;
 use rand::Rng;
 use rand::SeedableRng;
+use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use std::collections::BinaryHeap;
 use std::iter::Sum;
@@ -223,6 +224,78 @@ pub fn permute_rows_in_place<T: Copy>(data: &mut [T], dim: usize, order: &[u32])
             dst = src;
         }
     }
+}
+
+/// Split a flat device result into rows, dropping unfilled slots.
+///
+/// ### Params
+///
+/// * `idx` - Flat `n_queries * k` neighbour ids; anything from `n` up marks an
+///   unfilled slot
+/// * `dist` - The matching distances. Rounding can put a self-distance just
+///   under zero, so they are clamped.
+/// * `k` - Slots per query
+/// * `n` - Indexed rows
+///
+/// ### Returns
+///
+/// `(indices, distances)` per query
+pub fn unpack_knn_rows<T>(
+    idx: &[u32],
+    dist: &[T],
+    k: usize,
+    n: usize,
+) -> (Vec<Vec<usize>>, Vec<Vec<T>>)
+where
+    T: Copy + Send + Sync + num_traits::Zero + PartialOrd,
+{
+    let (mut indices, mut distances) = (Vec::new(), Vec::new());
+    idx.par_chunks_exact(k)
+        .zip(dist.par_chunks_exact(k))
+        .map(|(ir, dr)| {
+            let (mut i, mut d) = (Vec::with_capacity(k), Vec::with_capacity(k));
+            for (&id, &v) in ir.iter().zip(dr) {
+                if (id as usize) < n {
+                    i.push(id as usize);
+                    d.push(if v < T::zero() { T::zero() } else { v });
+                }
+            }
+            (i, d)
+        })
+        .unzip_into_vecs(&mut indices, &mut distances);
+    (indices, distances)
+}
+
+/// Map stored ids to input ids in every result row.
+///
+/// ### Params
+///
+/// * `rows` - Neighbour ids per query, stored ids on entry, input ids after
+/// * `new_to_old` - Input id of each stored row
+pub fn ids_to_input(rows: &mut [Vec<usize>], new_to_old: &[u32]) {
+    rows.par_iter_mut().for_each(|row| {
+        row.iter_mut().for_each(|id| *id = new_to_old[*id] as usize);
+    });
+}
+
+/// Move per-row results from stored order to input order.
+///
+/// ### Params
+///
+/// * `rows` - One result per stored row
+/// * `new_to_old` - Input id of each stored row; must be a permutation
+///
+/// ### Returns
+///
+/// The results, one per input row
+pub fn rows_to_input_order<R: Default>(rows: Vec<R>, new_to_old: &[u32]) -> Vec<R> {
+    let mut out: Vec<R> = std::iter::repeat_with(R::default)
+        .take(rows.len())
+        .collect();
+    for (row, &old) in rows.into_iter().zip(new_to_old) {
+        out[old as usize] = row;
+    }
+    out
 }
 
 /// Copy the given rows into one contiguous row-major block.

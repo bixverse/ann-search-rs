@@ -25,10 +25,15 @@ use thousands::*;
 // Consts //
 ////////////
 
-/// Upper bound in bytes on one query tile's `tile x n` f32 distance matrix.
+/// Upper bound in bytes on one query tile's `tile x chunk` f32 distance matrix.
 /// Small tiles drown in per-tile overhead; larger ones gained little warm and
 /// cost more on the cold call.
 const MLX_DIST_TILE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Database rows per GEMM. Scanning the whole database at once shrinks the
+/// query tile as `n` grows until neither the GEMM nor the top-k fills the
+/// device. A multiple of 4, so only the last chunk can miss the `float4` path.
+const MLX_DB_CHUNK: usize = 65_536;
 
 /// Rows per threadgroup in the top-k kernel; one SIMD group per row.
 pub(crate) const TOPK_ROWS_PER_GROUP: i32 = 8;
@@ -42,12 +47,13 @@ const REG_TOPK_MAX_K: usize = 16;
 
 /// Metal prelude of the per-lane register top-K: each lane keeps a sorted
 /// `vals[K]` / `ids[K]` and bubbles new entries in. One compare rejects
-/// almost everything once the list is warm. Exposes the same `SG_OFFER`
+/// almost everything once the list is warm. Every slot starts at `bound`, see
+/// [`TopKKernel::new`]. Exposes the same `SG_OFFER`
 /// macro as [`SG_TOPK_REGS`] so the kernel bodies are shared.
 const REG_TOPK_REGS: &str = r#"
     float vals[K];
     uint ids[K];
-    for (int i = 0; i < K; i++) { vals[i] = INFINITY; ids[i] = 0; }
+    for (int i = 0; i < K; i++) { vals[i] = bound; ids[i] = 0; }
     #define SG_OFFER(OK, D, ID) { \
         float v_ = (D); \
         if ((OK) && v_ < vals[K - 1]) { \
@@ -81,7 +87,8 @@ const REG_TOPK_STORE: &str = r#"
 /// Metal prelude of the SIMD-cooperative top-K. The list is spread over the
 /// SIMD group: `SPL = ceil(K / 32)` slots per lane, slot `b` on lane `j`
 /// holding element `b * 32 + j`, ascending. `thr` is the K-th value,
-/// uniform across the group. Needs `lane` in scope and uniform control flow
+/// uniform across the group. Slots start at `bound`, which must be uniform
+/// too. Needs `lane` in scope and uniform control flow
 /// at every `SG_OFFER`.
 ///
 /// `SG_OFFER(OK, D, ID)` offers one candidate per lane: a ballot keeps the
@@ -94,8 +101,8 @@ const SG_TOPK_REGS: &str = r#"
     constexpr int SPL = (K + 31) / 32;
     float tv[SPL];
     uint ti[SPL];
-    for (int b = 0; b < SPL; b++) { tv[b] = INFINITY; ti[b] = 0; }
-    float thr = INFINITY;
+    for (int b = 0; b < SPL; b++) { tv[b] = bound; ti[b] = 0; }
+    float thr = bound;
     #define SG_INSERT(D, ID) { \
         uint pos_ = 0; \
         for (int b = 0; b < SPL; b++) pos_ += (uint)(tv[b] <= (D)); \
@@ -147,11 +154,13 @@ const ROW_TOPK_HEAD: &str = r#"
     uint row = thread_position_in_grid.y;
     ulong orow = row;
     const device float* drow = d + (ulong)row * N;
+    uint first = 0;
 "#;
 
 /// Row top-k body. One SIMD group per row, rounds of 32 candidates (128 with
 /// `float4` loads, which was the larger of the two original kernel wins).
-/// Template args: `K`, row length `N`, `VEC4` (`N % 4 == 0`).
+/// Ids count from `first`. Template args: `K`, row length `N`, `VEC4`
+/// (`N % 4 == 0`).
 const ROW_TOPK_BODY: &str = r#"
     if (VEC4) {
         const device float4* drow4 = (const device float4*)drow;
@@ -159,22 +168,45 @@ const ROW_TOPK_BODY: &str = r#"
             uint j = base + lane;
             bool ok = j < N / 4;
             float4 v = ok ? drow4[j] : float4(INFINITY);
-            SG_OFFER(ok, v.x, 4 * j);
-            SG_OFFER(ok, v.y, 4 * j + 1);
-            SG_OFFER(ok, v.z, 4 * j + 2);
-            SG_OFFER(ok, v.w, 4 * j + 3);
+            SG_OFFER(ok, v.x, first + 4 * j);
+            SG_OFFER(ok, v.y, first + 4 * j + 1);
+            SG_OFFER(ok, v.z, first + 4 * j + 2);
+            SG_OFFER(ok, v.w, first + 4 * j + 3);
         }
         for (uint base = (N / 4) * 4; base < N; base += 32) {
             uint j = base + lane;
             bool ok = j < N;
-            SG_OFFER(ok, ok ? drow[j] : INFINITY, j);
+            SG_OFFER(ok, ok ? drow[j] : INFINITY, first + j);
         }
     } else {
         for (uint base = 0; base < N; base += 32) {
             uint j = base + lane;
             bool ok = j < N;
-            SG_OFFER(ok, ok ? drow[j] : INFINITY, j);
+            SG_OFFER(ok, ok ? drow[j] : INFINITY, first + j);
         }
+    }
+"#;
+
+/// Opening of the seeded row top-k: as [`ROW_TOPK_HEAD`], with
+/// ids counted from the chunk's first database row.
+const SEEDED_TOPK_HEAD: &str = r#"
+    uint lane = thread_position_in_grid.x;
+    uint row = thread_position_in_grid.y;
+    ulong orow = row;
+    const device float* drow = d + (ulong)row * N;
+    uint first = db_start[0];
+"#;
+
+/// Starting bound of the seeded top-k: one step above the running K-th value,
+/// so that value itself can still enter.
+pub(crate) const SEEDED_TOPK_BOUND: &str = "nextafter(prev_dist[orow * K + K - 1], INFINITY)";
+
+/// Offers the running list before the row.
+pub(crate) const SEEDED_TOPK_PREV: &str = r#"
+    for (uint base = 0; base < (uint)K; base += 32) {
+        uint j = base + lane;
+        bool ok = j < (uint)K;
+        SG_OFFER(ok, ok ? prev_dist[orow * K + j] : INFINITY, ok ? prev_idx[orow * K + j] : 0);
     }
 "#;
 
@@ -200,17 +232,21 @@ impl TopKKernel {
     /// * `outputs` - Output buffer names, ending in `out_idx`, `out_dist`
     /// * `header` - Metal header (includes), may be empty
     /// * `head` - Source before the list declaration
+    /// * `bound` - Metal expression every register list starts at. Candidates
+    ///   at or above it are never kept, so it needs K candidates below it
     /// * `body` - Source between the list and the store
     ///
     /// ### Returns
     ///
     /// The pair
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         name: &str,
         inputs: &[&str],
         outputs: &[&str],
         header: &str,
         head: &str,
+        bound: &str,
         body: &str,
     ) -> Self {
         let build = |suffix: &str, regs: &str, store: &str| {
@@ -219,7 +255,7 @@ impl TopKKernel {
                 inputs,
                 outputs,
                 header,
-                &format!("{head}{regs}{body}{store}"),
+                &format!("{head}\n    float bound = {bound};\n{regs}{body}{store}"),
                 false,
             )
         };
@@ -271,6 +307,7 @@ impl RowTopK {
                 &["out_idx", "out_dist"],
                 "",
                 ROW_TOPK_HEAD,
+                "INFINITY",
                 ROW_TOPK_BODY,
             ),
         }
@@ -326,6 +363,87 @@ impl RowTopK {
     }
 }
 
+/// Row top-k of one database chunk, merged into the running top-k.
+struct SeededRowTopK {
+    /// The kernel pair
+    kernel: TopKKernel,
+}
+
+impl SeededRowTopK {
+    /// Register both flavours.
+    ///
+    /// ### Returns
+    ///
+    /// The seeded row top-k
+    fn new() -> Self {
+        Self {
+            kernel: TopKKernel::new(
+                "seeded_row_topk",
+                &["d", "prev_idx", "prev_dist", "db_start"],
+                &["out_idx", "out_dist"],
+                "",
+                SEEDED_TOPK_HEAD,
+                SEEDED_TOPK_BOUND,
+                &format!("{SEEDED_TOPK_PREV}{ROW_TOPK_BODY}"),
+            ),
+        }
+    }
+
+    /// Queue the merge of one chunk's distances into the running top-k.
+    ///
+    /// ### Params
+    ///
+    /// * `d` - The `[rows, n]` distances of the chunk
+    /// * `prev` - Running `(indices, distances)`, both `[rows, k]`
+    /// * `db_start` - Database row of column 0
+    /// * `rows` - Number of rows
+    /// * `n` - Columns of the chunk
+    /// * `k` - Number kept
+    /// * `s` - Stream to run on
+    ///
+    /// ### Returns
+    ///
+    /// Lazy `(indices as u32, values)`, both `[rows, k]`, ascending
+    #[allow(clippy::too_many_arguments)]
+    fn apply(
+        &self,
+        d: &Array,
+        prev: &(Array, Array),
+        db_start: usize,
+        rows: usize,
+        n: usize,
+        k: usize,
+        s: &Stream,
+    ) -> Result<(Array, Array), AnnSearchErrors> {
+        let shape = [rows as i32, k as i32];
+        let start = Array::from_u32(&[db_start as u32], &[1]);
+        let mut out = self.kernel.pick(k).apply(
+            &[d, &prev.0, &prev.1, &start],
+            &[
+                OutputSpec {
+                    shape: &shape,
+                    dtype: MLX_UINT32,
+                },
+                OutputSpec {
+                    shape: &shape,
+                    dtype: MLX_FLOAT32,
+                },
+            ],
+            [32, rows as i32, 1],
+            [32, TOPK_ROWS_PER_GROUP, 1],
+            &[
+                ("K", k as i32),
+                ("N", n as i32),
+                ("VEC4", n.is_multiple_of(4) as i32),
+            ],
+            s,
+        )?;
+        let dist = out.pop().expect("kernel has two outputs");
+        let idx = out.pop().expect("kernel has two outputs");
+        Ok((idx, dist))
+    }
+}
+
 ////////////////////////
 // ExhaustiveIndexMlx //
 ////////////////////////
@@ -351,6 +469,8 @@ pub struct ExhaustiveIndexMlx {
     add_term: Array,
     /// Row top-k kernels, see [`RowTopK`]
     topk: RowTopK,
+    /// Seeded kernels for the later chunks, see [`SeededRowTopK`]
+    seeded: SeededRowTopK,
     /// Stream every op runs on. Declared last so it drops after the arrays.
     stream: Stream,
 }
@@ -451,6 +571,7 @@ impl ExhaustiveIndexMlx {
             db_t,
             add_term,
             topk: RowTopK::new("row_topk"),
+            seeded: SeededRowTopK::new(),
             stream,
         })
     }
@@ -509,7 +630,7 @@ impl ExhaustiveIndexMlx {
         Ok((indices, return_dist.then_some(distances)))
     }
 
-    /// Queue GEMM + top-k for one query tile.
+    /// Queue GEMM + top-k for one query tile, one database chunk at a time.
     ///
     /// ### Params
     ///
@@ -530,8 +651,26 @@ impl ExhaustiveIndexMlx {
     ) -> Result<(Array, Array), AnnSearchErrors> {
         let s = &self.stream;
         let q = Array::from_f32(q, &[n_q as i32, self.dim as i32]);
-        let d = Array::addmm(&self.add_term, &q, &self.db_t, alpha, 1.0, s)?;
-        self.topk.apply(&d, n_q, self.n, k, s)
+        let dim = self.dim as i32;
+        let mut run: Option<(Array, Array)> = None;
+        for start in (0..self.n).step_by(MLX_DB_CHUNK) {
+            let stop = (start + MLX_DB_CHUNK).min(self.n);
+            let (lo, hi) = (start as i32, stop as i32);
+            let db_t = self.db_t.slice(&[0, lo], &[dim, hi], s)?;
+            let d = if self.metric == Dist::Cosine {
+                Array::addmm(&self.add_term, &q, &db_t, alpha, 1.0, s)?
+            } else {
+                let add = self.add_term.slice(&[0, lo], &[1, hi], s)?;
+                Array::addmm(&add, &q, &db_t, alpha, 1.0, s)?
+            };
+            run = Some(match run {
+                None => self.topk.apply(&d, n_q, stop - start, k, s)?,
+                Some(prev) => self
+                    .seeded
+                    .apply(&d, &prev, start, n_q, stop - start, k, s)?,
+            });
+        }
+        Ok(run.expect("index is not empty"))
     }
 
     /// Run the tiled GEMM + top-k over already prepared queries.
@@ -561,7 +700,7 @@ impl ExhaustiveIndexMlx {
         }
 
         let dim = self.dim;
-        let tile = (MLX_DIST_TILE_BYTES / (self.n * size_of::<f32>())).max(1);
+        let tile = (MLX_DIST_TILE_BYTES / (self.n.min(MLX_DB_CHUNK) * size_of::<f32>())).max(1);
         // Euclidean ranks on `|x|^2 - 2 q.x`: `|q|^2` is constant per row and
         // the exact re-rank below supplies the true distance.
         let cosine = self.metric == Dist::Cosine;
@@ -722,6 +861,31 @@ mod tests {
     fn test_mlx_exhaustive_cosine_matches_cpu() {
         for k in K_SWEEP {
             check_against_cpu(Dist::Cosine, k);
+        }
+    }
+
+    /// The seeded kernel must agree with the CPU across an uneven second chunk,
+    /// at a K of each top-k flavour.
+    #[test]
+    fn test_mlx_exhaustive_multi_chunk_matches_cpu() {
+        let dim = 12;
+        let data = random_mat(MLX_DB_CHUNK + 1_003, dim, 11);
+        let queries = random_mat(40, dim, 12);
+        for metric in [Dist::SquaredEuclidean, Dist::Cosine] {
+            let mlx = ExhaustiveIndexMlx::new(data.as_ref(), metric, Verbosity::Quiet).unwrap();
+            let cpu = ExhaustiveIndex::new(data.as_ref(), metric, Verbosity::Quiet);
+            let (q_flat, nq, _) = queries.as_ref().into_row_major();
+            for k in [1, 10, 40] {
+                let (idx, _) = mlx
+                    .query_batch(queries.as_ref(), k, Verbosity::Quiet)
+                    .unwrap();
+                let truth = cpu
+                    .query_batch(&q_flat, nq, k, None, Verbosity::Quiet)
+                    .unwrap();
+                for (row, (cpu_idx, _)) in idx.iter().zip(truth.iter()) {
+                    assert_eq!(row, cpu_idx, "{metric:?} k {k}");
+                }
+            }
         }
     }
 

@@ -34,6 +34,14 @@ pub const SENTINEL: u32 = SENTINEL_PID as u32;
 /// busts.
 pub const CLUSTER_BUDGET_FRACTION: f64 = 0.6;
 
+/// Largest mean cluster size the planner proposes, overlap included.
+///
+/// The budget covers one binding, while a build holds many, so without this a
+/// large dataset gets clusters that each fit the device limit and together
+/// exhaust the memory of the machine. A fixed size rather than a share of the
+/// memory, which the backends do not all report. Not tuned.
+pub const MAX_MEAN_CLUSTER_SIZE: usize = 5_000_000;
+
 /// Largest `C` the planner will propose, and the most a split grows to.
 pub const MAX_CLUSTERS: usize = 4096;
 
@@ -417,7 +425,8 @@ where
     (members, offsets, dropped)
 }
 
-/// Smallest cluster count whose per-cluster working set fits `budget`.
+/// Smallest cluster count whose per-cluster working set fits `budget`, with
+/// clusters of at most [`MAX_MEAN_CLUSTER_SIZE`] points on average.
 ///
 /// ### Params
 ///
@@ -429,8 +438,9 @@ where
 ///
 /// ### Returns
 ///
-/// 1 when `n` fits without overlap, else the smallest `C` in
-/// `2..=MAX_CLUSTERS` that fits, saturating at `MAX_CLUSTERS`.
+/// 1 when `n` fits `budget` without overlap, whatever its size, else the
+/// smallest `C` in `2..=MAX_CLUSTERS` that meets both, saturating at
+/// `MAX_CLUSTERS`.
 pub fn smallest_cluster_count(
     n: usize,
     overlap: usize,
@@ -442,7 +452,10 @@ pub fn smallest_cluster_count(
     }
     let overlap = overlap.max(1);
     (2..MAX_CLUSTERS)
-        .find(|&c| bytes_for((overlap * n).div_ceil(c)) <= budget)
+        .find(|&c| {
+            let mean = (overlap * n).div_ceil(c);
+            mean <= MAX_MEAN_CLUSTER_SIZE && bytes_for(mean) <= budget
+        })
         .unwrap_or(MAX_CLUSTERS)
 }
 
@@ -877,6 +890,18 @@ mod tests {
         // Overlap 0 counts as 1.
         assert_eq!(smallest_cluster_count(101, 0, 100, bytes), 2);
         assert_eq!(smallest_cluster_count(101, 2, 0, bytes), MAX_CLUSTERS);
+    }
+
+    #[test]
+    fn test_smallest_cluster_count_caps_the_mean_size() {
+        let n = 24_000_000;
+        // Fits as one build: the cap does not force a split.
+        assert_eq!(smallest_cluster_count(n, 2, n, |m| m), 1);
+        // Just over budget: two clusters would fit it, the cap asks for more.
+        assert_eq!(smallest_cluster_count(n, 1, n - 1, |m| m), 5);
+        assert_eq!(smallest_cluster_count(n, 2, n - 1, |m| m), 10);
+        // A budget tighter than the cap still decides.
+        assert_eq!(smallest_cluster_count(n, 2, 1_000_000, |m| m), 48);
     }
 
     #[test]

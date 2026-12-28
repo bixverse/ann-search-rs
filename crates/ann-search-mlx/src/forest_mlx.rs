@@ -170,30 +170,34 @@ pub(crate) fn forest_init_mlx(
     let merge_params = ctx.params(0, 0, false);
     let p_shape = [n as i32, MLX_MAX_PROPOSALS as i32];
 
+    // `[batch_trees * max_depth, n]`: every level's projections contiguous.
+    let project = |batch_start: usize| -> Result<Option<Array>, AnnSearchErrors> {
+        if max_depth == 0 || batch_start >= n_trees {
+            return Ok(None);
+        }
+        let rows = trees_per_batch.min(n_trees - batch_start) * max_depth;
+        let off = batch_start * max_depth * dim_padded;
+        let proj = Array::from_f32(
+            &projections[off..off + rows * dim_padded],
+            &[rows as i32, dim_padded as i32],
+        );
+        let zero = Array::scalar_f32(0.0);
+        let d = Array::addmm(&zero, &proj, &vecs_t, 1.0, 0.0, &ctx.stream)?;
+        eval_all(&[&d], true)?;
+        Ok(Some(d))
+    };
+    let mut queued = project(0)?;
+
     for batch_start in (0..n_trees).step_by(trees_per_batch) {
         let batch_trees = trees_per_batch.min(n_trees - batch_start);
 
-        // `[batch_trees * max_depth, n]`: every level's projections contiguous.
-        let dots = if max_depth > 0 {
-            let rows = batch_trees * max_depth;
-            let off = batch_start * max_depth * dim_padded;
-            let proj = Array::from_f32(
-                &projections[off..off + rows * dim_padded],
-                &[rows as i32, dim_padded as i32],
-            );
-            let d = Array::addmm(
-                &Array::scalar_f32(0.0),
-                &proj,
-                &vecs_t,
-                1.0,
-                0.0,
-                &ctx.stream,
-            )?;
-            eval_all(&[&d], false)?;
-            Some(d)
-        } else {
-            None
-        };
+        let dots = queued.take();
+        if let Some(d) = &dots {
+            eval_all(&[d], false)?;
+        }
+        // Ahead of this batch's leaf join, so the host partitions the next
+        // batch while the device joins this one.
+        queued = project(batch_start + trees_per_batch)?;
         let batch_dots: &[f32] = match &dots {
             Some(d) => d.as_f32()?,
             None => &[],
@@ -250,11 +254,13 @@ pub(crate) fn forest_init_mlx(
             &ctx.stream,
         )?);
         let (next, _) = ctx.merge(&g, &(pi, pd, pc), &merge_params)?;
-        // Evaluate per batch: left lazy, the graph keeps every batch's
+        // One batch in flight: left lazy, the graph keeps every batch's
         // proposals and intermediate graphs alive until the first eval.
-        g = next;
         eval_all(&[&g.0, &g.1], false)?;
+        g = next;
+        eval_all(&[&g.0, &g.1], true)?;
     }
+    eval_all(&[&g.0, &g.1], false)?;
     if verbosity.detailed_verbosity() {
         println!(
             " Built forest ({n_trees} trees, max depth {max_depth}, max leaf {max_leaf}) in {:.2?}",

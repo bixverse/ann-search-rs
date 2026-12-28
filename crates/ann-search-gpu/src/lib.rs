@@ -322,6 +322,32 @@ pub fn plan_db_chunk(n_q: usize, elem_bytes: usize, limits: &GpuLimits) -> usize
     DB_CHUNK_SIZE.min(affordable as usize).max(1)
 }
 
+/// Cube width of the fused exhaustive top-k kernel.
+///
+/// Each thread keeps `k` distances and ids in shared memory. The width halves
+/// from [`WORKGROUP_SIZE_X`] until the lists take at most half the budget, so
+/// two cubes stay resident per core.
+///
+/// ### Params
+///
+/// * `k` - Neighbours per query
+/// * `elem_bytes` - Size of the float element type in bytes
+/// * `limits` - Device limits from `GpuLimits::from_client`
+///
+/// ### Returns
+///
+/// Threads per cube, or `None` when not even one list fits.
+pub fn plan_flash_topk(k: usize, elem_bytes: usize, limits: &GpuLimits) -> Option<u32> {
+    let mut wg = WORKGROUP_SIZE_X;
+    while wg > 0 {
+        if wg as usize * k * (elem_bytes + 4) <= limits.max_shared_bytes / 2 {
+            return Some(wg);
+        }
+        wg /= 2;
+    }
+    None
+}
+
 /// Shared-memory staging plan for the NNDescent local-join kernel.
 ///
 /// Produced by [`plan_local_join_staging`] and handed to the kernel as comptime
@@ -859,6 +885,27 @@ mod tests {
         assert!(chunk >= 1);
         let bytes = (QUERY_CHUNK_SIZE * chunk * 4) as u64;
         assert!(bytes <= l.max_binding_bytes, "still over the binding limit");
+    }
+
+    // -- plan_flash_topk --
+
+    #[test]
+    fn test_plan_flash_topk_fits_half_of_every_budget() {
+        for shared in [16_384usize, 32_768, 49_152, 65_536] {
+            let l = GpuLimits {
+                max_shared_bytes: shared,
+                ..apple()
+            };
+            for elem in [4usize, 8] {
+                for k in [1usize, 15, 32, 33, 100, 1000] {
+                    if let Some(wg) = plan_flash_topk(k, elem, &l) {
+                        assert!(wg as usize * k * (elem + 4) <= shared / 2);
+                    }
+                }
+                assert_eq!(plan_flash_topk(shared, elem, &l), None);
+            }
+        }
+        assert_eq!(plan_flash_topk(32, 4, &apple()), Some(WORKGROUP_SIZE_X));
     }
 
     // -- staging plans --

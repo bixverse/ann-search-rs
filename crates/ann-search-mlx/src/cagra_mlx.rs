@@ -20,12 +20,13 @@
 //! search falls back to the medoid plus random nodes.
 
 use rand::{rngs::SmallRng, Rng, SeedableRng};
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use crate::ffi::*;
 use crate::prelude::*;
 use ann_search_core::utils::rp_forest::{flatten_router, FlatRouter, ForestRouter};
-use ann_search_core::utils::DimensionValidation;
+use ann_search_core::utils::{unpack_knn_rows, DimensionValidation};
 
 ////////////
 // Consts //
@@ -166,8 +167,10 @@ const BEAM_SOURCE: &str = r#"
     }
 
     // Visited-set insert. NEW is true only for the lane that claimed the slot.
+    // Neighbours have close ids, since the rows are stored in leaf order; the
+    // multiply keeps them from piling up in one run of the linear probing.
     #define HASH_INSERT(ID, NEW) { \
-        uint hs_ = (ID) & HMASK; \
+        uint hs_ = (((ID) * 0x9E3779B1u) >> 16) & HMASK; \
         NEW = false; \
         for (uint ha_ = 0; ha_ < HASH; ) { \
             uint ex_ = SENT; \
@@ -1024,12 +1027,12 @@ impl CagraSearchMlx {
     ) -> KnnResult<f32> {
         let params = query_params.unwrap_or_else(|| CagraMlxSearchParams::from_k(k));
         let n_entry = params.get_n_entry();
-        let entries = match entry_points {
+        let entries: Cow<[u32]> = match entry_points {
             Some(e) => {
                 assert_eq!(e.len(), self.n * n_entry, "entry points per vector");
-                e.to_vec()
+                e.into()
             }
-            None => self_entry_points(&self.nav_graph, self.degree, self.n, n_entry, seed),
+            None => self_entry_points(&self.nav_graph, |&p| p, self.degree, self.n, n_entry, seed).into(),
         };
         // The device vectors double as the queries: no re-upload.
         self.run(
@@ -1223,21 +1226,9 @@ impl CagraSearchMlx {
         let mut distances = Vec::with_capacity(n_queries);
         for (idx, dist) in &pending {
             eval_all(&[idx, dist], false)?;
-            for (ir, dr) in idx
-                .as_u32()?
-                .chunks_exact(k)
-                .zip(dist.as_f32()?.chunks_exact(k))
-            {
-                let (i, d): (Vec<usize>, Vec<f32>) = ir
-                    .iter()
-                    .zip(dr)
-                    .filter(|(&j, _)| (j as usize) < self.n)
-                    // Cosine can round a self-distance to just under zero.
-                    .map(|(&j, &v)| (j as usize, v.max(0.0)))
-                    .unzip();
-                indices.push(i);
-                distances.push(d);
-            }
+            let (i, d) = unpack_knn_rows(idx.as_u32()?, dist.as_f32()?, k, self.n);
+            indices.extend(i);
+            distances.extend(d);
         }
         Ok((indices, distances))
     }
@@ -1674,6 +1665,7 @@ mod tests {
 mod wgpu_tests {
     use super::tests::{brute_force, recall};
     use super::*;
+    use ann_search_core::utils::{ids_to_input, rows_to_input_order};
     use ann_search_gpu::cagra_gpu_search::CagraGpuSearchParams;
     use ann_search_gpu::nndescent_gpu::NNDescentGpu;
     use cubecl::wgpu::WgpuDevice;
@@ -1707,8 +1699,9 @@ mod wgpu_tests {
             WgpuDevice::default().clone().into(),
         )
         .unwrap();
+        // The raw graph is in stored ids, so this searcher is too.
         let s = CagraSearchMlx::new(
-            base,
+            &index.vectors_flat,
             n,
             dim,
             metric,
@@ -1726,18 +1719,21 @@ mod wgpu_tests {
             let mp = CagraMlxSearchParams::new(Some(bw), Some(iters), None, Some(expand), None);
             let entries = index.query_entry_points(queries, nq, gp.get_n_entry());
             let (wgpu_idx, _) = index.query_batch_gpu(queries, nq, Some(gp), k, 42).unwrap();
-            let (mlx_idx, _) = s
+            let (mut mlx_idx, _) = s
                 .search(queries, nq, k, Some(mp), Some(&entries), 42)
                 .unwrap();
+            ids_to_input(&mut mlx_idx, index.original_ids());
             let (rw, rm) = (recall(&truth, &wgpu_idx), recall(&truth, &mlx_idx));
             println!("{metric:?} beam {bw} query recall: wgpu {rw:.4}, mlx {rm:.4}");
             assert!((rw - rm).abs() < 0.01, "wgpu {rw} mlx {rm}");
         }
 
         let knn_rows: Vec<u32> = index.knn_graph().iter().map(|&(p, _)| p).collect();
-        let self_entries = self_entry_points(&knn_rows, index.k, n, N_ENTRY_POINTS_MLX, 42);
+        let self_entries = self_entry_points(&knn_rows, |&p| p, index.k, n, N_ENTRY_POINTS_MLX, 42);
         let (wgpu_self, _) = index.self_query_gpu(k, None, 42).unwrap();
-        let (mlx_self, _) = s.self_search(k, None, Some(&self_entries), 42).unwrap();
+        let (mut mlx_self, _) = s.self_search(k, None, Some(&self_entries), 42).unwrap();
+        ids_to_input(&mut mlx_self, index.original_ids());
+        let mlx_self = rows_to_input_order(mlx_self, index.original_ids());
         let truth = brute_force(base, base, dim, k, cosine);
         let (rw, rm) = (recall(&truth, &wgpu_self), recall(&truth, &mlx_self));
         println!("{metric:?} self recall: wgpu {rw:.4}, mlx {rm:.4}");

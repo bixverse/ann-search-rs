@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use std::time::Instant;
 use thousands::*;
 
-use crate::ffi::{clear_cache, max_buffer_length, Stream};
+use crate::ffi::{clear_cache, max_buffer_length, memory_budget, Stream};
 use crate::k_means_mlx::train_centroids_mlx;
 use crate::nndescent_mlx::{
     build_knn_graph_mlx, nndescent_core_mlx, KnnGraphMlx, NnDescentCfgMlx, NndOutputMlx,
@@ -36,8 +36,8 @@ use ann_search_core::utils::SEED_MIX_32;
 #[derive(Clone, Copy, Debug)]
 pub struct ClusteredBuildParamsMlx {
     /// Clusters to start the partition from. `None` derives it from the
-    /// device's largest buffer via [`plan_cluster_count_mlx`] and splits any
-    /// cluster that outgrows it. `Some(c)` is taken as given: the membership
+    /// device's largest buffer and recommended working set via
+    /// [`plan_cluster_count_mlx`] and splits any cluster that outgrows it. `Some(c)` is taken as given: the membership
     /// cap and the split target are sized from `c`, not from the device, so
     /// the caller guarantees that `n_assign * n / c` points (plus headroom)
     /// fit one buffer. `Some(1)` runs the unbatched build.
@@ -93,6 +93,17 @@ impl Default for ClusteredBuildParamsMlx {
 // Planning //
 //////////////
 
+/// Share of the working set the estimated memory of an unbatched build may
+/// use. The estimate leaves out the smaller buffers, and other programs need
+/// memory too.
+const BUILD_MEMORY_FRACTION: f64 = 0.85;
+
+/// Share of the working set one cluster may use at its largest.
+///
+/// The vectors and the merged graph of the whole dataset stay in the same
+/// memory while the clusters build. Not tuned.
+const CLUSTER_MEMORY_FRACTION: f64 = 0.5;
+
 /// Bytes of the largest single MLX buffer NN-Descent allocates for `m` points.
 ///
 /// The candidates are the padded vectors, one graph plane and one proposal
@@ -115,11 +126,37 @@ pub fn cluster_buffer_bytes_mlx(m: usize, dim: usize, build_k: usize) -> usize {
     vectors.max(graph).max(proposals)
 }
 
-/// Smallest cluster count whose largest buffer fits `max_buffer` with
-/// headroom.
+/// Estimated peak memory of one NN-Descent build over `m` points, host and
+/// device together, since they share it.
 ///
-/// A pure function of the buffer limit, so it is host-testable without a
-/// device.
+/// A worst case, taken from the forest init: the buffers of one batch may still
+/// be waiting for release when the next one allocates, so it counts two sets of
+/// proposals and two graphs. Many builds stay well below it. The vectors are held by the
+/// caller, by the graph being built, by the padded copy and by the device.
+///
+/// ### Params
+///
+/// * `m` - Points in the build
+/// * `dim` - Embedding dimensionality, before padding
+/// * `build_k` - NN-Descent working degree
+///
+/// ### Returns
+///
+/// Estimated bytes.
+pub fn build_memory_bytes_mlx(m: usize, dim: usize, build_k: usize) -> usize {
+    let vectors = 4 * dim.next_multiple_of(4) * 4;
+    // Ids and distances, 4 bytes each.
+    let graphs = 2 * build_k * 8;
+    let proposals = 2 * MLX_MAX_PROPOSALS * 8;
+    m * (vectors + graphs + proposals)
+}
+
+/// Smallest cluster count that fits the device's buffer limit with headroom
+/// and its working set.
+///
+/// The dataset stays whole while its largest buffer and its estimated build
+/// memory ([`build_memory_bytes_mlx`]) fit. A pure function of the two limits, so it is host-testable
+/// without a device.
 ///
 /// ### Params
 ///
@@ -128,6 +165,7 @@ pub fn cluster_buffer_bytes_mlx(m: usize, dim: usize, build_k: usize) -> usize {
 /// * `build_k` - NN-Descent working degree
 /// * `overlap` - Clusters each point joins
 /// * `max_buffer` - Largest buffer the device accepts, in bytes
+/// * `working_set` - Memory the device recommends staying within, in bytes
 ///
 /// ### Returns
 ///
@@ -138,11 +176,21 @@ pub fn plan_cluster_count_mlx(
     build_k: usize,
     overlap: usize,
     max_buffer: usize,
+    working_set: usize,
 ) -> usize {
     let budget = (max_buffer as f64 * CLUSTER_BUDGET_FRACTION) as usize;
-    smallest_cluster_count(n, overlap, budget, |m| {
+    let by_buffer = smallest_cluster_count(n, overlap, budget, |m| {
         cluster_buffer_bytes_mlx(m, dim, build_k)
-    })
+    });
+    let whole = (working_set as f64 * BUILD_MEMORY_FRACTION) as usize;
+    if build_memory_bytes_mlx(n, dim, build_k) <= whole {
+        return by_buffer;
+    }
+    let budget = (working_set as f64 * CLUSTER_MEMORY_FRACTION * CLUSTER_BUDGET_FRACTION) as usize;
+    let by_memory = smallest_cluster_count(n, overlap, budget, |m| {
+        build_memory_bytes_mlx(m, dim, build_k)
+    });
+    by_buffer.max(by_memory)
 }
 
 //////////
@@ -209,10 +257,13 @@ pub fn build_clustered_knn_graph_mlx(
     // No reported limit: plan as if everything fits, which is what the
     // unbatched path assumes anyway.
     let max_buffer = max_buffer_length().unwrap_or(usize::MAX);
+    let working_set = memory_budget().map_or(usize::MAX, |(_, budget)| budget);
 
     let n_clusters = params
         .n_clusters
-        .unwrap_or_else(|| plan_cluster_count_mlx(n, dim, build_k, n_assign, max_buffer))
+        .unwrap_or_else(|| {
+            plan_cluster_count_mlx(n, dim, build_k, n_assign, max_buffer, working_set)
+        })
         .clamp(1, n.max(1));
     let n_assign = n_assign.min(n_clusters);
 
@@ -481,19 +532,43 @@ mod tests {
 
     #[test]
     fn test_plan_cluster_count_mlx_returns_one_when_the_dataset_fits() {
-        assert_eq!(plan_cluster_count_mlx(1_000_000, 32, 45, 2, 1 << 34), 1);
+        assert_eq!(
+            plan_cluster_count_mlx(1_000_000, 32, 45, 2, 1 << 34, usize::MAX),
+            1
+        );
     }
 
     #[test]
     fn test_plan_cluster_count_mlx_fits_at_c_and_not_at_c_minus_one() {
         let (n, dim, build_k, overlap) = (10_000_000usize, 32usize, 45usize, 2usize);
         let max_buffer = 1usize << 31;
-        let c = plan_cluster_count_mlx(n, dim, build_k, overlap, max_buffer);
+        let c = plan_cluster_count_mlx(n, dim, build_k, overlap, max_buffer, usize::MAX);
         let budget = (max_buffer as f64 * CLUSTER_BUDGET_FRACTION) as usize;
         assert!(c > 1);
         let at = |c: usize| cluster_buffer_bytes_mlx((overlap * n).div_ceil(c), dim, build_k);
         assert!(at(c) <= budget);
         assert!(at(c - 1) > budget);
+    }
+
+    #[test]
+    fn test_plan_cluster_count_mlx_clusters_past_the_working_set() {
+        let (dim, build_k, overlap) = (50usize, 21usize, 2usize);
+        let (gib, max_buffer) = (1usize << 30, usize::MAX);
+        for working_set in [11 * gib, 24 * gib, 52 * gib, 100 * gib] {
+            let whole = (working_set as f64 * BUILD_MEMORY_FRACTION) as usize;
+            let largest = whole / build_memory_bytes_mlx(1, dim, build_k);
+            let plan = |n: usize| {
+                plan_cluster_count_mlx(n, dim, build_k, overlap, max_buffer, working_set)
+            };
+            assert_eq!(plan(largest), 1);
+
+            let n = largest + 1;
+            let mean = (overlap * n).div_ceil(plan(n));
+            let cap = (mean as f64 / CLUSTER_BUDGET_FRACTION) as usize;
+            assert!(plan(n) > 1);
+            assert!(mean <= MAX_MEAN_CLUSTER_SIZE);
+            assert!(build_memory_bytes_mlx(cap, dim, build_k) <= working_set / 2);
+        }
     }
 
     #[test]
