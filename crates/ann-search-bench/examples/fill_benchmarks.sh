@@ -205,7 +205,7 @@ case "$KIND" in
         BENCHMARKS=(
             "mlx gridsearch_mlx mlx $CORE_LARGE"
             "cagra_mlx gridsearch_cagra_mlx mlx $CORE_LARGE"
-            "mlx_knn bench_mlx_nndescent gpu,mlx
+            "mlx_knn bench_mlx_nndescent gpu,mlx,synthetic
                 euclidean:lowrank:32:250000 euclidean:lowrank:64:250000 euclidean:lowrank:32:500000
                 euclidean:lowrank:64:500000 euclidean:lowrank:32:1000000
                 euclidean:lowrank:64:1000000"
