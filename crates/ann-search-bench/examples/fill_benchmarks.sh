@@ -125,332 +125,128 @@ render() {
     ' "$TEMPLATE" > "$OUTPUT"
 }
 
+# Each entry is "name example features cases...". A case is
+# distance:data:dim[:n_samples][/intrinsic_dim]; its table is tagged name:case,
+# without the intrinsic dimension.
+CORE_L1="
+    euclidean:gaussian:32 cosine:gaussian:32 manhattan:gaussian:32 euclidean:correlated:32
+    euclidean:lowrank:32 euclidean:cell:128
+"
+CORE_LARGE="
+    euclidean:gaussian:32 cosine:gaussian:32 euclidean:correlated:32 euclidean:lowrank:32
+    euclidean:cell:128 euclidean:cell:64:250000 euclidean:cell:128:250000 euclidean:cell:64:500000
+    euclidean:cell:128:500000
+"
+CORE_COSINE_CELL="
+    euclidean:gaussian:32 cosine:gaussian:32 euclidean:correlated:32 euclidean:lowrank:32
+    euclidean:cell:128 cosine:cell:128
+"
+CORE_LOWRANK128="
+    euclidean:gaussian:32 cosine:gaussian:32 euclidean:correlated:32 euclidean:lowrank:32
+    euclidean:lowrank:128
+"
+NSG_LARGE="
+    euclidean:cell:128:250000 euclidean:cell:128:500000
+"
+CLUSTERED="
+    euclidean:lowrank:32:250000 euclidean:lowrank:64:250000 euclidean:lowrank:32:500000
+"
+HIGH_DIM_64="
+    euclidean:correlated:256:50000 euclidean:lowrank:256:50000/32 euclidean:embedding:256:50000
+    euclidean:correlated:512:50000 euclidean:lowrank:512:50000/64 euclidean:embedding:512:50000
+    euclidean:correlated:768:50000 euclidean:lowrank:768:50000/64 euclidean:embedding:768:50000
+"
+HIGH_DIM="
+    euclidean:correlated:256:50000 euclidean:lowrank:256:50000/32 euclidean:embedding:256:50000
+    euclidean:correlated:512:50000 euclidean:lowrank:512:50000/64 euclidean:embedding:512:50000
+    euclidean:correlated:768:50000 euclidean:lowrank:768:50000/128 euclidean:embedding:768:50000
+"
+DIM_512="
+    euclidean:correlated:512:50000 euclidean:lowrank:512:50000/64 euclidean:embedding:512:50000
+    cosine:embedding:512:50000
+"
+CORE="
+    euclidean:gaussian:32 cosine:gaussian:32 euclidean:correlated:32 euclidean:lowrank:32
+    euclidean:cell:128
+"
+
 case "$KIND" in
     standard)
         BENCHMARKS=(
-            # annoy
-            "annoy:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_annoy --release -- --distance euclidean"
-            "annoy:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_annoy --release -- --distance cosine"
-            "annoy:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_annoy --release -- --distance euclidean --data correlated"
-            "annoy:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_annoy --release -- --distance euclidean --data lowrank"
-            "annoy:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_annoy --release -- --distance euclidean --data cell --dim 128"
-
-            # balltree
-            "balltree:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_balltree --release -- --distance euclidean"
-            "balltree:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_balltree --release -- --distance cosine"
-            "balltree:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_balltree --release -- --distance euclidean --data correlated"
-            "balltree:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_balltree --release -- --distance euclidean --data lowrank"
-            "balltree:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_balltree --release -- --distance euclidean --data cell --dim 128"
-
-            # hnsw
-            "hnsw:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_hnsw --release -- --distance euclidean"
-            "hnsw:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_hnsw --release -- --distance cosine"
-            "hnsw:manhattan:gaussian:32|cargo run -p ann-search-bench --example gridsearch_hnsw --release -- --distance manhattan"
-            "hnsw:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_hnsw --release -- --distance euclidean --data correlated"
-            "hnsw:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_hnsw --release -- --distance euclidean --data lowrank"
-            "hnsw:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_hnsw --release -- --distance euclidean --data cell --dim 128"
-
-            # ivf
-            "ivf:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_ivf --release -- --distance euclidean"
-            "ivf:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_ivf --release -- --distance cosine"
-            "ivf:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_ivf --release -- --distance euclidean --data correlated"
-            "ivf:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_ivf --release -- --distance euclidean --data lowrank"
-            "ivf:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_ivf --release -- --distance euclidean --data cell --dim 128"
-
-            # kd_forest
-            "kd_forest:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_kd_forest --release -- --distance euclidean"
-            "kd_forest:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_kd_forest --release -- --distance cosine"
-            "kd_forest:manhattan:gaussian:32|cargo run -p ann-search-bench --example gridsearch_kd_forest --release -- --distance manhattan"
-            "kd_forest:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_kd_forest --release -- --distance euclidean --data correlated"
-            "kd_forest:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_kd_forest --release -- --distance euclidean --data lowrank"
-            "kd_forest:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_kd_forest --release -- --distance euclidean --data cell --dim 128"
-
-            # kmknn
-            "kmknn:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_kmknn --release -- --distance euclidean"
-            "kmknn:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_kmknn --release -- --distance cosine"
-            "kmknn:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_kmknn --release -- --distance euclidean --data correlated"
-            "kmknn:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_kmknn --release -- --distance euclidean --data lowrank"
-            "kmknn:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_kmknn --release -- --distance euclidean --data cell --dim 128"
-
-            # lsh
-            "lsh:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_lsh --release -- --distance euclidean"
-            "lsh:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_lsh --release -- --distance cosine"
-            "lsh:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_lsh --release -- --distance euclidean --data correlated"
-            "lsh:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_lsh --release -- --distance euclidean --data lowrank"
-            "lsh:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_lsh --release -- --distance euclidean --data cell --dim 128"
-
-            # nndescent
-            "nndescent:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_nndescent --release -- --distance euclidean"
-            "nndescent:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_nndescent --release -- --distance cosine"
-            "nndescent:manhattan:gaussian:32|cargo run -p ann-search-bench --example gridsearch_nndescent --release -- --distance manhattan"
-            "nndescent:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_nndescent --release -- --distance euclidean --data correlated"
-            "nndescent:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_nndescent --release -- --distance euclidean --data lowrank"
-            "nndescent:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_nndescent --release -- --distance euclidean --data cell --dim 128"
-
-            # soar
-            "soar:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_soar --release -- --distance euclidean"
-            "soar:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_soar --release -- --distance cosine"
-            "soar:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_soar --release -- --distance euclidean --data correlated"
-            "soar:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_soar --release -- --distance euclidean --data lowrank"
-            "soar:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_soar --release -- --distance euclidean --data cell --dim 128"
-            "soar:cosine:cell:128|cargo run -p ann-search-bench --example gridsearch_soar --release -- --distance cosine --data cell --dim 128"
-
-            # nsg
-            "nsg:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_nsg --release -- --distance euclidean"
-            "nsg:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_nsg --release -- --distance cosine"
-            "nsg:manhattan:gaussian:32|cargo run -p ann-search-bench --example gridsearch_nsg --release -- --distance manhattan"
-            "nsg:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_nsg --release -- --distance euclidean --data correlated"
-            "nsg:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_nsg --release -- --distance euclidean --data lowrank"
-            "nsg:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_nsg --release -- --distance euclidean --data cell --dim 128"
-
-            # pipnn
-            "pipnn:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_pipnn --release -- --distance euclidean"
-            "pipnn:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_pipnn --release -- --distance cosine"
-            "pipnn:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_pipnn --release -- --distance euclidean --data correlated"
-            "pipnn:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_pipnn --release -- --distance euclidean --data lowrank"
-            "pipnn:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_pipnn --release -- --distance euclidean --data cell --dim 128"
-
-            # rnn_descent
-            "rnn_descent:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_rnn_descent --release -- --distance euclidean"
-            "rnn_descent:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_rnn_descent --release -- --distance cosine"
-            "rnn_descent:manhattan:gaussian:32|cargo run -p ann-search-bench --example gridsearch_rnn_descent --release -- --distance manhattan"
-            "rnn_descent:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_rnn_descent --release -- --distance euclidean --data correlated"
-            "rnn_descent:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_rnn_descent --release -- --distance euclidean --data lowrank"
-            "rnn_descent:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_rnn_descent --release -- --distance euclidean --data cell --dim 128"
-
-             # vamana
-             "vamana:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_vamana --release -- --distance euclidean"
-             "vamana:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_vamana --release -- --distance cosine"
-             "vamana:manhattan:gaussian:32|cargo run -p ann-search-bench --example gridsearch_vamana --release -- --distance manhattan"
-             "vamana:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_vamana --release -- --distance euclidean --data correlated"
-             "vamana:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_vamana --release -- --distance euclidean --data lowrank"
-             "vamana:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_vamana --release -- --distance euclidean --data cell --dim 128"
+            "annoy gridsearch_annoy - $CORE"
+            "balltree gridsearch_balltree - $CORE"
+            "hnsw gridsearch_hnsw - $CORE_L1"
+            "ivf gridsearch_ivf - $CORE"
+            "kd_forest gridsearch_kd_forest - $CORE_L1"
+            "kmknn gridsearch_kmknn - $CORE"
+            "lsh gridsearch_lsh - $CORE"
+            "nndescent gridsearch_nndescent - $CORE_L1"
+            "soar gridsearch_soar - $CORE_COSINE_CELL"
+            "nsg gridsearch_nsg - $CORE_L1"
+            "pipnn gridsearch_pipnn - $CORE"
+            "rnn_descent gridsearch_rnn_descent - $CORE_L1"
+            "vamana gridsearch_vamana - $CORE_L1"
         )
         ;;
     gpu)
         BENCHMARKS=(
-            # standard patterns
-            "gpu:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_gpu --release --features gpu -- --distance euclidean"
-            "gpu:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_gpu --release --features gpu -- --distance cosine"
-            "gpu:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_gpu --release --features gpu -- --distance euclidean --data correlated"
-            "gpu:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_gpu --release --features gpu -- --distance euclidean --data lowrank"
-            "gpu:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_gpu --release --features gpu -- --distance euclidean --data cell --dim 128"
-
-            # CPU IVF baselines at larger sizes
-            "ivf:euclidean:cell:64:250000|cargo run -p ann-search-bench --example gridsearch_ivf --release -- --distance euclidean --data cell --n-samples 250000 --dim 64"
-            "ivf:euclidean:cell:128:250000|cargo run -p ann-search-bench --example gridsearch_ivf --release -- --distance euclidean --data cell --n-samples 250000 --dim 128"
-            "ivf:euclidean:cell:64:500000|cargo run -p ann-search-bench --example gridsearch_ivf --release -- --distance euclidean --data cell --n-samples 500000 --dim 64"
-            "ivf:euclidean:cell:128:500000|cargo run -p ann-search-bench --example gridsearch_ivf --release -- --distance euclidean --data cell --n-samples 500000 --dim 128"
-
-            # GPU IVF at larger sizes
-            "gpu:euclidean:cell:64:250000|cargo run -p ann-search-bench --example gridsearch_gpu --release --features gpu -- --distance euclidean --data cell --n-samples 250000 --dim 64"
-            "gpu:euclidean:cell:128:250000|cargo run -p ann-search-bench --example gridsearch_gpu --release --features gpu -- --distance euclidean --data cell --n-samples 250000 --dim 128"
-            "gpu:euclidean:cell:64:500000|cargo run -p ann-search-bench --example gridsearch_gpu --release --features gpu -- --distance euclidean --data cell --n-samples 500000 --dim 64"
-            "gpu:euclidean:cell:128:500000|cargo run -p ann-search-bench --example gridsearch_gpu --release --features gpu -- --distance euclidean --data cell --n-samples 500000 --dim 128"
-
-            # CAGRA
-
-            # standard patterns
-            "cagra:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_cagra --release --features gpu -- --distance euclidean"
-            "cagra:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_cagra --release --features gpu -- --distance cosine"
-            "cagra:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_cagra --release --features gpu -- --distance euclidean --data correlated"
-            "cagra:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_cagra --release --features gpu -- --distance euclidean --data lowrank"
-            "cagra:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_cagra --release --features gpu -- --distance euclidean --data cell --dim 128"
-
-            # CAGRA at larger sizes
-            "cagra:euclidean:cell:64:250000|cargo run -p ann-search-bench --example gridsearch_cagra --release --features gpu -- --distance euclidean --data cell --n-samples 250000 --dim 64"
-            "cagra:euclidean:cell:128:250000|cargo run -p ann-search-bench --example gridsearch_cagra --release --features gpu -- --distance euclidean --data cell --n-samples 250000 --dim 128"
-            "cagra:euclidean:cell:64:500000|cargo run -p ann-search-bench --example gridsearch_cagra --release --features gpu -- --distance euclidean --data cell --n-samples 500000 --dim 64"
-            "cagra:euclidean:cell:128:500000|cargo run -p ann-search-bench --example gridsearch_cagra --release --features gpu -- --distance euclidean --data cell --n-samples 500000 --dim 128"
-
-            # NSG CPU/GPU
-            "nsg_cpu:euclidean:cell:128:250000|cargo run -p ann-search-bench --example gridsearch_nsg --release -- --distance euclidean --data cell --n-samples 250000 --dim 128"
-            "nsg_gpu:euclidean:cell:128:250000|cargo run -p ann-search-bench --example gridsearch_nsg_gpu --features gpu --release -- --distance euclidean --data cell --n-samples 250000 --dim 128"
-            "nsg_cpu:euclidean:cell:128:500000|cargo run -p ann-search-bench --example gridsearch_nsg --release -- --distance euclidean --data cell --n-samples 500000 --dim 128"
-            "nsg_gpu:euclidean:cell:128:500000|cargo run -p ann-search-bench --example gridsearch_nsg_gpu --features gpu --release -- --distance euclidean --data cell --n-samples 500000 --dim 128"
-
+            "gpu gridsearch_gpu gpu $CORE_LARGE"
+            # CPU baselines at larger sizes
+            "ivf gridsearch_ivf -
+                euclidean:cell:64:250000 euclidean:cell:128:250000 euclidean:cell:64:500000
+                euclidean:cell:128:500000"
+            "cagra gridsearch_cagra gpu $CORE_LARGE"
+            "nsg_cpu gridsearch_nsg - $NSG_LARGE"
+            "nsg_gpu gridsearch_nsg_gpu gpu $NSG_LARGE"
         )
         ;;
     mlx)
         # Needs mlx-c installed; not part of --kind all.
         BENCHMARKS=(
-            "mlx:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_mlx --release --features mlx -- --distance euclidean"
-            "mlx:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_mlx --release --features mlx -- --distance cosine"
-            "mlx:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_mlx --release --features mlx -- --distance euclidean --data correlated"
-            "mlx:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_mlx --release --features mlx -- --distance euclidean --data lowrank"
-            "mlx:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_mlx --release --features mlx -- --distance euclidean --data cell --dim 128"
-            "mlx:euclidean:cell:64:250000|cargo run -p ann-search-bench --example gridsearch_mlx --release --features mlx -- --distance euclidean --data cell --n-samples 250000 --dim 64"
-            "mlx:euclidean:cell:128:250000|cargo run -p ann-search-bench --example gridsearch_mlx --release --features mlx -- --distance euclidean --data cell --n-samples 250000 --dim 128"
-            "mlx:euclidean:cell:64:500000|cargo run -p ann-search-bench --example gridsearch_mlx --release --features mlx -- --distance euclidean --data cell --n-samples 500000 --dim 64"
-            "mlx:euclidean:cell:128:500000|cargo run -p ann-search-bench --example gridsearch_mlx --release --features mlx -- --distance euclidean --data cell --n-samples 500000 --dim 128"
-            "cagra_mlx:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_cagra_mlx --release --features mlx -- --distance euclidean"
-            "cagra_mlx:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_cagra_mlx --release --features mlx -- --distance cosine"
-            "cagra_mlx:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_cagra_mlx --release --features mlx -- --distance euclidean --data correlated"
-            "cagra_mlx:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_cagra_mlx --release --features mlx -- --distance euclidean --data lowrank"
-            "cagra_mlx:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_cagra_mlx --release --features mlx -- --distance euclidean --data cell --dim 128"
-            "cagra_mlx:euclidean:cell:64:250000|cargo run -p ann-search-bench --example gridsearch_cagra_mlx --release --features mlx -- --distance euclidean --data cell --n-samples 250000 --dim 64"
-            "cagra_mlx:euclidean:cell:128:250000|cargo run -p ann-search-bench --example gridsearch_cagra_mlx --release --features mlx -- --distance euclidean --data cell --n-samples 250000 --dim 128"
-            "cagra_mlx:euclidean:cell:64:500000|cargo run -p ann-search-bench --example gridsearch_cagra_mlx --release --features mlx -- --distance euclidean --data cell --n-samples 500000 --dim 64"
-            "cagra_mlx:euclidean:cell:128:500000|cargo run -p ann-search-bench --example gridsearch_cagra_mlx --release --features mlx -- --distance euclidean --data cell --n-samples 500000 --dim 128"
-            "mlx_knn:euclidean:lowrank:32:250000|cargo run -p ann-search-bench --example bench_mlx_nndescent --release --features gpu,mlx -- --distance euclidean --data lowrank --n-samples 250000 --dim 32"
-            "mlx_knn:euclidean:lowrank:64:250000|cargo run -p ann-search-bench --example bench_mlx_nndescent --release --features gpu,mlx -- --distance euclidean --data lowrank --n-samples 250000 --dim 64"
-            "mlx_knn:euclidean:lowrank:32:500000|cargo run -p ann-search-bench --example bench_mlx_nndescent --release --features gpu,mlx -- --distance euclidean --data lowrank --n-samples 500000 --dim 32"
-            "mlx_knn:euclidean:lowrank:64:500000|cargo run -p ann-search-bench --example bench_mlx_nndescent --release --features gpu,mlx -- --distance euclidean --data lowrank --n-samples 500000 --dim 64"
-            "mlx_knn:euclidean:lowrank:32:1000000|cargo run -p ann-search-bench --example bench_mlx_nndescent --release --features gpu,mlx -- --distance euclidean --data lowrank --n-samples 1000000 --dim 32"
-            "mlx_knn:euclidean:lowrank:64:1000000|cargo run -p ann-search-bench --example bench_mlx_nndescent --release --features gpu,mlx -- --distance euclidean --data lowrank --n-samples 1000000 --dim 64"
-            "clustered_nnd_mlx:euclidean:lowrank:32:250000|cargo run -p ann-search-bench --example gridsearch_clustered_nndescent_mlx --release --features mlx -- --distance euclidean --data lowrank --n-samples 250000"
-            "clustered_nnd_mlx:euclidean:lowrank:64:250000|cargo run -p ann-search-bench --example gridsearch_clustered_nndescent_mlx --release --features mlx -- --distance euclidean --data lowrank --n-samples 250000 --dim 64"
-            "clustered_nnd_mlx:euclidean:lowrank:32:500000|cargo run -p ann-search-bench --example gridsearch_clustered_nndescent_mlx --release --features mlx -- --distance euclidean --data lowrank --n-samples 500000"
+            "mlx gridsearch_mlx mlx $CORE_LARGE"
+            "cagra_mlx gridsearch_cagra_mlx mlx $CORE_LARGE"
+            "mlx_knn bench_mlx_nndescent gpu,mlx
+                euclidean:lowrank:32:250000 euclidean:lowrank:64:250000 euclidean:lowrank:32:500000
+                euclidean:lowrank:64:500000 euclidean:lowrank:32:1000000
+                euclidean:lowrank:64:1000000"
+            "clustered_nnd_mlx gridsearch_clustered_nndescent_mlx mlx $CLUSTERED"
         )
         ;;
     binary)
         BENCHMARKS=(
-            "binary:euclidean:correlated:256:50000|cargo run -p ann-search-bench --example gridsearch_binary --release --features binary -- --data correlated --n-samples 50000 --dim 256"
-            "binary:euclidean:lowrank:256:50000|cargo run -p ann-search-bench --example gridsearch_binary --release --features binary -- --data lowrank --n-samples 50000 --dim 256 --intrinsic-dim 32"
-            "binary:euclidean:embedding:256:50000|cargo run -p ann-search-bench --example gridsearch_binary --release --features binary -- --data embedding --n-samples 50000 --dim 256"
-
-            "binary:euclidean:correlated:512:50000|cargo run -p ann-search-bench --example gridsearch_binary --release --features binary -- --data correlated --n-samples 50000 --dim 512"
-            "binary:euclidean:lowrank:512:50000|cargo run -p ann-search-bench --example gridsearch_binary --release --features binary -- --data lowrank --n-samples 50000 --dim 512 --intrinsic-dim 64"
-            "binary:euclidean:embedding:512:50000|cargo run -p ann-search-bench --example gridsearch_binary --release --features binary -- --data embedding --n-samples 50000 --dim 512"
-
-            "binary:euclidean:correlated:768:50000|cargo run -p ann-search-bench --example gridsearch_binary --release --features binary -- --data correlated --n-samples 50000 --dim 768"
-            "binary:euclidean:lowrank:768:50000|cargo run -p ann-search-bench --example gridsearch_binary --release --features binary -- --data lowrank --n-samples 50000 --dim 768 --intrinsic-dim 128"
-            "binary:euclidean:embedding:768:50000|cargo run -p ann-search-bench --example gridsearch_binary --release --features binary -- --data embedding --n-samples 50000 --dim 768"
-
-            "rabitq:euclidean:correlated:256:50000|cargo run -p ann-search-bench --example gridsearch_rabitq --release --features binary -- --data correlated --n-samples 50000 --dim 256"
-            "rabitq:euclidean:lowrank:256:50000|cargo run -p ann-search-bench --example gridsearch_rabitq --release --features binary -- --data lowrank --n-samples 50000 --dim 256 --intrinsic-dim 32"
-            "rabitq:euclidean:embedding:256:50000|cargo run -p ann-search-bench --example gridsearch_rabitq --release --features binary -- --data embedding --n-samples 50000 --dim 256"
-
-            "rabitq:euclidean:correlated:512:50000|cargo run -p ann-search-bench --example gridsearch_rabitq --release --features binary -- --data correlated --n-samples 50000 --dim 512"
-            "rabitq:euclidean:lowrank:512:50000|cargo run -p ann-search-bench --example gridsearch_rabitq --release --features binary -- --data lowrank --n-samples 50000 --dim 512 --intrinsic-dim 64"
-            "rabitq:euclidean:embedding:512:50000|cargo run -p ann-search-bench --example gridsearch_rabitq --release --features binary -- --data embedding --n-samples 50000 --dim 512"
-
-            "rabitq:euclidean:correlated:768:50000|cargo run -p ann-search-bench --example gridsearch_rabitq --release --features binary -- --data correlated --n-samples 50000 --dim 768"
-            "rabitq:euclidean:lowrank:768:50000|cargo run -p ann-search-bench --example gridsearch_rabitq --release --features binary -- --data lowrank --n-samples 50000 --dim 768 --intrinsic-dim 128"
-            "rabitq:euclidean:embedding:768:50000|cargo run -p ann-search-bench --example gridsearch_rabitq --release --features binary -- --data embedding --n-samples 50000 --dim 768"
-
-            "rabitq_graphs:euclidean:correlated:256:50000|cargo run -p ann-search-bench --example gridsearch_rabitq_graphs --release --features binary,quantised -- --data correlated --n-samples 50000 --dim 256"
-            "rabitq_graphs:euclidean:lowrank:256:50000|cargo run -p ann-search-bench --example gridsearch_rabitq_graphs --release --features binary,quantised -- --data lowrank --n-samples 50000 --dim 256 --intrinsic-dim 32"
-            "rabitq_graphs:euclidean:embedding:256:50000|cargo run -p ann-search-bench --example gridsearch_rabitq_graphs --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 256"
-
-            "rabitq_graphs:euclidean:correlated:512:50000|cargo run -p ann-search-bench --example gridsearch_rabitq_graphs --release --features binary,quantised -- --data correlated --n-samples 50000 --dim 512"
-            "rabitq_graphs:euclidean:lowrank:512:50000|cargo run -p ann-search-bench --example gridsearch_rabitq_graphs --release --features binary,quantised -- --data lowrank --n-samples 50000 --dim 512 --intrinsic-dim 64"
-            "rabitq_graphs:euclidean:embedding:512:50000|cargo run -p ann-search-bench --example gridsearch_rabitq_graphs --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 512"
-
-            "rabitq_graphs:euclidean:correlated:768:50000|cargo run -p ann-search-bench --example gridsearch_rabitq_graphs --release --features binary,quantised -- --data correlated --n-samples 50000 --dim 768"
-            "rabitq_graphs:euclidean:lowrank:768:50000|cargo run -p ann-search-bench --example gridsearch_rabitq_graphs --release --features binary,quantised -- --data lowrank --n-samples 50000 --dim 768 --intrinsic-dim 128"
-            "rabitq_graphs:euclidean:embedding:768:50000|cargo run -p ann-search-bench --example gridsearch_rabitq_graphs --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 768"
-
-            "turboquant:euclidean:correlated:256:50000|cargo run -p ann-search-bench --example gridsearch_tq --release --features binary -- --data correlated --n-samples 50000 --dim 256"
-            "turboquant:euclidean:lowrank:256:50000|cargo run -p ann-search-bench --example gridsearch_tq --release --features binary -- --data lowrank --n-samples 50000 --dim 256 --intrinsic-dim 32"
-            "turboquant:euclidean:embedding:256:50000|cargo run -p ann-search-bench --example gridsearch_tq --release --features binary -- --data embedding --n-samples 50000 --dim 256"
-
-            "turboquant:euclidean:correlated:512:50000|cargo run -p ann-search-bench --example gridsearch_tq --release --features binary -- --data correlated --n-samples 50000 --dim 512"
-            "turboquant:euclidean:lowrank:512:50000|cargo run -p ann-search-bench --example gridsearch_tq --release --features binary -- --data lowrank --n-samples 50000 --dim 512 --intrinsic-dim 64"
-            "turboquant:euclidean:embedding:512:50000|cargo run -p ann-search-bench --example gridsearch_tq --release --features binary -- --data embedding --n-samples 50000 --dim 512"
-
-            "turboquant:euclidean:correlated:768:50000|cargo run -p ann-search-bench --example gridsearch_tq --release --features binary -- --data correlated --n-samples 50000 --dim 768"
-            "turboquant:euclidean:lowrank:768:50000|cargo run -p ann-search-bench --example gridsearch_tq --release --features binary -- --data lowrank --n-samples 50000 --dim 768 --intrinsic-dim 128"
-            "turboquant:euclidean:embedding:768:50000|cargo run -p ann-search-bench --example gridsearch_tq --release --features binary -- --data embedding --n-samples 50000 --dim 768"
-
-            "saq:euclidean:correlated:256:50000|cargo run -p ann-search-bench --example gridsearch_saq --release --features binary,quantised -- --data correlated --n-samples 50000 --dim 256"
-            "saq:euclidean:lowrank:256:50000|cargo run -p ann-search-bench --example gridsearch_saq --release --features binary,quantised -- --data lowrank --n-samples 50000 --dim 256 --intrinsic-dim 32"
-            "saq:euclidean:embedding:256:50000|cargo run -p ann-search-bench --example gridsearch_saq --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 256"
-
-            "saq:euclidean:correlated:512:50000|cargo run -p ann-search-bench --example gridsearch_saq --release --features binary,quantised -- --data correlated --n-samples 50000 --dim 512"
-            "saq:euclidean:lowrank:512:50000|cargo run -p ann-search-bench --example gridsearch_saq --release --features binary,quantised -- --data lowrank --n-samples 50000 --dim 512 --intrinsic-dim 64"
-            "saq:euclidean:embedding:512:50000|cargo run -p ann-search-bench --example gridsearch_saq --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 512"
-
-            "saq:euclidean:correlated:768:50000|cargo run -p ann-search-bench --example gridsearch_saq --release --features binary,quantised -- --data correlated --n-samples 50000 --dim 768"
-            "saq:euclidean:lowrank:768:50000|cargo run -p ann-search-bench --example gridsearch_saq --release --features binary,quantised -- --data lowrank --n-samples 50000 --dim 768 --intrinsic-dim 128"
-            "saq:euclidean:embedding:768:50000|cargo run -p ann-search-bench --example gridsearch_saq --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 768"
+            "binary gridsearch_binary binary $HIGH_DIM"
+            "rabitq gridsearch_rabitq binary $HIGH_DIM"
+            "rabitq_graphs gridsearch_rabitq_graphs binary,quantised $HIGH_DIM"
+            "turboquant gridsearch_tq binary $HIGH_DIM"
+            "saq gridsearch_saq binary,quantised $HIGH_DIM"
         )
         ;;
     quantised)
         BENCHMARKS=(
-            "bf16:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_bf16 --release --features quantised -- --distance euclidean"
-            "bf16:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_bf16 --release --features quantised -- --distance cosine"
-            "bf16:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_bf16 --release --features quantised -- --distance euclidean --data correlated"
-            "bf16:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_bf16 --release --features quantised -- --distance euclidean --data lowrank"
-            "bf16:euclidean:lowrank:128|cargo run -p ann-search-bench --example gridsearch_bf16 --release --features quantised -- --distance euclidean --data lowrank --dim 128"
-
-            "sq8:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_sq8 --release --features quantised -- --distance euclidean"
-            "sq8:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_sq8 --release --features quantised -- --distance cosine"
-            "sq8:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_sq8 --release --features quantised -- --distance euclidean --data correlated"
-            "sq8:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_sq8 --release --features quantised -- --distance euclidean --data lowrank"
-            "sq8:euclidean:lowrank:128|cargo run -p ann-search-bench --example gridsearch_sq8 --release --features quantised -- --distance euclidean --data lowrank --dim 128"
-
-            "hnsw_sq8u:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_hnsw_quantised --release --features quantised -- --distance euclidean"
-            "hnsw_sq8u:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_hnsw_quantised --release --features quantised -- --distance cosine"
-            "hnsw_sq8u:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_hnsw_quantised --release --features quantised -- --distance euclidean --data correlated"
-            "hnsw_sq8u:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_hnsw_quantised --release --features quantised -- --distance euclidean --data lowrank"
-            "hnsw_sq8u:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_hnsw_quantised --release --features quantised -- --distance euclidean --data cell --dim 128"
-            "hnsw_sq8u:cosine:cell:128|cargo run -p ann-search-bench --example gridsearch_hnsw_quantised --release --features quantised -- --distance cosine --data cell --dim 128"
-
-            "zoom_sq:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean"
-            "zoom_sq:cosine:gaussian:32|cargo run -p ann-search-bench --example gridsearch_zoom_sq --release --features quantised -- --distance cosine"
-            "zoom_sq:euclidean:correlated:32|cargo run -p ann-search-bench --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data correlated"
-            "zoom_sq:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data lowrank"
-            "zoom_sq:euclidean:cell:32|cargo run -p ann-search-bench --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data cell"
-            "zoom_sq:euclidean:correlated:64|cargo run -p ann-search-bench --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data correlated --dim 64"
-            "zoom_sq:euclidean:cell:64|cargo run -p ann-search-bench --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data cell --dim 64"
-
-            "pq:euclidean:correlated:256:50000|cargo run -p ann-search-bench --example gridsearch_pq --release --features quantised -- --data correlated --n-samples 50000 --dim 256"
-            "pq:euclidean:lowrank:256:50000|cargo run -p ann-search-bench --example gridsearch_pq --release --features quantised -- --data lowrank --n-samples 50000 --dim 256 --intrinsic-dim 32"
-            "pq:euclidean:embedding:256:50000|cargo run -p ann-search-bench --example gridsearch_pq --release --features quantised -- --data embedding --n-samples 50000 --dim 256"
-
-            "pq:euclidean:correlated:512:50000|cargo run -p ann-search-bench --example gridsearch_pq --release --features quantised -- --data correlated --n-samples 50000 --dim 512"
-            "pq:euclidean:lowrank:512:50000|cargo run -p ann-search-bench --example gridsearch_pq --release --features quantised -- --data lowrank --n-samples 50000 --dim 512 --intrinsic-dim 64"
-            "pq:euclidean:embedding:512:50000|cargo run -p ann-search-bench --example gridsearch_pq --release --features quantised -- --data embedding --n-samples 50000 --dim 512"
-
-            "pq:euclidean:correlated:768:50000|cargo run -p ann-search-bench --example gridsearch_pq --release --features quantised -- --data correlated --n-samples 50000 --dim 768"
-            "pq:euclidean:lowrank:768:50000|cargo run -p ann-search-bench --example gridsearch_pq --release --features quantised -- --data lowrank --n-samples 50000 --dim 768 --intrinsic-dim 64"
-            "pq:euclidean:embedding:768:50000|cargo run -p ann-search-bench --example gridsearch_pq --release --features quantised -- --data embedding --n-samples 50000 --dim 768"
-
-            "opq:euclidean:correlated:256:50000|cargo run -p ann-search-bench --example gridsearch_opq --release --features quantised -- --data correlated --n-samples 50000 --dim 256"
-            "opq:euclidean:lowrank:256:50000|cargo run -p ann-search-bench --example gridsearch_opq --release --features quantised -- --data lowrank --n-samples 50000 --dim 256 --intrinsic-dim 32"
-            "opq:euclidean:embedding:256:50000|cargo run -p ann-search-bench --example gridsearch_opq --release --features quantised -- --data embedding --n-samples 50000 --dim 256"
-
-            "opq:euclidean:correlated:512:50000|cargo run -p ann-search-bench --example gridsearch_opq --release --features quantised -- --data correlated --n-samples 50000 --dim 512"
-            "opq:euclidean:lowrank:512:50000|cargo run -p ann-search-bench --example gridsearch_opq --release --features quantised -- --data lowrank --n-samples 50000 --dim 512 --intrinsic-dim 64"
-            "opq:euclidean:embedding:512:50000|cargo run -p ann-search-bench --example gridsearch_opq --release --features quantised -- --data embedding --n-samples 50000 --dim 512"
-
-            "opq:euclidean:correlated:768:50000|cargo run -p ann-search-bench --example gridsearch_opq --release --features quantised -- --data correlated --n-samples 50000 --dim 768"
-            "opq:euclidean:lowrank:768:50000|cargo run -p ann-search-bench --example gridsearch_opq --release --features quantised -- --data lowrank --n-samples 50000 --dim 768 --intrinsic-dim 64"
-            "opq:euclidean:embedding:768:50000|cargo run -p ann-search-bench --example gridsearch_opq --release --features quantised -- --data embedding --n-samples 50000 --dim 768"
-
-            "soar_pq:euclidean:correlated:512:50000|cargo run -p ann-search-bench --example gridsearch_soar_pq --release --features quantised -- --data correlated --n-samples 50000 --dim 512"
-            "soar_pq:euclidean:lowrank:512:50000|cargo run -p ann-search-bench --example gridsearch_soar_pq --release --features quantised -- --data lowrank --n-samples 50000 --dim 512 --intrinsic-dim 64"
-            "soar_pq:euclidean:embedding:512:50000|cargo run -p ann-search-bench --example gridsearch_soar_pq --release --features quantised -- --data embedding --n-samples 50000 --dim 512"
-            "soar_pq:cosine:embedding:512:50000|cargo run -p ann-search-bench --example gridsearch_soar_pq --release --features quantised -- --distance cosine --data embedding --n-samples 50000 --dim 512"
-
-            "soar_opq:euclidean:correlated:512:50000|cargo run -p ann-search-bench --example gridsearch_soar_opq --release --features quantised -- --data correlated --n-samples 50000 --dim 512"
-            "soar_opq:euclidean:lowrank:512:50000|cargo run -p ann-search-bench --example gridsearch_soar_opq --release --features quantised -- --data lowrank --n-samples 50000 --dim 512 --intrinsic-dim 64"
-            "soar_opq:euclidean:embedding:512:50000|cargo run -p ann-search-bench --example gridsearch_soar_opq --release --features quantised -- --data embedding --n-samples 50000 --dim 512"
-            "soar_opq:cosine:embedding:512:50000|cargo run -p ann-search-bench --example gridsearch_soar_opq --release --features quantised -- --distance cosine --data embedding --n-samples 50000 --dim 512"
+            "bf16 gridsearch_bf16 quantised $CORE_LOWRANK128"
+            "sq8 gridsearch_sq8 quantised $CORE_LOWRANK128"
+            "hnsw_sq8u gridsearch_hnsw_quantised quantised $CORE_COSINE_CELL"
+            "zoom_sq gridsearch_zoom_sq quantised
+                euclidean:gaussian:32 cosine:gaussian:32 euclidean:correlated:32
+                euclidean:lowrank:32 euclidean:cell:32 euclidean:correlated:64 euclidean:cell:64"
+            "pq gridsearch_pq quantised $HIGH_DIM_64"
+            "opq gridsearch_opq quantised $HIGH_DIM_64"
+            "soar_pq gridsearch_soar_pq quantised $DIM_512"
+            "soar_opq gridsearch_soar_opq quantised $DIM_512"
         )
         ;;
     knn_graph)
         BENCHMARKS=(
             # CPU NN-Descent: (query), (self) and (extract) rows in one table
-            "nndescent:euclidean:gaussian:32|cargo run -p ann-search-bench --example gridsearch_nndescent --release -- --distance euclidean"
-            "nndescent:euclidean:lowrank:32|cargo run -p ann-search-bench --example gridsearch_nndescent --release -- --distance euclidean --data lowrank"
-            "nndescent:euclidean:cell:128|cargo run -p ann-search-bench --example gridsearch_nndescent --release -- --distance euclidean --data cell --dim 128"
-
-            # GPU NN-Descent / CAGRA: extract vs self-beam
-            "gpu_knn:euclidean:lowrank:32:250000|cargo run -p ann-search-bench --example knn_comparison_gpu --release --features gpu -- --distance euclidean --data lowrank --n-samples 250000"
-            "gpu_knn:euclidean:lowrank:64:250000|cargo run -p ann-search-bench --example knn_comparison_gpu --release --features gpu -- --distance euclidean --data lowrank --n-samples 250000 --dim 64"
-            "gpu_knn:euclidean:lowrank:32:500000|cargo run -p ann-search-bench --example knn_comparison_gpu --release --features gpu -- --distance euclidean --data lowrank --n-samples 500000"
-            "gpu_knn:euclidean:lowrank:64:500000|cargo run -p ann-search-bench --example knn_comparison_gpu --release --features gpu -- --distance euclidean --data lowrank --n-samples 500000 --dim 64"
-            "gpu_knn:euclidean:lowrank:32:1000000|cargo run -p ann-search-bench --example knn_comparison_gpu --release --features gpu -- --distance euclidean --data lowrank --n-samples 1000000"
-            "gpu_knn:euclidean:lowrank:64:1000000|cargo run -p ann-search-bench --example knn_comparison_gpu --release --features gpu -- --distance euclidean --data lowrank --n-samples 1000000 --dim 64"
-            "gpu_knn:euclidean:lowrank:32:2500000|cargo run -p ann-search-bench --example knn_comparison_gpu --release --features gpu -- --distance euclidean --data lowrank --n-samples 2500000"
-
+            "nndescent gridsearch_nndescent -
+                euclidean:gaussian:32 euclidean:lowrank:32 euclidean:cell:128"
+            "gpu_knn knn_comparison_gpu gpu
+                euclidean:lowrank:32:250000 euclidean:lowrank:64:250000 euclidean:lowrank:32:500000
+                euclidean:lowrank:64:500000 euclidean:lowrank:32:1000000
+                euclidean:lowrank:64:1000000 euclidean:lowrank:32:2500000"
             # Clustered GPU NN-Descent. Ground truth is a CPU exhaustive
             # self-query here, so these stop lower than the CAGRA runs above.
-            "clustered_nnd:euclidean:lowrank:32:250000|cargo run -p ann-search-bench --example gridsearch_clustered_nndescent --release --features gpu -- --distance euclidean --data lowrank --n-samples 250000"
-            "clustered_nnd:euclidean:lowrank:64:250000|cargo run -p ann-search-bench --example gridsearch_clustered_nndescent --release --features gpu -- --distance euclidean --data lowrank --n-samples 250000 --dim 64"
-            "clustered_nnd:euclidean:lowrank:32:500000|cargo run -p ann-search-bench --example gridsearch_clustered_nndescent --release --features gpu -- --distance euclidean --data lowrank --n-samples 500000"
+            "clustered_nnd gridsearch_clustered_nndescent gpu $CLUSTERED"
         )
         ;;
     *)
@@ -462,19 +258,28 @@ esac
 if ! $RENDER_ONLY; then
     matched=0
     for entry in "${BENCHMARKS[@]}"; do
-        tag="${entry%%|*}"
-        cmd_str="${entry#*|}"
-        # shellcheck disable=SC2053
-        if [ -n "$ONLY" ] && [[ $tag != $ONLY && $tag != $ONLY:* ]]; then
-            continue
-        fi
-        matched=$((matched + 1))
-        # Published tables run on faer, which is what non-macOS builds get. The
-        # default `accelerate` feature only changes macOS and would flatter the
-        # GEMM-heavy rows there.
-        cmd_str="${cmd_str/cargo run /cargo run --no-default-features }"
         # shellcheck disable=SC2086
-        run_and_cache "$tag" $cmd_str
+        set -- $entry
+        name="$1" example="$2" features="$3"
+        shift 3
+        for case in "$@"; do
+            tag="${name}:${case%%/*}"
+            # shellcheck disable=SC2053
+            if [ -n "$ONLY" ] && [[ $tag != $ONLY && $tag != $ONLY:* ]]; then
+                continue
+            fi
+            matched=$((matched + 1))
+            IFS=: read -r distance data dim n_samples <<< "${case%%/*}"
+            # Published tables run on faer, which is what non-macOS builds get.
+            # The default `accelerate` feature only changes macOS and would
+            # flatter the GEMM-heavy rows there.
+            cmd=(cargo run --no-default-features -p ann-search-bench --example "$example" --release)
+            [ "$features" != "-" ] && cmd+=(--features "$features")
+            cmd+=(-- --distance "$distance" --data "$data" --dim "$dim")
+            [ -n "$n_samples" ] && cmd+=(--n-samples "$n_samples")
+            [[ $case == */* ]] && cmd+=(--intrinsic-dim "${case#*/}")
+            run_and_cache "$tag" "${cmd[@]}"
+        done
     done
     [ "$matched" -eq 0 ] && echo "No ${KIND} tags match '${ONLY}'" >&2
 fi
