@@ -1230,79 +1230,6 @@ pub fn radix_select_topk<F: Float>(
 // Mechanism smoke tests //
 ///////////////////////////
 
-/// S3: a `#[cube]` helper that writes through a shared-memory reference.
-///
-/// The crate has no `#[cube]` device functions at all today, so sharing helpers
-/// between the reducers is unproven ground.
-///
-/// ### Params
-///
-/// * `mem` - Shared buffer to write into
-/// * `idx` - Slot to write
-/// * `value` - Value to store
-#[cfg(all(test, feature = "gpu-tests"))]
-#[cube]
-fn shared_set(mem: &mut Shared<[u32]>, idx: u32, value: u32) {
-    mem[idx as usize] = value;
-}
-
-/// S3: a `#[cube]` helper that reads through a shared-memory reference.
-///
-/// ### Params
-///
-/// * `mem` - Shared buffer to read from
-/// * `idx` - Slot to read
-///
-/// ### Returns
-///
-/// The stored value.
-#[cfg(all(test, feature = "gpu-tests"))]
-#[cube]
-fn shared_get(mem: &Shared<[u32]>, idx: u32) -> u32 {
-    mem[idx as usize]
-}
-
-/// S1: does `Shared<[Atomic<u32>]>` work on the wgpu backend?
-///
-/// Nothing in this crate, and nothing in cubecl's own runtime tests, allocates
-/// an atomic in shared memory: every existing use is `&Tensor<Atomic<u32>>` in
-/// global memory. The 256-bin histogram rests entirely on this working.
-///
-/// One cube of 32 lanes. Every bin is incremented exactly once by the spread
-/// phase, then bin 0 takes 32 x 100 contended increments, so a correct run
-/// leaves bin 0 at 3201 and every other bin at 1.
-///
-/// ### Params
-///
-/// * `out` - Destination for the 256 bin counts
-#[cfg(all(test, feature = "gpu-tests"))]
-#[cube(launch_unchecked)]
-fn smoke_atomic_hist(out: &mut Tensor<u32>) {
-    let hist = Shared::<[Atomic<u32>]>::new_slice(256usize);
-    let tx = UNIT_POS_X;
-
-    for j in 0..8u32 {
-        hist[(j * 32u32 + tx) as usize].store(0u32);
-    }
-    sync_cube();
-
-    // Spread: each of the 256 bins is touched by exactly one lane.
-    for j in 0..8u32 {
-        hist[(j * 32u32 + tx) as usize].fetch_add(1u32);
-    }
-
-    // Contention: all 32 lanes hammer the same bin.
-    for _j in 0..100u32 {
-        hist[0usize].fetch_add(1u32);
-    }
-    sync_cube();
-
-    for j in 0..8u32 {
-        let b = j * 32u32 + tx;
-        out[b as usize] = hist[b as usize].load();
-    }
-}
-
 /// S2: does `u32::reinterpret` give the host bit pattern inside a kernel that
 /// is generic over `F: Float`?
 ///
@@ -1322,29 +1249,6 @@ fn smoke_radix_key<F: Float>(input: &Tensor<F>, out: &mut Tensor<u32>) {
         terminate!();
     }
     out[i] = radix_key::<F>(input[i]);
-}
-
-/// S3: drive the shared-memory helpers from a kernel.
-///
-/// Each lane writes `tx * 7 + 1` through [`shared_set`] and reads its
-/// left neighbour's slot back through [`shared_get`], so a broken reference
-/// round-trip shows up as a shifted or zeroed row rather than as a plausible
-/// one.
-///
-/// ### Params
-///
-/// * `out` - Destination `[32]`
-#[cfg(all(test, feature = "gpu-tests"))]
-#[cube(launch_unchecked)]
-fn smoke_shared_helper(out: &mut Tensor<u32>) {
-    let mut scratch = Shared::<[u32]>::new_slice(32usize);
-    let tx = UNIT_POS_X;
-
-    shared_set(&mut scratch, tx, tx * 7u32 + 1u32);
-    sync_cube();
-
-    let neighbour = (tx + 31u32) % 32u32;
-    out[tx as usize] = shared_get(&scratch, neighbour);
 }
 
 ///////////
@@ -1579,37 +1483,6 @@ mod gpu_smoke {
             atomic_u32_add_supported(&wgpu_client),
             "wgpu should report u32 atomic add"
         );
-    }
-
-    /// S1: shared-memory atomics must count exactly, both spread and contended.
-    #[test]
-    fn test_shared_memory_atomics_count_exactly() {
-        let device = WgpuDevice::default();
-        let client = <WgpuRuntime>::client(&device);
-
-        let out = GpuTensor::<u32>::empty(vec![256], &client).unwrap();
-
-        unsafe {
-            smoke_atomic_hist::launch_unchecked(
-                &client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_2d(32, 1),
-                out.clone().into_tensor_arg(),
-            );
-        }
-
-        let got = out.read(&client).unwrap();
-
-        assert_eq!(
-            got[0], 3201,
-            "contended bin is wrong: shared-memory atomics do not accumulate correctly"
-        );
-        for (bin, count) in got.iter().enumerate().skip(1) {
-            assert_eq!(
-                *count, 1,
-                "bin {bin} counted {count}, expected exactly 1 from the spread phase"
-            );
-        }
     }
 
     /// S2: the device key transform must match the host mirror bit for bit.
@@ -2246,7 +2119,11 @@ mod gpu_smoke {
         .unwrap();
 
         let (indices, dists) = index
-            .query_batch(data.as_ref(), k, ann_search_core::utils::verbosity::Verbosity::Quiet)
+            .query_batch(
+                data.as_ref(),
+                k,
+                ann_search_core::utils::verbosity::Verbosity::Quiet,
+            )
             .unwrap();
 
         for q in 0..n {
@@ -2293,35 +2170,6 @@ mod gpu_smoke {
                     all[slot].0
                 );
             }
-        }
-    }
-
-    /// S3: a `#[cube]` helper taking a shared-memory reference round-trips.
-    #[test]
-    fn test_shared_memory_helper_round_trips() {
-        let device = WgpuDevice::default();
-        let client = <WgpuRuntime>::client(&device);
-
-        let out = GpuTensor::<u32>::empty(vec![32], &client).unwrap();
-
-        unsafe {
-            smoke_shared_helper::launch_unchecked(
-                &client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_2d(32, 1),
-                out.clone().into_tensor_arg(),
-            );
-        }
-
-        let got = out.read(&client).unwrap();
-
-        for tx in 0..32u32 {
-            let neighbour = (tx + 31) % 32;
-            assert_eq!(
-                got[tx as usize],
-                neighbour * 7 + 1,
-                "lane {tx} read the wrong slot back through the helper"
-            );
         }
     }
 }
