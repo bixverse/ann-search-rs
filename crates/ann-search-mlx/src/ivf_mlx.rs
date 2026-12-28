@@ -38,11 +38,12 @@ use crate::exhaustive_mlx::{
 };
 use crate::ffi::*;
 use crate::k_means_mlx::*;
+use crate::nndescent_mlx::{pad_rows, ROW_ALIGN};
 use crate::prelude::*;
-use ann_search_core::utils::k_means_utils::sample_vectors;
+use ann_search_core::utils::k_means_utils::{build_csr_layout, sample_vectors};
 use ann_search_core::utils::permute_rows_in_place;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
-use ann_search_core::utils::DimensionValidation;
+use ann_search_core::utils::{normalise_rows, DimensionValidation};
 
 ////////////
 // Consts //
@@ -65,10 +66,6 @@ const CLUSTER_SCAN_UNROLL: usize = 8;
 /// Smallest candidate row of the cluster-major scan. Few queries outlive it,
 /// and those run again.
 const FILTER_MIN_CAPACITY: usize = 512;
-
-/// Lanes per vector register. Device rows are zero-padded to a multiple, so
-/// the scans only ever load whole `float4`s.
-const ROW_ALIGN: usize = 4;
 
 /// Query tiles queued ahead of the one being read back. One keeps the device
 /// busy; more only holds more candidate buffers alive.
@@ -312,28 +309,6 @@ struct QueuedTile {
 // Helpers //
 /////////////
 
-/// Zero-pad every row to a multiple of [`ROW_ALIGN`].
-///
-/// ### Params
-///
-/// * `data` - Row-major vectors
-/// * `dim` - Row length
-///
-/// ### Returns
-///
-/// The padded rows, borrowed where nothing is missing
-fn pad_rows(data: &[f32], dim: usize) -> std::borrow::Cow<'_, [f32]> {
-    let row = dim.next_multiple_of(ROW_ALIGN);
-    if row == dim {
-        return data.into();
-    }
-    let mut out = vec![0.0; data.len() / dim * row];
-    out.par_chunks_exact_mut(row)
-        .zip(data.par_chunks_exact(dim))
-        .for_each(|(o, d)| o[..dim].copy_from_slice(d));
-    out.into()
-}
-
 /// Wait for a tile and copy its rows out, dropping unfilled slots.
 ///
 /// ### Params
@@ -360,56 +335,6 @@ fn read_tile(queued: &QueuedTile, k: usize) -> KnnResult<f32> {
                 .unzip()
         })
         .unzip())
-}
-
-/// Scale every row to unit L2 norm in place. Zero rows stay zero.
-///
-/// ### Params
-///
-/// * `data` - Row-major vectors
-/// * `dim` - Row length
-fn normalise_rows(data: &mut [f32], dim: usize) {
-    data.par_chunks_exact_mut(dim).for_each(|row| {
-        let norm = f32::calculate_l2_norm(row);
-        if norm > 0.0 {
-            row.iter_mut().for_each(|v| *v /= norm);
-        }
-    });
-}
-
-/// Lay the vectors out cluster by cluster.
-///
-/// ### Params
-///
-/// * `vectors_flat` - Row-major vectors, reordered in place
-/// * `dim` - Row length
-/// * `assignments` - Cluster per vector
-/// * `nlist` - Number of clusters
-///
-/// ### Returns
-///
-/// `(original index per position, CSR offsets)`
-fn reorganise_by_cluster(
-    vectors_flat: &mut [f32],
-    dim: usize,
-    assignments: &[u32],
-    nlist: usize,
-) -> (Vec<u32>, Vec<u32>) {
-    let mut offsets = vec![0u32; nlist + 1];
-    for &c in assignments {
-        offsets[c as usize + 1] += 1;
-    }
-    for i in 0..nlist {
-        offsets[i + 1] += offsets[i];
-    }
-    let mut cursor = offsets.clone();
-    let mut original = vec![0u32; assignments.len()];
-    for (i, &c) in assignments.iter().enumerate() {
-        original[cursor[c as usize] as usize] = i as u32;
-        cursor[c as usize] += 1;
-    }
-    permute_rows_in_place(vectors_flat, dim, &original);
-    (original, offsets)
 }
 
 /////////////////
@@ -549,8 +474,8 @@ impl IvfIndexMlx {
             );
         }
 
-        let (original_indices, cluster_offsets) =
-            reorganise_by_cluster(&mut vectors_flat, dim, &assignments, nlist);
+        let (original_indices, cluster_offsets) = build_csr_layout(assignments, n, nlist);
+        permute_rows_in_place(&mut vectors_flat, dim, &original_indices);
         if metric == Dist::Cosine {
             normalise_rows(&mut vectors_flat, dim);
         }

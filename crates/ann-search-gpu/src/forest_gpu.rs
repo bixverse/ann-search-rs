@@ -234,7 +234,7 @@ pub fn leaf_pairwise_proposals<F: CubeclFloat, N: Size>(
         terminate!();
     }
 
-    // Scalar shared memory (never use Shared<[Line<F>]> -- see post-mortem)
+    // Scalar shared memory, never `Shared<[Line<F>]>`
     let mut shared_vecs = Shared::<[F]>::new_slice(max_leaf_size * dim_scalars);
     let mut shared_pids = Shared::<[u32]>::new_slice(max_leaf_size);
     let mut shared_thresh = Shared::<[F]>::new_slice(max_leaf_size);

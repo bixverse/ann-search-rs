@@ -26,9 +26,11 @@ pub mod prelude;
 pub use api::*;
 
 use cubecl_utils_rs::prelude::*;
-use rayon::prelude::*;
+use std::borrow::Cow;
 
 use crate::prelude::*;
+
+pub use ann_search_core::utils::normalise_rows;
 
 ///////////
 // Const //
@@ -107,19 +109,61 @@ pub const EXH_SMEM_TARGET: usize = 4096;
 // Helpers //
 /////////////
 
-/// Unit-normalise every row in place, for the cosine kernels.
-///
-/// Every GPU kernel scores cosine as `1 - dot` and expects both operands on
-/// the unit sphere. A zero row stays zero, so it scores `1` against everything,
-/// matching the CPU indices instead of producing `NaN`.
+/// Zero-pad every row to `dim_padded` columns.
 ///
 /// ### Params
 ///
-/// * `data` - Row-major vectors; padding columns are zero and do not change
-///   the norm
+/// * `rows` - Row-major vectors, `n` rows of `dim`
+/// * `n` - Number of vectors
 /// * `dim` - Row length
-pub fn normalise_rows<T: AnnSearchFloat>(data: &mut [T], dim: usize) {
-    data.par_chunks_exact_mut(dim).for_each(normalise_vector);
+/// * `dim_padded` - Padded row length, a multiple of `LINE_SIZE`
+///
+/// ### Returns
+///
+/// The padded rows, or `rows` itself when `dim == dim_padded`
+pub(crate) fn pad_rows<'a, T: AnnSearchFloat>(
+    rows: impl Into<Cow<'a, [T]>>,
+    n: usize,
+    dim: usize,
+    dim_padded: usize,
+) -> Cow<'a, [T]> {
+    let rows = rows.into();
+    if dim_padded == dim {
+        rows
+    } else {
+        Cow::Owned(pad_vectors(&rows, n, dim, dim_padded))
+    }
+}
+
+/// Rows as the distance kernels want them: padded, and unit-normalised under
+/// cosine.
+///
+/// The kernels score cosine as `1 - dot`. A zero row stays zero, so it scores
+/// `1` against everything, matching the CPU indices.
+///
+/// ### Params
+///
+/// * `rows` - Row-major vectors, `n` rows of `dim`
+/// * `n` - Number of vectors
+/// * `dim` - Row length
+/// * `dim_padded` - Padded row length, a multiple of `LINE_SIZE`
+/// * `metric` - Distance metric
+///
+/// ### Returns
+///
+/// The rows, or the input itself when neither applies
+pub(crate) fn device_rows<'a, T: AnnSearchFloat>(
+    rows: impl Into<Cow<'a, [T]>>,
+    n: usize,
+    dim: usize,
+    dim_padded: usize,
+    metric: Dist,
+) -> Cow<'a, [T]> {
+    let mut rows = pad_rows(rows, n, dim, dim_padded);
+    if metric == Dist::Cosine {
+        normalise_rows(rows.to_mut(), dim_padded);
+    }
+    rows
 }
 
 /// Whether the register-tiled distance kernel can be used for a given query
@@ -387,11 +431,9 @@ pub struct LocalJoinStaging {
 /// *is* the resident thread count. Shared memory is per cube, so widening costs
 /// no footprint.
 ///
-/// The shape is deliberately **not** a function of `block`. The obvious rule,
-/// never dispatch more threads than the `block * block` pair slab has slots,
-/// was measured and is wrong: 128 threads wins at dim 1024 where the slab holds
-/// nine slots and 119 of 128 lanes retire immediately. Idle lanes are free; the
-/// SIMD groups they sit in are what hides memory latency.
+/// The shape is deliberately **not** a function of `block`, even where the
+/// `block * block` pair slab has fewer slots than threads: idle lanes are free,
+/// and the SIMD groups they sit in hide memory latency.
 ///
 /// ### Params
 ///

@@ -14,11 +14,11 @@
 use rayon::prelude::*;
 use std::time::Instant;
 
-use ann_search_cpu::exhaustive::{GEMM_RERANK_DEN, GEMM_RERANK_NUM};
 use crate::ffi::*;
 use crate::prelude::*;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
-use ann_search_core::utils::DimensionValidation;
+use ann_search_core::utils::{normalise_rows, DimensionValidation};
+use ann_search_cpu::exhaustive::{GEMM_RERANK_DEN, GEMM_RERANK_NUM};
 use thousands::*;
 
 ////////////
@@ -283,6 +283,56 @@ impl TopKKernel {
     }
 }
 
+/// Launch a row top-k kernel, one threadgroup row per matrix row.
+///
+/// ### Params
+///
+/// * `kernel` - The kernel pair
+/// * `inputs` - Kernel inputs, the `[rows, n]` matrix first
+/// * `rows` - Number of rows
+/// * `n` - Row length
+/// * `k` - Number kept
+/// * `s` - Stream to run on
+///
+/// ### Returns
+///
+/// Lazy `(indices as u32, values)`, both `[rows, k]`, ascending
+fn launch_row_topk(
+    kernel: &TopKKernel,
+    inputs: &[&Array],
+    rows: usize,
+    n: usize,
+    k: usize,
+    s: &Stream,
+) -> Result<(Array, Array), AnnSearchErrors> {
+    let shape = [rows as i32, k as i32];
+    let mut out = kernel.pick(k).apply(
+        inputs,
+        &[
+            OutputSpec {
+                shape: &shape,
+                dtype: MLX_UINT32,
+            },
+            OutputSpec {
+                shape: &shape,
+                dtype: MLX_FLOAT32,
+            },
+        ],
+        [32, rows as i32, 1],
+        [32, TOPK_ROWS_PER_GROUP, 1],
+        &[
+            ("K", k as i32),
+            ("N", n as i32),
+            // float4 rows need 16-byte aligned row starts.
+            ("VEC4", n.is_multiple_of(4) as i32),
+        ],
+        s,
+    )?;
+    let dist = out.pop().expect("kernel has two outputs");
+    let idx = out.pop().expect("kernel has two outputs");
+    Ok((idx, dist))
+}
+
 /// Row top-k over a row-major `[rows, n]` matrix, see [`ROW_TOPK_BODY`].
 pub(crate) struct RowTopK {
     /// The kernel pair
@@ -334,32 +384,7 @@ impl RowTopK {
         k: usize,
         s: &Stream,
     ) -> Result<(Array, Array), AnnSearchErrors> {
-        let shape = [rows as i32, k as i32];
-        let mut out = self.kernel.pick(k).apply(
-            &[d],
-            &[
-                OutputSpec {
-                    shape: &shape,
-                    dtype: MLX_UINT32,
-                },
-                OutputSpec {
-                    shape: &shape,
-                    dtype: MLX_FLOAT32,
-                },
-            ],
-            [32, rows as i32, 1],
-            [32, TOPK_ROWS_PER_GROUP, 1],
-            &[
-                ("K", k as i32),
-                ("N", n as i32),
-                // float4 rows need 16-byte aligned row starts.
-                ("VEC4", n.is_multiple_of(4) as i32),
-            ],
-            s,
-        )?;
-        let dist = out.pop().expect("kernel has two outputs");
-        let idx = out.pop().expect("kernel has two outputs");
-        Ok((idx, dist))
+        launch_row_topk(&self.kernel, &[d], rows, n, k, s)
     }
 }
 
@@ -415,32 +440,8 @@ impl SeededRowTopK {
         k: usize,
         s: &Stream,
     ) -> Result<(Array, Array), AnnSearchErrors> {
-        let shape = [rows as i32, k as i32];
         let start = Array::from_u32(&[db_start as u32], &[1]);
-        let mut out = self.kernel.pick(k).apply(
-            &[d, &prev.0, &prev.1, &start],
-            &[
-                OutputSpec {
-                    shape: &shape,
-                    dtype: MLX_UINT32,
-                },
-                OutputSpec {
-                    shape: &shape,
-                    dtype: MLX_FLOAT32,
-                },
-            ],
-            [32, rows as i32, 1],
-            [32, TOPK_ROWS_PER_GROUP, 1],
-            &[
-                ("K", k as i32),
-                ("N", n as i32),
-                ("VEC4", n.is_multiple_of(4) as i32),
-            ],
-            s,
-        )?;
-        let dist = out.pop().expect("kernel has two outputs");
-        let idx = out.pop().expect("kernel has two outputs");
-        Ok((idx, dist))
+        launch_row_topk(&self.kernel, &[d, &prev.0, &prev.1, &start], rows, n, k, s)
     }
 }
 
@@ -488,21 +489,6 @@ impl DimensionValidation for ExhaustiveIndexMlx {
 /////////////
 // Helpers //
 /////////////
-
-/// Scale every row to unit L2 norm in place. Zero rows stay zero.
-///
-/// ### Params
-///
-/// * `data` - Row-major vectors
-/// * `dim` - Row length
-fn normalise_rows(data: &mut [f32], dim: usize) {
-    data.par_chunks_exact_mut(dim).for_each(|row| {
-        let norm = f32::calculate_l2_norm(row);
-        if norm > 0.0 {
-            row.iter_mut().for_each(|v| *v /= norm);
-        }
-    });
-}
 
 /// Squared L2 norm of every row.
 ///

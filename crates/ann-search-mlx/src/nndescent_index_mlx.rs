@@ -6,7 +6,6 @@
 //! stops there too); self-query entries come from the kNN graph as on the
 //! wgpu path.
 
-use rayon::prelude::*;
 use std::time::Instant;
 use thousands::*;
 
@@ -16,20 +15,13 @@ use crate::prelude::*;
 use ann_search_core::utils::nndescent_utils::unpack_knn_graph;
 use ann_search_core::utils::rp_forest::{compact_knn_rows, default_forest_trees};
 use ann_search_core::utils::verbosity::BuildLog;
-use ann_search_core::utils::{ids_to_input, rows_to_input_order, DimensionValidation};
+use ann_search_core::utils::{
+    cosine_row_norms, ids_to_input, rows_to_input_order, DimensionValidation,
+};
 use ann_search_cpu::nndescent::permute_to_leaf_order;
 
 /// Default final degree, as on the wgpu path.
 const DEFAULT_K: usize = 30;
-
-/// Default maximum number of NN-Descent iterations
-const DEFAULT_MAX_ITERS: usize = 15;
-
-/// Default convergence threshold (fraction of `n * build_k` edges updated)
-const DEFAULT_DELTA: f32 = 0.001;
-
-/// Default sampling rate for the local join
-const DEFAULT_RHO: f32 = 1.0;
 
 ////////////////////////
 // NNDescentIndexMlx //
@@ -122,14 +114,7 @@ impl NNDescentIndexMlx {
         let build_k = build_k.unwrap_or((1.5 * k as f32) as usize).max(k);
         let use_cosine = metric == Dist::Cosine;
 
-        let norms: Vec<f32> = if use_cosine {
-            vectors_flat
-                .par_chunks_exact(dim)
-                .map(f32::calculate_l2_norm)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let norms = cosine_row_norms(&vectors_flat, dim, metric);
 
         if verbosity.detailed_verbosity() {
             println!(

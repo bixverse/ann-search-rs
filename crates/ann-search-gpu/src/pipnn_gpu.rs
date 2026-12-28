@@ -9,13 +9,15 @@ use cubecl_utils_rs::prelude::*;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use ann_search_cpu::pipnn::{PipnnIndex, PipnnParams};
 use crate::cagra_gpu_search::*;
-use crate::nndescent_gpu::device_rows;
+use crate::device_rows;
 use crate::prelude::*;
-use ann_search_core::utils::rp_forest::{host_forest_router, router_entry_points, self_entry_points, ForestRouter};
+use ann_search_core::utils::rp_forest::{
+    host_forest_router, router_entry_points, self_entry_points, ForestRouter,
+};
 use ann_search_core::utils::verbosity::BuildLog;
 use ann_search_core::utils::{ids_to_input, rows_to_input_order, DimensionValidation};
+use ann_search_cpu::pipnn::{PipnnIndex, PipnnParams};
 
 /// Router leaf size the forest depth aims for
 const ROUTER_TARGET_LEAF: usize = 64;
@@ -219,7 +221,16 @@ where
         resolve_half_rows(
             &self.half_rows,
             choice,
-            || device_rows(&self.vectors_flat, self.n, self.dim, dim_padded, self.metric).into_owned(),
+            || {
+                device_rows(
+                    &self.vectors_flat,
+                    self.n,
+                    self.dim,
+                    dim_padded,
+                    self.metric,
+                )
+                .into_owned()
+            },
             self.n,
             dim_padded,
             client,

@@ -27,19 +27,18 @@ use faer::Mat;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
-use std::borrow::Cow;
 use std::iter::Sum;
 use std::time::Instant;
 
 use crate::prelude::*;
 use crate::topk_gpu::atomic_u32_add_supported;
-use crate::{WORKGROUP_128, WORKGROUP_SIZE_X};
+use crate::{pad_rows, WORKGROUP_128, WORKGROUP_SIZE_X};
 use ann_search_core::utils::e_means::{
     epoch_seed, needs_revival, print_recipe, resolve_e_means_recipe, revive_unused,
     scheduled_alpha, split_rng, CHECK_UNUSED_EVERY, INIT_USAGE,
 };
 use ann_search_core::utils::k_means_utils::*;
-use ann_search_core::utils::metric_or_default;
+use ann_search_core::utils::{cosine_row_norms, metric_or_default};
 use thousands::*;
 
 ////////////
@@ -1797,127 +1796,100 @@ where
     let offsets = GpuTensor::<u32>::empty(vec![n_centroids + 1], client)?;
     let all_indices = GpuTensor::<u32>::empty(vec![n], client)?;
 
-    if params.fixed {
-        for iter in 0..params.iters {
-            lloyd_step::<S, A>(
-                client,
-                data_gpu,
-                cent_gpu,
-                pnorm_gpu,
-                cnorm_gpu,
-                &assign_gpu,
-                n,
-                n_centroids,
-                dim_padded,
-                dist,
-                cube_count,
-                &privatised_counts,
-                &counts,
-                &offsets,
-                &all_indices,
-            )?;
-
-            if params.balanced {
-                balance_centroids::<S, A>(
-                    client,
-                    data_gpu,
-                    &all_indices,
-                    &offsets,
-                    cent_gpu,
-                    cnorm_gpu,
-                    n,
-                    n_centroids,
-                    dim_padded,
-                    dist,
-                    seed.wrapping_add(iter),
-                )?;
-            }
-        }
+    // The alternate assignment buffer and the dispatch grid of the change count.
+    let convergence = if params.fixed {
+        None
     } else {
-        // A change floor to absorb near-equidistant points that flip between
-        // equally good centroids without stalling termination.
-        let change_floor = (n / 10_000).max(1) as u32;
-
         let limits = GpuLimits::from_client(client);
-        let assign_alt_gpu = GpuTensor::<u32>::empty(vec![n], client)?;
-        let (cnt_gx, cnt_gy) = grid_2d((n as u32).div_ceil(WORKGROUP_SIZE_X), &limits)?;
+        Some((
+            GpuTensor::<u32>::empty(vec![n], client)?,
+            grid_2d((n as u32).div_ceil(WORKGROUP_SIZE_X), &limits)?,
+        ))
+    };
+    // Absorbs near-equidistant points that flip between equally good centroids
+    // without stalling termination.
+    let change_floor = (n / 10_000).max(1) as u32;
 
-        for iter in 0..params.iters {
-            // `cur` receives this iteration's assignments; `prev` holds last.
-            let (cur, prev) = if iter % 2 == 0 {
-                (&assign_gpu, &assign_alt_gpu)
-            } else {
-                (&assign_alt_gpu, &assign_gpu)
-            };
+    for iter in 0..params.iters {
+        // `cur` receives this iteration's assignments; `prev` holds the last.
+        let (cur, prev) = match &convergence {
+            Some((alt, _)) if iter % 2 == 1 => (alt, &assign_gpu),
+            Some((alt, _)) => (&assign_gpu, alt),
+            None => (&assign_gpu, &assign_gpu),
+        };
 
-            lloyd_step::<S, A>(
+        lloyd_step::<S, A>(
+            client,
+            data_gpu,
+            cent_gpu,
+            pnorm_gpu,
+            cnorm_gpu,
+            cur,
+            n,
+            n_centroids,
+            dim_padded,
+            dist,
+            cube_count,
+            &privatised_counts,
+            &counts,
+            &offsets,
+            &all_indices,
+        )?;
+
+        if params.balanced {
+            balance_centroids::<S, A>(
                 client,
                 data_gpu,
+                &all_indices,
+                &offsets,
                 cent_gpu,
-                pnorm_gpu,
                 cnorm_gpu,
-                cur,
                 n,
                 n_centroids,
                 dim_padded,
                 dist,
-                cube_count,
-                &privatised_counts,
-                &counts,
-                &offsets,
-                &all_indices,
+                seed.wrapping_add(iter),
             )?;
+        }
 
-            if params.balanced {
-                balance_centroids::<S, A>(
-                    client,
-                    data_gpu,
-                    &all_indices,
-                    &offsets,
-                    cent_gpu,
-                    cnorm_gpu,
-                    n,
-                    n_centroids,
-                    dim_padded,
-                    dist,
-                    seed.wrapping_add(iter),
-                )?;
-            }
+        // Fixed mode never reads back.
+        let Some((_, (cnt_gx, cnt_gy))) = &convergence else {
+            continue;
+        };
 
-            // Zeroed single-element atomic counter, recreated per iter.
-            let changed_gpu = GpuTensor::<u32>::from_slice(&[0u32], vec![1], client)?;
-            unsafe {
-                count_changed::launch_unchecked(
-                    client,
-                    CubeCount::Static(cnt_gx, cnt_gy, 1),
-                    CubeDim::new_1d(WORKGROUP_SIZE_X),
-                    cur.clone().into_tensor_arg(),
-                    prev.clone().into_tensor_arg(),
-                    changed_gpu.clone().into_tensor_arg(),
-                    n as u32,
-                );
-            }
-            let changed = changed_gpu.read(client)?[0];
+        // Zeroed single-element atomic counter, recreated per iter.
+        let changed_gpu = GpuTensor::<u32>::from_slice(&[0u32], vec![1], client)?;
+        unsafe {
+            count_changed::launch_unchecked(
+                client,
+                CubeCount::Static(*cnt_gx, *cnt_gy, 1),
+                CubeDim::new_1d(WORKGROUP_SIZE_X),
+                cur.clone().into_tensor_arg(),
+                prev.clone().into_tensor_arg(),
+                changed_gpu.clone().into_tensor_arg(),
+                n as u32,
+            );
+        }
+        let changed = changed_gpu.read(client)?[0];
 
-            // Iteration 0 has no meaningful `prev` (uninitialised buffer), so
-            // only test convergence from the second iteration onward.
-            if iter > 0 && changed <= change_floor {
-                if verbosity.detailed_verbosity() {
-                    println!(
-                        "  Converged at iteration {} ({} assignments changed)",
-                        iter + 1,
-                        changed.separate_with_underscores()
-                    );
-                }
-                break;
-            }
-            if verbosity.detailed_verbosity() && (iter + 1) % 10 == 0 {
+        // Iteration 0 has no meaningful `prev` (uninitialised buffer), so
+        // only test convergence from the second iteration onward.
+        if iter > 0 && changed <= change_floor {
+            if verbosity.detailed_verbosity() {
                 println!(
-                    "  Iteration {}: {} assignments changed",
+                    "  Converged at iteration {} ({} assignments changed)",
                     iter + 1,
                     changed.separate_with_underscores()
                 );
             }
+            break;
+        }
+        if verbosity.detailed_verbosity() && (iter + 1) % 10 == 0 {
+            println!(
+                "  Iteration {}: {} assignments changed",
+                iter + 1,
+                changed.separate_with_underscores()
+            );
         }
     }
 
@@ -2777,13 +2749,6 @@ where
         });
     }
 
-    // The Lloyd loop rebuilds a CSR every iteration through a privatised
-    // histogram, which is entirely `Atomic::fetch_add`. On a runtime without
-    // u32 atomics those launches do nothing and report nothing, so every
-    // cluster comes back empty and the centroids never move. See
-    // `atomic_u32_add_supported` for why that failure is silent.
-    // Falling back to the CPU k-means keeps the answer correct; only the
-    // acceleration is lost.
     if verbosity.normal_verbosity() {
         println!(
             "Training k-means on the GPU ({} centroids) ...",
@@ -2791,6 +2756,8 @@ where
         );
     }
 
+    // Without u32 atomics the histogram launches silently do nothing and every
+    // cluster comes back empty, so fall back to the CPU.
     if !atomic_u32_add_supported(client) {
         if verbosity.detailed_verbosity() {
             println!(" Device has no u32 atomics, running k-means on the CPU instead");
@@ -2803,11 +2770,7 @@ where
     }
 
     let dim_padded = dim.next_multiple_of(LINE_SIZE);
-    let data_padded: Cow<[T]> = if dim_padded != dim {
-        Cow::Owned(pad_vectors(data, n, dim, dim_padded))
-    } else {
-        Cow::Borrowed(data)
-    };
+    let data_padded = pad_rows(data, n, dim, dim_padded);
 
     let e_means = matches!(params.algorithm, KMeansAlgorithm::EMeans(_));
     let init_method = resolve_init(params.init, n_centroids);
@@ -3014,28 +2977,16 @@ where
     }
 
     let dim_padded = dim.next_multiple_of(LINE_SIZE);
-    let data_padded: Cow<[T]> = if dim_padded != dim {
-        Cow::Owned(pad_vectors(data, n, dim, dim_padded))
-    } else {
-        Cow::Borrowed(data)
-    };
-    let cents_padded: Cow<[T]> = if dim_padded != dim {
-        Cow::Owned(pad_vectors(centroids, n_centroids, dim, dim_padded))
-    } else {
-        Cow::Borrowed(centroids)
-    };
+    let data_padded = pad_rows(data, n, dim, dim_padded);
+    let cents_padded = pad_rows(centroids, n_centroids, dim, dim_padded);
 
     let data_gpu = GpuTensor::<T>::from_slice(&data_padded, vec![n, dim_padded], client)?;
     let cent_gpu =
         GpuTensor::<T>::from_slice(&cents_padded, vec![n_centroids, dim_padded], client)?;
 
     let (pnorm_gpu, cnorm_gpu) = if *metric == Dist::Cosine {
-        let pnorms: Vec<T> = (0..n)
-            .map(|i| T::calculate_l2_norm(&data_padded[i * dim_padded..(i + 1) * dim_padded]))
-            .collect();
-        let cnorms: Vec<T> = (0..n_centroids)
-            .map(|c| T::calculate_l2_norm(&cents_padded[c * dim_padded..(c + 1) * dim_padded]))
-            .collect();
+        let pnorms = cosine_row_norms(&data_padded, dim_padded, *metric);
+        let cnorms = cosine_row_norms(&cents_padded, dim_padded, *metric);
         (
             GpuTensor::<T>::from_slice(&pnorms, vec![n], client)?,
             GpuTensor::<T>::from_slice(&cnorms, vec![n_centroids], client)?,

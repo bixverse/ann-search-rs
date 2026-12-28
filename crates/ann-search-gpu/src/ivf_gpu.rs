@@ -9,13 +9,13 @@ use thousands::*;
 
 use crate::dist_gpu::*;
 use crate::k_means_gpu::{assign_all_gpu, train_centroids_gpu, KMeansGpuParams};
+use crate::prelude::*;
 use crate::topk_gpu::{radix_select_ivf_topk, radix_select_topk, radix_select_usable};
 use crate::*;
-use crate::prelude::*;
 use ann_search_core::utils::dist::Dist;
 use ann_search_core::utils::k_means_utils::*;
-use ann_search_core::utils::permute_rows_in_place;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
+use ann_search_core::utils::{permute_rows_in_place, rows_to_input_order};
 use std::time::Instant;
 
 ////////////
@@ -99,55 +99,6 @@ struct CandidateScratch<T: AnnSearchFloat + CubeclFloat> {
     indices: GpuTensor<u32>,
     /// Element capacity of each buffer
     capacity: usize,
-}
-
-/// Reorganise vectors by cluster for contiguous access
-///
-/// Re-orders the vectors in place by cluster, i.e.
-/// [cluster_0_vecs, cluster_1_vecs, ...], so each cell is one contiguous
-/// slab for the GPU launches.
-///
-/// ### Params
-///
-/// * `vectors_flat` - Flat vectors, reordered in place
-/// * `dim` - Dimensionality of the data set
-/// * `n` - Number of samples in the index
-/// * `assignments` - Cluster assignments
-/// * `nlist` - Number of total lists
-///
-/// ### Returns
-///
-/// `(reordered indices, offsets)`
-fn reorganise_by_cluster<T: Copy>(
-    vectors_flat: &mut [T],
-    dim: usize,
-    n: usize,
-    assignments: &[u32],
-    nlist: usize,
-) -> (Vec<u32>, Vec<u32>) {
-    // Count vectors per cluster
-    let mut counts = vec![0u32; nlist];
-    for &cluster in assignments {
-        counts[cluster as usize] += 1;
-    }
-
-    // Build offsets
-    let mut offsets = vec![0u32; nlist + 1];
-    for i in 0..nlist {
-        offsets[i + 1] = offsets[i] + counts[i];
-    }
-
-    let mut indices_reorg = vec![0u32; n];
-    let mut write_pos = offsets.clone();
-    for (vec_idx, &cluster) in assignments.iter().enumerate() {
-        let pos = write_pos[cluster as usize] as usize;
-        write_pos[cluster as usize] += 1;
-        indices_reorg[pos] = vec_idx as u32;
-    }
-
-    permute_rows_in_place(vectors_flat, dim, &indices_reorg);
-
-    (indices_reorg, offsets)
 }
 
 /////////////////
@@ -258,10 +209,7 @@ where
     ///
     /// Both halves of the partitioning run on device: the centroids train on a
     /// subsample via [`train_centroids_gpu`], and the full dataset is assigned
-    /// against them via [`assign_all_gpu`]. The assignment pass in particular
-    /// used to be the largest non-kernel cost of this build, an
-    /// `O(n * nlist * dim)` host scan performed after the training had already
-    /// finished.
+    /// against them via [`assign_all_gpu`].
     ///
     /// ### Returns
     ///
@@ -284,8 +232,7 @@ where
 
         let nlist = nlist.unwrap_or((n as f32).sqrt() as usize).max(1);
 
-        let line = LINE_SIZE;
-        let dim_padded = dim.next_multiple_of(line);
+        let dim_padded = dim.next_multiple_of(LINE_SIZE);
 
         let n_train = (256 * nlist).min(250_000).min(n).max(1);
         let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
@@ -327,8 +274,8 @@ where
             );
         }
 
-        let (original_indices, cluster_offsets) =
-            reorganise_by_cluster(&mut vectors_flat, dim, n, &assignments, nlist);
+        let (original_indices, cluster_offsets) = build_csr_layout(assignments, n, nlist);
+        permute_rows_in_place(&mut vectors_flat, dim, &original_indices);
 
         let sorted_size_prefix = {
             let mut sizes: Vec<usize> = cluster_offsets
@@ -346,26 +293,11 @@ where
             prefix
         };
 
-        // Pad vectors and centroids for GPU
-        let mut vectors_padded = if dim_padded != dim {
-            pad_vectors(&vectors_flat, n, dim, dim_padded)
-        } else {
-            vectors_flat
-        };
-
-        let mut centroids_padded = if dim_padded != dim {
-            pad_vectors(&centroids, nlist, dim, dim_padded)
-        } else {
-            centroids
-        };
-
         // The k-means above trains on the raw rows. Normalising the centroids
         // afterwards keeps its probe ranking: `1 - q.c / |c|` and
         // `1 - q.(c / |c|)` order alike.
-        if metric == Dist::Cosine {
-            normalise_rows(&mut vectors_padded, dim_padded);
-            normalise_rows(&mut centroids_padded, dim_padded);
-        }
+        let vectors_padded = device_rows(vectors_flat, n, dim, dim_padded, metric).into_owned();
+        let centroids_padded = device_rows(centroids, nlist, dim, dim_padded, metric);
 
         let vectors_gpu =
             GpuTensor::<T>::from_slice(&vectors_padded, vec![n, dim_padded], &client)?;
@@ -509,14 +441,13 @@ where
         let nprobe = self.resolve_nprobe(nprobe);
         let batch_size = nquery.unwrap_or_else(|| self.batch_size(k, nprobe, &client, &limits));
 
-        let mut queries_padded = if self.dim_padded != self.dim {
-            pad_vectors(&queries_flat, n_queries, self.dim, self.dim_padded)
-        } else {
-            queries_flat
-        };
-        if self.metric == Dist::Cosine {
-            normalise_rows(&mut queries_padded, self.dim_padded);
-        }
+        let queries_padded = device_rows(
+            queries_flat,
+            n_queries,
+            self.dim,
+            self.dim_padded,
+            self.metric,
+        );
 
         let (indices, dist) = self.query_internal(
             &queries_padded,
@@ -570,7 +501,7 @@ where
             self.batch_size(k, nprobe, &client, &GpuLimits::from_client(&client))
         });
 
-        let (mut indices_reorg, mut dist_reorg) = self.query_internal(
+        let (indices, dist) = self.query_internal(
             &self.vectors_cpu,
             self.n,
             k,
@@ -583,27 +514,10 @@ where
 
         client.memory_cleanup()?;
 
-        let mut indices = vec![Vec::new(); self.n];
-        let mut dist = if return_dist {
-            vec![Vec::new(); self.n]
-        } else {
-            Vec::new()
-        };
-
-        for (reorg_idx, orig_idx) in self.original_indices.iter().enumerate() {
-            indices[*orig_idx as usize] = std::mem::take(&mut indices_reorg[reorg_idx]);
-            if return_dist {
-                dist[*orig_idx as usize] = std::mem::take(&mut dist_reorg[reorg_idx]);
-            }
-        }
-
+        let indices = rows_to_input_order(indices, &self.original_indices);
+        let dist = return_dist.then(|| rows_to_input_order(dist, &self.original_indices));
         progress.finish();
-
-        if return_dist {
-            Ok((indices, Some(dist)))
-        } else {
-            Ok((indices, None))
-        }
+        Ok((indices, dist))
     }
 
     /// Returns the approximate memory footprint of the index.
@@ -1529,10 +1443,7 @@ mod tests {
 
     /// Regression test: a dim that is not a multiple of `LINE_SIZE`.
     ///
-    /// `DimensionValidation::dim` used to report `dim_padded`, so `query_batch`
-    /// rejected every query against an index with an unpadded dim, and the
-    /// check inside `query_internal` only passed because it was handed the
-    /// padded dim.
+    /// The dimension check must compare against the raw dim, not the padded one.
     #[test]
     fn test_ivf_index_query_unpadded_dim() {
         let Some(device) = try_device() else {
@@ -1613,23 +1524,6 @@ mod tests {
             assert!(m <= index.nlist);
         }
     }
-
-    #[test]
-    fn test_reorganise_by_cluster() {
-        let vectors: Vec<f32> = vec![
-            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ];
-        let assignments = vec![0u32, 1, 0, 1];
-
-        let mut reorg = vectors.clone();
-        let (indices, offsets) = reorganise_by_cluster(&mut reorg, 4, 4, &assignments, 2);
-
-        assert_eq!(reorg.len(), 16);
-        assert_eq!(indices.len(), 4);
-        assert_eq!(offsets.len(), 3);
-        assert_eq!(offsets[0], 0);
-        assert_eq!(offsets[2], 4);
-    }
 }
 
 #[cfg(test)]
@@ -1685,7 +1579,7 @@ mod tests_wpgu {
     /// The original failure was `index out of bounds: the len is 15000
     /// but the index is 1109321353` inside `original_indices[reorg_idx]`.
     /// `0x4218E949 = 1109321353` is the f32 bit pattern of ~38.24, i.e.
-    /// a plausible squared Euclidean distance — a distance value was
+    /// a plausible squared Euclidean distance: a distance value was
     /// leaking into an index slot.
     ///
     /// The trigger is the codegen-buggy reducer pattern (runtime `while`

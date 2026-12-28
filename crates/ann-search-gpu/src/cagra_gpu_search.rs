@@ -15,8 +15,8 @@ use std::sync::Mutex;
 
 use cubecl::MemoryScope;
 
-use crate::*;
 use crate::prelude::*;
+use crate::*;
 use ann_search_core::utils::rp_forest::{flatten_router, ForestRouter};
 use ann_search_core::utils::unpack_knn_rows;
 
@@ -1517,21 +1517,12 @@ where
     T: CubeclFloat + AnnSearchFloat,
 {
     let dim_padded = dim.next_multiple_of(LINE_SIZE);
-    // Pad queries
-    let mut queries_padded = if dim_padded != dim {
-        let mut padded = vec![T::zero(); n_queries * dim_padded];
-        for i in 0..n_queries {
-            for j in 0..dim {
-                padded[i * dim_padded + j] = queries_flat[i * dim + j];
-            }
-        }
-        padded
+    let metric = if use_cosine {
+        Dist::Cosine
     } else {
-        queries_flat.to_vec()
+        Dist::SquaredEuclidean
     };
-    if use_cosine {
-        normalise_rows(&mut queries_padded, dim_padded);
-    }
+    let queries_padded = device_rows(queries_flat, n_queries, dim, dim_padded, metric);
     let queries_gpu =
         GpuTensor::<T>::from_slice(&queries_padded, vec![n_queries, dim_padded], client)?;
     cagra_search_resident(

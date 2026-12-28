@@ -12,9 +12,9 @@ use cubecl::Device;
 use cubecl_utils_rs::prelude::*;
 use std::iter::Sum;
 
+use crate::prelude::KnnResult;
 use crate::topk_gpu::{radix_select_topk, radix_select_usable, RADIX_SELECT_MIN_K};
 use crate::*;
-use crate::prelude::KnnResult;
 use ann_search_core::utils::dist::Dist;
 use ann_search_core::utils::verbosity::QueryProgress;
 
@@ -1137,12 +1137,9 @@ pub fn reduce_ivf_topk<F: Float>(
 ///
 /// ### Note
 ///
-/// Register tiling this over `TILE_D` DB vectors, which pays on the exhaustive
-/// kernel, measured *slower* here. The x extent is ragged: the grid is sized by
-/// the largest cluster, so for an average task most of it is out of range, and
-/// 1x1 lets those threads `terminate!()` at once where a 4-wide tile keeps a
-/// thread alive for its whole row as soon as one of its four DB vectors is in
-/// range. Do not retry it without first bucketing tasks by cluster size.
+/// Not register tiled like the exhaustive kernel: the grid is sized by the
+/// largest cluster, so most of it is out of range for an average task, and a
+/// tile keeps a thread alive when only one of its DB vectors is in range.
 ///
 /// ### Grid mapping
 ///

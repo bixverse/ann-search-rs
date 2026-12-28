@@ -28,9 +28,9 @@ use crate::nndescent_gpu::{
 use crate::normalise_rows;
 use crate::prelude::*;
 use ann_search_core::utils::k_means_utils::sample_vectors;
-use ann_search_cpu::knn_partition::*;
 use ann_search_core::utils::verbosity::BuildLog;
-use ann_search_core::utils::SEED_MIX_32;
+use ann_search_core::utils::{cosine_row_norms, SEED_MIX_32};
+use ann_search_cpu::knn_partition::*;
 
 ////////////
 // Params //
@@ -293,14 +293,7 @@ where
     let detailed = verbosity.detailed_verbosity();
     let use_cosine = metric == Dist::Cosine;
 
-    let norms: Vec<T> = if use_cosine {
-        (0..n)
-            .into_par_iter()
-            .map(|i| T::calculate_l2_norm(&vectors_flat[i * dim..(i + 1) * dim]))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let norms = cosine_row_norms(&vectors_flat, dim, metric);
 
     if detailed {
         println!(
@@ -557,7 +550,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ann_search_core::utils::k_means_utils::{assign_all_parallel_top_m, invert_assignments_csr};
+    use ann_search_core::utils::k_means_utils::{
+        assign_all_parallel_top_m, invert_assignments_csr,
+    };
 
     /// Apple Silicon: 32 KiB shared, 4 GiB binding.
     fn limits_with_binding(bytes: u64) -> GpuLimits {

@@ -72,11 +72,7 @@ where
 {
     let (indices, distances) = index.query_batch(query_mat, k, verbosity)?;
 
-    if return_dist {
-        Ok((indices, Some(distances)))
-    } else {
-        Ok((indices, None))
-    }
+    Ok((indices, return_dist.then_some(distances)))
 }
 
 /// Query the exhaustive GPU index itself
@@ -175,11 +171,7 @@ where
 {
     let (indices, distances) = index.query_batch(query_mat, k, nprobe, nquery, verbosity)?;
 
-    if return_dist {
-        Ok((indices, Some(distances)))
-    } else {
-        Ok((indices, None))
-    }
+    Ok((indices, return_dist.then_some(distances)))
 }
 
 /// Query an IVF GPU index itself
@@ -300,11 +292,7 @@ where
         index.query_batch_gpu(&queries_flat, n_queries, query_params, k, 42)?;
     progress.finish();
 
-    if return_dist {
-        Ok((indices, Some(distances)))
-    } else {
-        Ok((indices, None))
-    }
+    Ok((indices, return_dist.then_some(distances)))
 }
 
 /// Build a PiPNN index on the CPU and search it on the GPU
@@ -499,11 +487,7 @@ where
     let (indices, distances) = index.self_query_gpu(k, query_params, 42)?;
     progress.finish();
 
-    if return_dist {
-        Ok((indices, Some(distances)))
-    } else {
-        Ok((indices, None))
-    }
+    Ok((indices, return_dist.then_some(distances)))
 }
 
 /// Build a raw kNN graph on the GPU without CAGRA optimisation or query

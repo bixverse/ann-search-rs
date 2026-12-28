@@ -38,8 +38,6 @@ use cubecl::frontend::{Atomic, CubePrimitive, Float, Shared};
 use cubecl::prelude::*;
 use cubecl::Device;
 use cubecl_utils_rs::prelude::*;
-use rayon::prelude::*;
-use std::borrow::Cow;
 use std::sync::Mutex;
 use std::time::Instant;
 use thousands::*;
@@ -57,7 +55,7 @@ use ann_search_core::utils::rp_forest::{
 use ann_search_core::utils::verbosity::BuildLog;
 use ann_search_core::utils::SEED_MIX_32;
 use ann_search_core::utils::{
-    ids_to_input, invert_permutation, permute_rows_in_place, rows_to_input_order,
+    cosine_row_norms, ids_to_input, invert_permutation, permute_rows_in_place, rows_to_input_order,
 };
 use ann_search_cpu::nndescent::permute_to_leaf_order;
 use ann_search_cpu::nndescent::{NNDescent, NNDescentQuery};
@@ -2165,14 +2163,7 @@ where
 
         let vectors_padded = device_rows(&vectors_flat, n, dim, dim_padded, metric);
 
-        let norms = if metric == Dist::Cosine {
-            (0..n)
-                .into_par_iter()
-                .map(|i| T::calculate_l2_norm(&vectors_flat[i * dim..(i + 1) * dim]))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let norms = cosine_row_norms(&vectors_flat, dim, metric);
 
         if verbosity.detailed_verbosity() {
             println!(
@@ -2952,14 +2943,7 @@ where
 
     let dim_padded = dim.next_multiple_of(LINE_SIZE);
 
-    let norms = if metric == Dist::Cosine {
-        (0..n)
-            .into_par_iter()
-            .map(|i| T::calculate_l2_norm(&vectors_flat[i * dim..(i + 1) * dim]))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let norms = cosine_row_norms(&vectors_flat, dim, metric);
 
     // The local join gathers rows by neighbour id, so put tree neighbours
     // next to each other in memory first. Undone on the rows and the output
@@ -3028,38 +3012,6 @@ where
         knn_graph,
         converged,
     })
-}
-
-/// The rows `nndescent_core` uploads: padded to `dim_padded` and
-/// unit-normalised under cosine, or the input itself when neither applies.
-///
-/// ### Params
-///
-/// * `vectors_flat` - Row-major vectors, `n` rows of `dim`
-/// * `n` - Number of vectors
-/// * `dim` - Row length of `vectors_flat`
-/// * `dim_padded` - Padded row length, a multiple of `LINE_SIZE`
-/// * `metric` - Distance metric
-///
-/// ### Returns
-///
-/// The rows, borrowed when `dim == dim_padded` and the metric is not cosine
-pub(crate) fn device_rows<'a, T: AnnSearchFloat>(
-    vectors_flat: &'a [T],
-    n: usize,
-    dim: usize,
-    dim_padded: usize,
-    metric: Dist,
-) -> Cow<'a, [T]> {
-    let mut rows = if dim_padded != dim {
-        Cow::Owned(pad_vectors(vectors_flat, n, dim, dim_padded))
-    } else {
-        Cow::Borrowed(vectors_flat)
-    };
-    if metric == Dist::Cosine {
-        normalise_rows(rows.to_mut(), dim_padded);
-    }
-    rows
 }
 
 /// Output of [`nndescent_core`].
@@ -3903,10 +3855,7 @@ mod tests {
     /// Regression test: querying an index whose dim is not a multiple of
     /// `LINE_SIZE`.
     ///
-    /// `DimensionValidation::dim` used to report `dim_padded`, so
-    /// `query_batch_gpu` rejected the raw query dim with a bogus
-    /// `DimensionMismatch`. The padding itself happens inside
-    /// `cagra_search_batch_gpu`, so the check was the only thing wrong.
+    /// The dimension check must compare against the raw dim, not the padded one.
     #[test]
     fn test_nndescent_gpu_query_unpadded_dim() {
         let Some(device) = try_device() else {
@@ -4605,16 +4554,7 @@ mod kernel_tests {
             println!();
         }
 
-        // Node 0 checks:
-        // - Candidate 2 at dist 0.05 should be inserted (better than worst 0.9)
-        // - Candidate 1 at dist 0.08 is duplicate (1 already in graph) -> skipped
-        // After merge: [2@0.05, 1@0.1, 2@0.5] -- wait, 2 is already in graph at 0.5!
-        // So candidate 2 at 0.05 is a duplicate of existing pid=2. Should be skipped!
-
-        // Actually, the existing graph has pid=2 at dist=0.5. The proposal is pid=2
-        // at dist=0.05. merge_proposals checks for duplicate PIDs. So 2 is already
-        // there, the proposal is skipped.
-        // Proposal 1 is pid=1, already at dist=0.1. Also skipped.
+        // Both proposals carry ids already in the graph, so both are skipped.
         // Result should be unchanged: [1@0.1, 2@0.5, 3@0.9] with all flags cleared.
 
         let base = 0;
@@ -5062,8 +5002,7 @@ mod kernel_tests {
     /// A proposal is an (index, distance) pair written as two separate stores
     /// into a slot claimed by one atomic increment. Anything that writes a slot
     /// it did not claim lets two threads interleave and files one thread's id
-    /// under the other's distance. That used to happen in the forest init's
-    /// overflow path and desynced a large share of the graph here.
+    /// under the other's distance.
     ///
     /// Well-separated blobs make it unmistakable: cross-blob squared distances
     /// are ~1600+, within-blob ones ~0-50, so a mispaired entry is off by two
