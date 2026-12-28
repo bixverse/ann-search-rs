@@ -1,11 +1,7 @@
 //! Synthetic datasets with realistic structure.
 //!
-//! These are the generators behind the numbers in `docs/benchmarks_*.md`. They
-//! used to live in `examples/commons/`, where nothing outside the repository
-//! could reach them, so a published benchmark table was not reproducible by
-//! anyone else. They are here so the gridsearch examples, downstream Rust
-//! crates and the Python bindings all draw from one implementation and one
-//! seed.
+//! These are the generators behind the numbers in `docs/benchmarks_*.md`, shared
+//! by the gridsearch examples, downstream Rust crates and the Python bindings.
 //!
 //! Uniform Gaussian noise is a poor benchmark for nearest-neighbour search:
 //! past a few dozen dimensions every point sits at roughly the same distance

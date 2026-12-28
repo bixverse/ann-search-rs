@@ -431,7 +431,7 @@ impl InsertContext<'_> {
     ///
     /// Keeps a candidate only when no already-selected neighbour is closer to
     /// it than the query node is. Rejects are dropped rather than used to fill
-    /// the remaining slots: the slack is load-bearing, and filling it saturates
+    /// the remaining slots: the slack matters, and filling it saturates
     /// every list and pushes each reverse link through the quadratic pruning
     /// path.
     ///
