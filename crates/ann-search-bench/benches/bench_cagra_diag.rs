@@ -59,6 +59,174 @@ struct Args {
     /// Only time the shipped PiPNN indices: CPU, MLX and wgpu search
     #[arg(long)]
     shipped_pipnn: bool,
+    /// Time the shipped searches and score their recall by distance, for every
+    /// combination of `--backends`, `--graphs` and `--modes`
+    #[arg(long)]
+    totals: bool,
+    /// Backends of `--totals`
+    #[arg(long, value_delimiter = ',', default_value = "wgpu,mlx")]
+    backends: Vec<String>,
+    /// Graphs of `--totals`
+    #[arg(long, value_delimiter = ',', default_value = "cagra,pipnn")]
+    graphs: Vec<String>,
+    /// Query sources of `--totals`
+    #[arg(long, value_delimiter = ',', default_value = "query,self")]
+    modes: Vec<String>,
+    /// Timed repetitions of `--totals`
+    #[arg(long, default_value_t = 3)]
+    reps: usize,
+    /// Count distances against recall in the CPU mirror for these early-stop
+    /// margins, next to the walk without one
+    #[arg(long, value_delimiter = ',')]
+    eps: Vec<f32>,
+}
+
+/// Queries with ground truth when the directory has none yet
+const N_TRUTH: usize = 10_000;
+
+/// Self-search rows scored for recall
+const N_SELF_EVAL: usize = 2_000;
+
+/// Neighbours per row of a computed ground truth
+const TRUTH_K: usize = 100;
+
+/// Recall@k by distance, over the rows of `found` that have a truth, so ties
+/// and duplicate rows count.
+#[allow(clippy::too_many_arguments)]
+fn recall_dist(
+    train: &[f32],
+    dim: usize,
+    queries: &[f32],
+    truth: &[u32],
+    cols: usize,
+    found: &[Vec<usize>],
+    k: usize,
+    cosine: bool,
+) -> f64 {
+    let row = |i: usize| &train[i * dim..(i + 1) * dim];
+    let m = (truth.len() / cols).min(found.len());
+    let hits: usize = (0..m)
+        .into_par_iter()
+        .map(|i| {
+            let q = &queries[i * dim..(i + 1) * dim];
+            let kth = truth[i * cols..i * cols + k]
+                .iter()
+                .map(|&j| dist(q, row(j as usize), cosine))
+                .fold(0.0f32, f32::max);
+            let kth = kth + kth.abs() * 1e-5 + if cosine { 1e-6 } else { 0.0 };
+            let mut ids = found[i].clone();
+            ids.sort_unstable();
+            ids.dedup();
+            ids.iter()
+                .filter(|&&j| dist(q, row(j), cosine) <= kth)
+                .count()
+                .min(k)
+        })
+        .sum();
+    hits as f64 / (m * k) as f64
+}
+
+/// Exact neighbours of `queries`, flat `[n_queries, TRUTH_K]`.
+fn exact(train: &[f32], n: usize, dim: usize, queries: &[f32], metric: &str) -> Vec<u32> {
+    let idx = build_exhaustive_index((train, n, dim), metric, Verbosity::Quiet);
+    query_exhaustive_index((queries, queries.len() / dim, dim), &idx, TRUTH_K, false, Verbosity::Quiet)
+        .unwrap()
+        .0
+        .into_iter()
+        .flat_map(|r| r.into_iter().map(|j| j as u32))
+        .collect()
+}
+
+/// One shipped index of [`totals`].
+enum Shipped {
+    CagraWgpu(Box<ann_search_rs::gpu::nndescent_gpu::NNDescentGpu<f32>>),
+    CagraMlx(Box<ann_search_rs::mlx::nndescent_index_mlx::NNDescentIndexMlx>),
+    PipnnWgpu(Box<ann_search_rs::gpu::pipnn_gpu::PipnnIndexGpu<f32>>),
+    PipnnMlx(Box<ann_search_rs::mlx::pipnn_mlx::PipnnIndexMlx>),
+}
+
+impl Shipped {
+    /// Search `queries`, or every indexed row without them.
+    fn search(&mut self, queries: Option<(&[f32], usize, usize)>, k: usize, bw: usize, iters: usize, half: Option<bool>) -> Vec<Vec<usize>> {
+        let g = || Some(CagraGpuSearchParams::new(Some(bw), Some(iters), None, None, half));
+        let m = || Some(CagraMlxSearchParams::new(Some(bw), Some(iters), None, None, half));
+        let v = Verbosity::Quiet;
+        match (self, queries) {
+            (Self::CagraWgpu(i), Some(q)) => query_nndescent_index_gpu(q, i, k, g(), false, v),
+            (Self::CagraWgpu(i), None) => query_nndescent_index_gpu_self(i, k, g(), false, v),
+            (Self::CagraMlx(i), Some(q)) => query_nndescent_index_mlx(q, i, k, m(), false, v),
+            (Self::CagraMlx(i), None) => query_nndescent_index_mlx_self(i, k, m(), false, v),
+            (Self::PipnnWgpu(i), Some(q)) => query_pipnn_index_gpu(q, i, k, g(), false, v),
+            (Self::PipnnWgpu(i), None) => query_pipnn_index_gpu_self(i, k, g(), false, v),
+            (Self::PipnnMlx(i), Some(q)) => query_pipnn_index_mlx(q, i, k, m(), false, v),
+            (Self::PipnnMlx(i), None) => query_pipnn_index_mlx_self(i, k, m(), false, v),
+        }
+        .unwrap()
+        .0
+    }
+}
+
+/// Best-of-`reps` time and recall of the shipped searches. Computes and caches
+/// `neighbors.bin` if the directory has none.
+fn totals(a: &Args, train: &[f32], n: usize, dim: usize, test: &[f32], nq: usize) {
+    let cosine = a.metric == "cosine";
+    let truth_path = a.dir.join("neighbors.bin");
+    if !truth_path.exists() {
+        let m = N_TRUTH.min(nq);
+        let t = exact(train, n, dim, &test[..m * dim], &a.metric);
+        let mut words = vec![m as u32, TRUTH_K as u32];
+        words.extend(&t);
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&truth_path, bytes).unwrap();
+    }
+    let (truth, _, cols) = read_bin(&truth_path);
+    let ev: Vec<usize> = (0..N_SELF_EVAL).map(|i| i * n / N_SELF_EVAL).collect();
+    let ev_q: Vec<f32> = ev.iter().flat_map(|&i| train[i * dim..(i + 1) * dim].to_vec()).collect();
+    let ev_truth = exact(train, n, dim, &ev_q, &a.metric);
+    let mat = (train, n, dim);
+    let (m, v) = (a.metric.as_str(), Verbosity::Quiet);
+    println!("TOTAL\tdata\tgraph\tbackend\tmode\tk\tbeam\trecall\tms\tcount");
+    let data = a.dir.file_name().unwrap().to_string_lossy().to_string();
+    for g in &a.graphs {
+        for b in &a.backends {
+            let t = Instant::now();
+            let dev = || WgpuDevice::default().into();
+            let mut idx = match (g.as_str(), b.as_str()) {
+                ("cagra", "wgpu") => Shipped::CagraWgpu(Box::new(
+                    build_nndescent_index_gpu::<f32>(mat, m, None, None, None, None, None, None, None, 42, v, true, dev()).unwrap(),
+                )),
+                ("cagra", _) => Shipped::CagraMlx(Box::new(
+                    build_nndescent_index_mlx(mat, m, None, None, None, None, None, None, None, 42, v).unwrap(),
+                )),
+                (_, "wgpu") => Shipped::PipnnWgpu(Box::new(build_pipnn_index_gpu::<f32>(mat, None, m, 42, v, dev()).unwrap())),
+                _ => Shipped::PipnnMlx(Box::new(build_pipnn_index_mlx(mat, None, m, 42, v).unwrap())),
+            };
+            println!("BUILD\t{data}\t{g}\t{b}\t{:.2}", t.elapsed().as_secs_f64());
+            for mode in &a.modes {
+                let q = (mode == "query").then_some((test, nq, dim));
+                let count = if q.is_some() { nq } else { n };
+                for &bw in &a.beams {
+                    // Untimed first call: fp16 copy and kernel compile.
+                    let found = idx.search(q, a.k, bw, 3 * bw, a.half);
+                    let rec = if q.is_some() {
+                        recall_dist(train, dim, test, &truth, cols, &found, a.k, cosine)
+                    } else {
+                        let f: Vec<Vec<usize>> = ev.iter().map(|&i| found[i].clone()).collect();
+                        recall_dist(train, dim, &ev_q, &ev_truth, TRUTH_K, &f, a.k, cosine)
+                    };
+                    drop(found);
+                    let mut total = f64::INFINITY;
+                    for _ in 0..a.reps {
+                        let t = Instant::now();
+                        let r = idx.search(q, a.k, bw, 3 * bw, a.half);
+                        total = total.min(t.elapsed().as_secs_f64());
+                        drop(r);
+                    }
+                    println!("TOTAL\t{data}\t{g}\t{b}\t{mode}\t{}\t{bw}\t{rec:.4}\t{:.4}\t{count}", a.k, total * 1e3);
+                }
+            }
+        }
+    }
 }
 
 /// Read a `[rows, cols]`-headed binary file as raw words.
@@ -131,7 +299,8 @@ fn dist(a: &[f32], b: &[f32], cosine: bool) -> f32 {
 /// CPU mirror of the kernel loop with an unbounded visited set: claim up to
 /// `expand` unexpanded beam entries in order, score their unvisited
 /// neighbours, insert each one that beats the beam's worst, stop when all
-/// are expanded or after `max_iters`.
+/// are expanded or after `max_iters`. With `stop = (k, eps)` an entry further
+/// than `1 + eps` times the k-th distance is not expanded either.
 ///
 /// ### Returns
 ///
@@ -146,6 +315,7 @@ fn mirror(
     expand: usize,
     max_iters: usize,
     cosine: bool,
+    stop: Option<(usize, f32)>,
 ) -> (Vec<u32>, usize, usize, usize) {
     let n = g.vectors.len() / dim;
     let row = |i: u32| &g.vectors[i as usize * dim..(i as usize + 1) * dim];
@@ -170,8 +340,12 @@ fn mirror(
     let mut iters = 0;
     for _ in 0..max_iters {
         let mut parents = Vec::with_capacity(expand);
+        let bound = match stop {
+            Some((k, eps)) if beam.len() >= k => beam[k - 1].0 * (1.0 + eps),
+            _ => f32::INFINITY,
+        };
         for e in beam.iter_mut() {
-            if parents.len() == expand {
+            if parents.len() == expand || e.0 > bound {
                 break;
             }
             if !e.2 {
@@ -213,13 +387,84 @@ fn random_entries(medoid: u32, n: usize, nq: usize, n_entry: usize) -> Vec<u32> 
         .collect()
 }
 
+/// Distances and iterations per query against recall, for each beam width
+/// with and without the early stop, on the shipped wgpu CAGRA graph.
+fn eps_count(a: &Args, train: &[f32], n: usize, dim: usize, test: &[f32], nq: usize) {
+    let cosine = a.metric == "cosine";
+    let (truth, m, cols) = read_bin(&a.dir.join("neighbors.bin"));
+    let m = m.min(nq);
+    let nnd = build_nndescent_index_gpu::<f32>(
+        (train, n, dim), &a.metric, None, None, None, None, None, None, None, 42,
+        Verbosity::Quiet, true, WgpuDevice::default().into(),
+    )
+    .unwrap();
+    let g = Graph {
+        name: "cagra",
+        vectors: nnd.vectors_flat.clone(),
+        graph: nnd.nav_graph().to_vec(),
+        degree: nnd.k,
+        medoid: nnd.medoid,
+        to_input: nnd.original_ids().to_vec(),
+    };
+    let ne = N_ENTRY_POINTS;
+    let rows: Vec<usize> = (0..N_SELF_EVAL).map(|i| i * n / N_SELF_EVAL).collect();
+    let self_q: Vec<f32> = rows.iter().flat_map(|&i| g.vectors[i * dim..(i + 1) * dim].to_vec()).collect();
+    let all = self_entry_points(nnd.knn_graph(), |&(p, _)| p, nnd.k, n, ne, 42);
+    let self_e: Vec<u32> = rows.iter().flat_map(|&i| all[i * ne..(i + 1) * ne].to_vec()).collect();
+    let self_t = exact(train, n, dim, &self_q, &a.metric);
+    let query_e = nnd.query_entry_points(&test[..m * dim], m, ne);
+    let data = a.dir.file_name().unwrap().to_string_lossy().to_string();
+    println!("EPS\tdata\tmode\tk\tbeam\teps\trecall\tdist/q\titers");
+    for (mode, q, e, t, c) in [
+        ("self", &self_q[..], &self_e, &self_t, TRUTH_K),
+        ("query", &test[..m * dim], &query_e, &truth, cols),
+    ] {
+        let nrow = q.len() / dim;
+        for &bw in &a.beams {
+            for eps in std::iter::once(None).chain(a.eps.iter().copied().map(Some)) {
+                let stats: Vec<_> = (0..nrow)
+                    .into_par_iter()
+                    .map(|i| {
+                        let (qi, ei) = (&q[i * dim..(i + 1) * dim], &e[i * ne..(i + 1) * ne]);
+                        mirror(&g, dim, qi, ei, bw, 3, 3 * bw, cosine, eps.map(|x| (a.k, x)))
+                    })
+                    .collect();
+                let found: Vec<Vec<usize>> = stats
+                    .iter()
+                    .map(|s| s.0.iter().take(a.k).map(|&j| g.to_input[j as usize] as usize).collect())
+                    .collect();
+                let rec = recall_dist(train, dim, q, t, c, &found, a.k, cosine);
+                let mean = |f: fn(&(Vec<u32>, usize, usize, usize)) -> usize| {
+                    stats.iter().map(f).sum::<usize>() as f64 / nrow as f64
+                };
+                println!(
+                    "EPS\t{data}\t{mode}\t{}\t{bw}\t{}\t{rec:.4}\t{:.1}\t{:.2}",
+                    a.k,
+                    eps.map_or("off".into(), |x| x.to_string()),
+                    mean(|s| s.1),
+                    mean(|s| s.2)
+                );
+            }
+        }
+    }
+}
+
 fn main() {
     let a = Args::parse();
     let (train, n, dim) = read_bin(&a.dir.join("train.bin"));
     let (test, nq, _) = read_bin(&a.dir.join("test.bin"));
-    let (truth, _, cols) = read_bin(&a.dir.join("neighbors.bin"));
     let train: Vec<f32> = train.into_iter().map(f32::from_bits).collect();
     let test: Vec<f32> = test.into_iter().map(f32::from_bits).collect();
+    if a.totals {
+        println!("{n} x {dim} train, {nq} queries, k {}, {}", a.k, a.metric);
+        totals(&a, &train, n, dim, &test, nq);
+        return;
+    }
+    if !a.eps.is_empty() {
+        eps_count(&a, &train, n, dim, &test, nq);
+        return;
+    }
+    let (truth, _, cols) = read_bin(&a.dir.join("neighbors.bin"));
     let k = a.k;
     let cosine = a.metric == "cosine";
     let metric = if cosine {
@@ -401,6 +646,7 @@ fn main() {
                         expand,
                         iters,
                         cosine,
+                        None,
                     )
                 })
                 .collect();
