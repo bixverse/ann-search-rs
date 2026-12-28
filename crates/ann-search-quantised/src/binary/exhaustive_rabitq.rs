@@ -16,8 +16,8 @@ use crate::binary::vec_store::*;
 use crate::prelude::*;
 use crate::utils::row_to_cow;
 use ann_search_core::utils::k_means_utils::CentroidDistance;
-use ann_search_core::utils::pack_knn_results;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
+use ann_search_core::utils::{pack_knn_results, validate_dim};
 
 /// Exhaustive RaBitQ index with multi-centroid support
 ///
@@ -260,6 +260,7 @@ where
         query_vec: &[T],
         n_probe: Option<usize>,
     ) -> Result<(SignScanQuery<T>, Vec<usize>), AnnSearchErrors> {
+        validate_dim(query_vec.len(), self.quantiser.encoder.dim)?;
         let n_probe = n_probe
             .unwrap_or((self.quantiser.n_clusters() as f32 * 0.2) as usize)
             .max(1);
@@ -878,5 +879,26 @@ mod tests {
                 20 * k
             );
         }
+    }
+
+    #[test]
+    fn test_exhaustive_rabitq_rejects_too_long_query() {
+        let data = create_test_data::<f32>(100, 32);
+        let index = ExhaustiveIndexRaBitQ::new(
+            data.as_ref(),
+            &Dist::SquaredEuclidean,
+            Some(10),
+            0,
+            42,
+            Verbosity::Quiet,
+        )
+        .unwrap();
+        assert!(matches!(
+            index.query(&[0.5; 256], 5, None),
+            Err(AnnSearchErrors::DimensionMismatch {
+                index_dim: 32,
+                query_dim: 256
+            })
+        ));
     }
 }

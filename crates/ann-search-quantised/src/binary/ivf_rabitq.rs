@@ -19,8 +19,8 @@ use crate::utils::{
     resolve_nprobe, row_to_cow, train_centroids_logged, train_ivf_centroids, MAX_TRAIN,
 };
 use ann_search_core::utils::k_means_utils::*;
-use ann_search_core::utils::pack_knn_results;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
+use ann_search_core::utils::{pack_knn_results, validate_dim};
 
 /// IVF index with RaBitQ quantisation
 ///
@@ -491,6 +491,7 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(SignScanQuery<T>, Vec<usize>), AnnSearchErrors> {
+        validate_dim(query_vec.len(), self.encoder.dim)?;
         let nprobe = resolve_nprobe(nprobe, self.storage.nlist);
 
         let query_normalised = self.encoder.normalise_query(query_vec);
@@ -1181,5 +1182,27 @@ mod tests {
             assert!(wide > one_bit, "{metric:?}: {wide} vs {one_bit}");
             assert!(wide >= 0.95, "{metric:?}: {wide}");
         }
+    }
+
+    #[test]
+    fn test_ivf_rabitq_rejects_too_long_query() {
+        let data = create_test_data::<f32>(100, 32);
+        let index = IvfIndexRaBitQ::build(
+            data.as_ref(),
+            Dist::SquaredEuclidean,
+            Some(10),
+            get_default_k_means(),
+            0,
+            42,
+            Verbosity::Quiet,
+        )
+        .unwrap();
+        assert!(matches!(
+            index.query(&[0.5; 256], 5, None),
+            Err(AnnSearchErrors::DimensionMismatch {
+                index_dim: 32,
+                query_dim: 256
+            })
+        ));
     }
 }

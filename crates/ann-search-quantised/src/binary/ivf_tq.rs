@@ -393,6 +393,7 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
+        validate_dim(query_vec.len(), self.dim)?;
         let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k = k.min(self.n);
         if k == 0 {
@@ -1146,5 +1147,28 @@ mod tests {
                 query_dim: 32
             })
         ));
+    }
+
+    #[test]
+    fn test_ivf_tq_rejects_too_long_query() {
+        for bits in [3, 4] {
+            let index = IvfTurboQuant::build(
+                test_data(200, 32).as_ref(),
+                Dist::SquaredEuclidean,
+                Some(8),
+                params(),
+                bits,
+                42,
+                Verbosity::Quiet,
+            )
+            .unwrap();
+            assert!(matches!(
+                index.query(&[0.5; 256], 5, None),
+                Err(AnnSearchErrors::DimensionMismatch {
+                    index_dim: 32,
+                    query_dim: 256
+                })
+            ));
+        }
     }
 }
