@@ -10,35 +10,11 @@ mod commons;
 
 use ann_search_rs::*;
 use clap::Parser;
+use commons::drivers::*;
 use commons::*;
 use faer::Mat;
 use std::time::Instant;
 use thousands::*;
-
-/// Number of warm builds timed after the cold one.
-const WARM_RUNS: usize = 3;
-
-/// Time a cold build then `WARM_RUNS` warm ones, keeping the last graph.
-///
-/// ### Params
-///
-/// * `f` - The build, returning the graph rows (self included)
-///
-/// ### Returns
-///
-/// `(cold ms, best warm ms, neighbours)`
-fn time_cold_warm(mut f: impl FnMut() -> Vec<Vec<usize>>) -> (f64, f64, Vec<Vec<usize>>) {
-    let start = Instant::now();
-    let mut res = f();
-    let cold = start.elapsed().as_secs_f64() * 1e3;
-    let mut warm = f64::INFINITY;
-    for _ in 0..WARM_RUNS {
-        let start = Instant::now();
-        res = f();
-        warm = warm.min(start.elapsed().as_secs_f64() * 1e3);
-    }
-    (cold, warm, res)
-}
 
 fn main() {
     let cli = Cli::parse();

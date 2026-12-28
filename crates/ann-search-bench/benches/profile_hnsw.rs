@@ -24,10 +24,9 @@ mod commons;
 use std::time::Instant;
 
 use ann_search_rs::Verbosity;
-use ann_search_rs::{
-    build_exhaustive_index, build_hnsw_index, query_exhaustive_index, query_hnsw_index,
-};
+use ann_search_rs::{build_hnsw_index, query_hnsw_index};
 use clap::Parser;
+use commons::drivers::*;
 use commons::*;
 use thousands::*;
 
@@ -42,9 +41,13 @@ const RECALL_PROBES: usize = 10_000;
 const DEFAULT_EF_SWEEP: &str = "10,16,24,32,48,64,100,150,200";
 
 /// CLI for the profiler.
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(about = "HNSW build/query profile and recall-vs-time frontier")]
-struct Cli {
+struct Args {
+    /// Synthetic data, metric, `k` and seed
+    #[command(flatten)]
+    base: Cli,
+
     /// What to profile: build, query or frontier
     #[arg(long, default_value = "build")]
     mode: String,
@@ -52,22 +55,6 @@ struct Cli {
     /// Read row-major little-endian f32 from this file instead of generating
     #[arg(long)]
     data_file: Option<String>,
-
-    /// Number of samples to generate, or rows to read from `--data-file`
-    #[arg(long, default_value_t = DEFAULT_N_SAMPLES)]
-    n_samples: usize,
-
-    /// Dimensionality of each row
-    #[arg(long, default_value_t = DEFAULT_DIM)]
-    dim: usize,
-
-    /// Number of clusters in the synthetic data
-    #[arg(long, default_value_t = DEFAULT_N_CLUSTERS)]
-    n_clusters: usize,
-
-    /// Synthetic data generator: gaussian, correlated, lowrank or cell
-    #[arg(long, default_value = DEFAULT_DATA)]
-    data: String,
 
     /// Base connectivity parameter
     #[arg(long, default_value_t = 16)]
@@ -82,24 +69,12 @@ struct Cli {
     ef_search: usize,
 
     /// Comma-separated `ef_search` values for `--mode frontier`
-    #[arg(long, default_value = DEFAULT_EF_SWEEP)]
-    ef_search_sweep: String,
-
-    /// Neighbours to compare when measuring recall
-    #[arg(long, default_value_t = DEFAULT_K)]
-    k: usize,
+    #[arg(long, value_delimiter = ',', default_value = DEFAULT_EF_SWEEP)]
+    ef_search_sweep: Vec<usize>,
 
     /// Rows probed for recall and for the query timing
     #[arg(long, default_value_t = RECALL_PROBES)]
     n_probes: usize,
-
-    /// Distance metric
-    #[arg(long, default_value = DEFAULT_DISTANCE)]
-    distance: String,
-
-    /// Random seed
-    #[arg(long, default_value_t = DEFAULT_SEED)]
-    seed: u64,
 
     /// Skip the recall check and only report the build time
     #[arg(long, default_value_t = false)]
@@ -114,105 +89,10 @@ struct Cli {
     query_repeats: usize,
 }
 
-/// Load the dataset as a flat row-major `Vec<f32>`.
-///
-/// Either reads raw little-endian f32 from `--data-file` or runs one of the
-/// synthetic generators. Working in flat space throughout avoids the
-/// element-by-element `Mat` unpack the rest of the harness does.
-///
-/// ### Params
-///
-/// * `cli` - Parsed command line
-///
-/// ### Returns
-///
-/// `(data, n, dim)` with `data.len() == n * dim`.
-fn load_data(cli: &Cli) -> (Vec<f32>, usize, usize) {
-    let Some(path) = &cli.data_file else {
-        let gen_cli = commons::Cli {
-            n_samples: cli.n_samples,
-            dim: cli.dim,
-            n_clusters: cli.n_clusters,
-            k: cli.k,
-            seed: cli.seed,
-            distance: cli.distance.clone(),
-            data: cli.data.clone(),
-            intrinsic_dim: DEFAULT_INTRINSIC_DIM,
-        };
-        let (data, _) = generate_data(&gen_cli);
-        let (n, dim) = (data.nrows(), data.ncols());
-        let mut flat = Vec::with_capacity(n * dim);
-        for i in 0..n {
-            for j in 0..dim {
-                flat.push(data[(i, j)]);
-            }
-        }
-        return (flat, n, dim);
-    };
-
-    let bytes = std::fs::read(path).expect("could not read --data-file");
-    let mut flat: Vec<f32> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-
-    let available = flat.len() / cli.dim;
-    let n = cli.n_samples.min(available);
-    flat.truncate(n * cli.dim);
-
-    (flat, n, cli.dim)
-}
-
-/// Pick a strided probe set and its exhaustive ground truth.
-///
-/// Probes strided rows of the indexed data rather than a held-out set, so the
-/// measurement describes the graph itself rather than the graph plus a
-/// generalisation gap.
-///
-/// ### Params
-///
-/// * `flat` - Row-major data
-/// * `n` - Number of rows
-/// * `dim` - Row width
-/// * `cli` - Parsed command line
-///
-/// ### Returns
-///
-/// `(probe_rows_flat, n_probes, true_neighbours)`.
-fn probe_set(flat: &[f32], n: usize, dim: usize, cli: &Cli) -> (Vec<f32>, usize, Vec<Vec<usize>>) {
-    let stride = (n / cli.n_probes).max(1);
-    let probes: Vec<usize> = (0..n).step_by(stride).take(cli.n_probes).collect();
-
-    let mut queries = Vec::with_capacity(probes.len() * dim);
-    for &i in &probes {
-        queries.extend_from_slice(&flat[i * dim..(i + 1) * dim]);
-    }
-
-    let start = Instant::now();
-    let exhaustive = build_exhaustive_index((flat, n, dim), &cli.distance, Verbosity::Quiet);
-    let (truth, _) = query_exhaustive_index(
-        (&queries[..], probes.len(), dim),
-        &exhaustive,
-        cli.k,
-        false,
-        Verbosity::Quiet,
-    )
-    .expect("exhaustive query failed");
-    println!(
-        "Ground truth for {} probes: {:.2?}",
-        probes.len(),
-        start.elapsed()
-    );
-
-    (queries, probes.len(), truth)
-}
-
 fn main() {
-    let cli = Cli::parse();
+    let cli = Args::parse();
 
-    let (flat, n, dim) = load_data(&cli);
+    let (flat, n, dim) = load_flat(&cli.base, cli.data_file.as_deref());
 
     println!("-----------------------------");
     println!(
@@ -220,7 +100,7 @@ fn main() {
         cli.mode,
         n.separate_with_underscores(),
         dim,
-        cli.distance,
+        cli.base.distance,
         rayon::current_num_threads()
     );
     println!("M = {}, ef_construction = {}", cli.m, cli.ef_construction);
@@ -233,8 +113,8 @@ fn main() {
             (&flat[..], n, dim),
             cli.m,
             cli.ef_construction,
-            &cli.distance,
-            cli.seed as usize,
+            &cli.base.distance,
+            cli.base.seed as usize,
             Verbosity::Quiet,
         )
         .unwrap();
@@ -251,13 +131,10 @@ fn main() {
         return;
     }
 
-    let (queries, n_probes, truth) = probe_set(&flat, n, dim, &cli);
+    let (queries, n_probes, truth) = probe_set((&flat, n, dim), &cli.base, cli.n_probes);
 
     let sweep: Vec<usize> = if cli.mode == "frontier" {
         cli.ef_search_sweep
-            .split(',')
-            .map(|s| s.trim().parse().expect("bad --ef-search-sweep value"))
-            .collect()
     } else {
         vec![cli.ef_search]
     };
@@ -274,7 +151,7 @@ fn main() {
         let _ = query_hnsw_index(
             (&queries[..], n_probes, dim),
             &index,
-            cli.k,
+            cli.base.k,
             ef,
             false,
             Verbosity::Quiet,
@@ -288,7 +165,7 @@ fn main() {
             let (indices, _) = query_hnsw_index(
                 (&queries[..], n_probes, dim),
                 &index,
-                cli.k,
+                cli.base.k,
                 ef,
                 false,
                 Verbosity::Quiet,
@@ -299,7 +176,7 @@ fn main() {
             got = indices;
         }
 
-        let recall = calculate_recall(&truth, &got, cli.k);
+        let recall = calculate_recall(&truth, &got, cli.base.k);
         println!(
             "{:>10}  {:>10.4}  {:>12.2}  {:>12.2}",
             ef,

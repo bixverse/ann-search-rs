@@ -29,10 +29,6 @@ use ann_search_rs::prelude::SoarRule;
 use ann_search_rs::*;
 use clap::Parser;
 use commons::*;
-use faer::Mat;
-use std::collections::HashSet;
-use std::time::Instant;
-use thousands::*;
 
 /// Subvector width for the base quantiser. `m = dim / SUBVEC_DIM`, and the
 /// equal-memory comparison uses `2 * m`, which stays a divisor of `dim` for any
@@ -65,37 +61,17 @@ const RULES: [SoarRule; 4] = [
     SoarRule::Orthogonal { lambda: 1.0 },
 ];
 
-/// Short tag for a rule, for the results table
-fn rule_tag(rule: &SoarRule) -> String {
-    match rule {
-        SoarRule::Nearest => "near".to_string(),
-        SoarRule::Shifted { mu } => format!("shift{}", mu),
-        SoarRule::Orthogonal { lambda } => format!("orth{}", lambda),
-    }
-}
-
 /// Candidate `nprobe` values for a given `nlist`
 ///
 /// `nprobe = 1` is the fairest head-to-head: a spilled index at np1 scans about
 /// the same candidate count as a plain one at np2, off half as many lookup
 /// tables.
-fn nprobe_values(nlist: usize) -> Vec<usize> {
-    let candidates = [
-        1,
-        2,
-        4,
-        8,
-        (nlist as f32).sqrt() as usize,
-        (0.05 * nlist as f32) as usize,
-    ];
-    let mut out: Vec<usize> = candidates
-        .into_iter()
-        .filter(|&p| p > 0 && p <= nlist)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    out.sort();
-    out
+fn soar_nprobes(nlist: usize) -> Vec<usize> {
+    let nl = nlist as f32;
+    valid_nprobes(
+        vec![1, 2, 4, 8, nl.sqrt() as usize, (0.05 * nl) as usize],
+        nlist,
+    )
 }
 
 fn main() {
@@ -111,301 +87,125 @@ fn main() {
         return;
     }
     let m = cli.dim / SUBVEC_DIM;
-    let m2 = m * 2;
-
-    println!("-----------------------------");
-    println!(
-        "Generating synthetic data: {} samples, {} dimensions, {} clusters, {} dist.",
-        cli.n_samples.separate_with_underscores(),
-        cli.dim,
-        cli.n_clusters,
-        cli.distance
+    let seed = cli.seed as usize;
+    let nlist_for = |mult: f32| ((cli.n_samples as f32 * mult).sqrt() as usize).max(1);
+    let mut grid = Gridsearch::with_options(
+        &cli,
+        GridOptions {
+            self_truth: false,
+            ..Default::default()
+        },
     );
+
     println!(
-        "PQ subspaces: m={} (SOAR-OPQ and IVF-OPQ), m={} (IVF-OPQ at equal memory)",
-        m, m2
+        "Sweep A: IVF-OPQ(m), IVF-OPQ(2m), SOAR-OPQ(m) across nlist, m={}",
+        m
     );
-    println!("-----------------------------");
-
-    let (data, _): (Mat<f32>, _) = generate_data(&cli);
-    let query_data = subsample_with_noise(&data, DEFAULT_N_QUERY, cli.seed + 1);
-
-    println!("Building exhaustive index for ground truth...");
-    let start = Instant::now();
-    let exhaustive_idx = build_exhaustive_index(data.as_ref(), &cli.distance, Verbosity::Quiet);
-    let exhaustive_build_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let exhaustive_size_mb = exhaustive_idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0);
-
-    println!("Querying exhaustive index...");
-    let start = Instant::now();
-    let (true_neighbors, true_distances) = query_exhaustive_index(
-        query_data.as_ref(),
-        &exhaustive_idx,
-        cli.k,
-        true,
-        Verbosity::Quiet,
-    )
-    .unwrap();
-    let exhaustive_query_ms = start.elapsed().as_secs_f64() * 1000.0;
-
-    let baseline_row = || BenchmarkResultSize {
-        method: "Exhaustive (query)".to_string(),
-        build_time_ms: exhaustive_build_ms,
-        query_time_ms: exhaustive_query_ms,
-        total_time_ms: exhaustive_build_ms + exhaustive_query_ms,
-        recall_at_k: 1.0,
-        mean_dist_rat: 1.0,
-        median_dist_rat: 1.0,
-        index_size_mb: exhaustive_size_mb,
-    };
-
-    /////////////////////////////////////////////////
-    // Sweep A: SOAR-OPQ vs IVF-OPQ at m and at 2m //
-    /////////////////////////////////////////////////
-
-    let mut results_a = vec![baseline_row()];
-
-    println!("-----------------------------");
-    println!("Sweep A: IVF-OPQ(m), IVF-OPQ(2m), SOAR-OPQ(m) across nlist");
-    println!("-----------------------------");
-
-    let nlist_values: Vec<usize> = NLIST_MULTIPLIERS
-        .iter()
-        .map(|mult| ((cli.n_samples as f32 * mult).sqrt() as usize).max(1))
-        .collect();
-
-    for &nlist in &nlist_values {
-        println!("Building IVF-OPQ (nlist={}, m={})...", nlist, m);
-        let start = Instant::now();
-        let pq_idx = build_ivf_opq_index(
-            data.as_ref(),
-            Some(nlist),
-            m,
-            None,
-            None,
-            None,
-            &cli.distance,
-            cli.seed as usize,
-            Verbosity::Quiet,
-        )
-        .unwrap();
-        let pq_build_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let pq_size_mb = pq_idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0);
-
-        println!("Building IVF-OPQ (nlist={}, m={})...", nlist, m2);
-        let start = Instant::now();
-        let pq2_idx = build_ivf_opq_index(
-            data.as_ref(),
-            Some(nlist),
-            m2,
-            None,
-            None,
-            None,
-            &cli.distance,
-            cli.seed as usize,
-            Verbosity::Quiet,
-        )
-        .unwrap();
-        let pq2_build_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let pq2_size_mb = pq2_idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0);
-
-        println!("Building SOAR-OPQ (nlist={}, m={})...", nlist, m);
-        let start = Instant::now();
-        let soar_idx = build_soar_opq_index(
-            data.as_ref(),
-            Some(nlist),
-            m,
-            None,
-            None,
-            None,
-            None,
-            &cli.distance,
-            cli.seed as usize,
-            Verbosity::Quiet,
-        )
-        .unwrap();
-        let soar_build_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let soar_size_mb = soar_idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0);
+    for nlist in NLIST_MULTIPLIERS.map(nlist_for) {
+        println!("Building IVF-OPQ and SOAR-OPQ indices (nlist={})...", nlist);
+        let ivf = [m, m * 2].map(|m| {
+            let (idx, build_ms) = timed(|| {
+                build_ivf_opq_index(
+                    grid.data.as_ref(),
+                    Some(nlist),
+                    m,
+                    None,
+                    None,
+                    None,
+                    &cli.distance,
+                    seed,
+                    Verbosity::Quiet,
+                )
+                .unwrap()
+            });
+            let size_mb = to_mb(idx.memory_usage_bytes());
+            (m, idx, build_ms, size_mb)
+        });
+        let (soar_idx, soar_build) = timed(|| {
+            build_soar_opq_index(
+                grid.data.as_ref(),
+                Some(nlist),
+                m,
+                None,
+                None,
+                None,
+                None,
+                &cli.distance,
+                seed,
+                Verbosity::Quiet,
+            )
+            .unwrap()
+        });
+        let soar_size = to_mb(soar_idx.memory_usage_bytes());
         let soar_tag = rule_tag(&soar_idx.rule());
 
-        for nprobe in nprobe_values(nlist) {
-            println!("  Querying nlist={}, nprobe={}...", nlist, nprobe);
-
-            let start = Instant::now();
-            let (nb, _) = query_ivf_opq_index(
-                query_data.as_ref(),
-                &pq_idx,
-                cli.k,
-                Some(nprobe),
-                false,
-                Verbosity::Quiet,
-            )
-            .unwrap();
-            let q_ms = start.elapsed().as_secs_f64() * 1000.0;
-            results_a.push(BenchmarkResultSize {
-                method: format!("IVFOPQ-m{}-nl{}-np{}", m, nlist, nprobe),
-                build_time_ms: pq_build_ms,
-                query_time_ms: q_ms,
-                total_time_ms: pq_build_ms + q_ms,
-                recall_at_k: calculate_recall(&true_neighbors, &nb, cli.k),
-                mean_dist_rat: calculate_mean_distance_ratio(
-                    true_distances.as_ref().unwrap(),
-                    &exact_distances(&data, &query_data, &nb, &cli.distance),
-                    cli.k,
-                ),
-                median_dist_rat: calculate_median_distance_ratio(
-                    true_distances.as_ref().unwrap(),
-                    &exact_distances(&data, &query_data, &nb, &cli.distance),
-                    cli.k,
-                ),
-                index_size_mb: pq_size_mb,
-            });
-
-            let start = Instant::now();
-            let (nb, _) = query_ivf_opq_index(
-                query_data.as_ref(),
-                &pq2_idx,
-                cli.k,
-                Some(nprobe),
-                false,
-                Verbosity::Quiet,
-            )
-            .unwrap();
-            let q_ms = start.elapsed().as_secs_f64() * 1000.0;
-            results_a.push(BenchmarkResultSize {
-                method: format!("IVFOPQ-m{}-nl{}-np{}", m2, nlist, nprobe),
-                build_time_ms: pq2_build_ms,
-                query_time_ms: q_ms,
-                total_time_ms: pq2_build_ms + q_ms,
-                recall_at_k: calculate_recall(&true_neighbors, &nb, cli.k),
-                mean_dist_rat: calculate_mean_distance_ratio(
-                    true_distances.as_ref().unwrap(),
-                    &exact_distances(&data, &query_data, &nb, &cli.distance),
-                    cli.k,
-                ),
-                median_dist_rat: calculate_median_distance_ratio(
-                    true_distances.as_ref().unwrap(),
-                    &exact_distances(&data, &query_data, &nb, &cli.distance),
-                    cli.k,
-                ),
-                index_size_mb: pq2_size_mb,
-            });
-
-            let start = Instant::now();
-            let (nb, _) = query_soar_opq_index(
-                query_data.as_ref(),
-                &soar_idx,
-                cli.k,
-                Some(nprobe),
-                false,
-                Verbosity::Quiet,
-            )
-            .unwrap();
-            let q_ms = start.elapsed().as_secs_f64() * 1000.0;
-            results_a.push(BenchmarkResultSize {
-                method: format!("SOAROPQ-{}-m{}-nl{}-np{}", soar_tag, m, nlist, nprobe),
-                build_time_ms: soar_build_ms,
-                query_time_ms: q_ms,
-                total_time_ms: soar_build_ms + q_ms,
-                recall_at_k: calculate_recall(&true_neighbors, &nb, cli.k),
-                mean_dist_rat: calculate_mean_distance_ratio(
-                    true_distances.as_ref().unwrap(),
-                    &exact_distances(&data, &query_data, &nb, &cli.distance),
-                    cli.k,
-                ),
-                median_dist_rat: calculate_median_distance_ratio(
-                    true_distances.as_ref().unwrap(),
-                    &exact_distances(&data, &query_data, &nb, &cli.distance),
-                    cli.k,
-                ),
-                index_size_mb: soar_size_mb,
-            });
+        for nprobe in soar_nprobes(nlist) {
+            for (m, idx, build_ms, size_mb) in &ivf {
+                grid.query(
+                    format!("IVFOPQ-m{}-nl{}-np{}", m, nlist, nprobe),
+                    *build_ms,
+                    *size_mb,
+                    |q| {
+                        query_ivf_opq_index(q, idx, cli.k, Some(nprobe), false, Verbosity::Quiet)
+                            .unwrap()
+                    },
+                );
+            }
+            grid.query(
+                format!("SOAROPQ-{}-m{}-nl{}-np{}", soar_tag, m, nlist, nprobe),
+                soar_build,
+                soar_size,
+                |q| {
+                    query_soar_opq_index(q, &soar_idx, cli.k, Some(nprobe), false, Verbosity::Quiet)
+                        .unwrap()
+                },
+            );
         }
     }
+    grid.print(&format!(
+        "Sweep A: SOAR-OPQ vs IVF-OPQ, {}k samples, {}D",
+        cli.n_samples / 1000,
+        cli.dim
+    ));
 
-    print_results_size(
-        &format!(
-            "Sweep A: SOAR-OPQ vs IVF-OPQ, {}k samples, {}D",
-            cli.n_samples / 1000,
-            cli.dim
-        ),
-        &results_a,
-    );
-
-    /////////////////////////////////////////////
-    // Sweep B: rule comparison at fixed nlist //
-    /////////////////////////////////////////////
-
-    let nlist = ((cli.n_samples as f32 * RULE_SWEEP_MULTIPLIER).sqrt() as usize).max(1);
-
-    println!("-----------------------------");
+    let nlist = nlist_for(RULE_SWEEP_MULTIPLIER);
     println!("Sweep B: rule comparison at nlist={}", nlist);
-    println!("-----------------------------");
-
-    let mut results_b = vec![baseline_row()];
-
     for rule in RULES {
         let tag = rule_tag(&rule);
         println!("Building SOAR-OPQ (rule={}, nlist={})...", tag, nlist);
-        let start = Instant::now();
-        let idx = build_soar_opq_index(
-            data.as_ref(),
-            Some(nlist),
-            m,
-            Some(rule),
-            None,
-            None,
-            None,
-            &cli.distance,
-            cli.seed as usize,
-            Verbosity::Quiet,
-        )
-        .unwrap();
-        let build_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let size_mb = idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0);
-
-        for nprobe in nprobe_values(nlist) {
-            println!("  Querying rule={}, nprobe={}...", tag, nprobe);
-            let start = Instant::now();
-            let (nb, _) = query_soar_opq_index(
-                query_data.as_ref(),
-                &idx,
-                cli.k,
-                Some(nprobe),
-                false,
+        let (idx, build_ms) = timed(|| {
+            build_soar_opq_index(
+                grid.data.as_ref(),
+                Some(nlist),
+                m,
+                Some(rule),
+                None,
+                None,
+                None,
+                &cli.distance,
+                seed,
                 Verbosity::Quiet,
             )
-            .unwrap();
-            let q_ms = start.elapsed().as_secs_f64() * 1000.0;
+            .unwrap()
+        });
+        let size_mb = to_mb(idx.memory_usage_bytes());
 
-            results_b.push(BenchmarkResultSize {
-                method: format!("SOAROPQ-{}-np{}", tag, nprobe),
-                build_time_ms: build_ms,
-                query_time_ms: q_ms,
-                total_time_ms: build_ms + q_ms,
-                recall_at_k: calculate_recall(&true_neighbors, &nb, cli.k),
-                mean_dist_rat: calculate_mean_distance_ratio(
-                    true_distances.as_ref().unwrap(),
-                    &exact_distances(&data, &query_data, &nb, &cli.distance),
-                    cli.k,
-                ),
-                median_dist_rat: calculate_median_distance_ratio(
-                    true_distances.as_ref().unwrap(),
-                    &exact_distances(&data, &query_data, &nb, &cli.distance),
-                    cli.k,
-                ),
-                index_size_mb: size_mb,
-            });
+        for nprobe in soar_nprobes(nlist) {
+            grid.query(
+                format!("SOAROPQ-{}-np{}", tag, nprobe),
+                build_ms,
+                size_mb,
+                |q| {
+                    query_soar_opq_index(q, &idx, cli.k, Some(nprobe), false, Verbosity::Quiet)
+                        .unwrap()
+                },
+            );
         }
     }
-
-    print_results_size(
-        &format!(
-            "Sweep B: rules at nlist={}, {}k samples, {}D",
-            nlist,
-            cli.n_samples / 1000,
-            cli.dim
-        ),
-        &results_b,
-    );
+    grid.print(&format!(
+        "Sweep B: rules at nlist={}, {}k samples, {}D",
+        nlist,
+        cli.n_samples / 1000,
+        cli.dim
+    ));
 }

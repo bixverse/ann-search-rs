@@ -110,7 +110,7 @@ fn time_backend(
         tq,
         cq,
         ev.n_query as f64 / tq,
-        recall(&found_q, ev.truth_q, ev.k)
+        calculate_recall(ev.truth_q, &found_q, ev.k)
     );
     println!(
         "{:<8} self  {:>8.3} s (cold {:>7.3})  {:>10.0} QPS  recall {:.4}",
@@ -118,7 +118,7 @@ fn time_backend(
         ts,
         cs,
         ev.n as f64 / ts,
-        recall(&found_s, ev.truth_s, ev.k)
+        calculate_recall(ev.truth_s, &found_s, ev.k)
     );
 }
 
@@ -134,26 +134,6 @@ fn time_backend(
 fn median(mut t: Vec<f64>) -> f64 {
     t.sort_by(f64::total_cmp);
     t[t.len() / 2]
-}
-
-/// Mean overlap of two neighbour lists per row, divided by `k`.
-///
-/// ### Params
-///
-/// * `found` - Approximate neighbours
-/// * `truth` - Exact neighbours
-/// * `k` - Neighbours per row
-///
-/// ### Returns
-///
-/// Recall@k
-fn recall(found: &[Vec<usize>], truth: &[Vec<usize>], k: usize) -> f64 {
-    let hits: usize = found
-        .iter()
-        .zip(truth)
-        .map(|(f, t)| f.iter().filter(|i| t.contains(i)).count())
-        .sum();
-    hits as f64 / (truth.len() * k) as f64
 }
 
 fn main() {
@@ -376,7 +356,7 @@ fn main() {
             "nndescent self {:>6.3} s  {:>10.0} QPS  recall {:.4}",
             tn,
             n as f64 / tn,
-            recall(&found_n, &truth_s, k)
+            calculate_recall(&truth_s, &found_n, k)
         );
     }
 }

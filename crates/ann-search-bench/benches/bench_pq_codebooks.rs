@@ -33,11 +33,11 @@ struct Args {
     #[command(flatten)]
     data: Cli,
     /// Comma-separated subspace counts
-    #[arg(long, default_value = "64")]
-    ms: String,
+    #[arg(long, value_delimiter = ',', default_value = "64")]
+    ms: Vec<usize>,
     /// Comma-separated e-means epoch budgets
-    #[arg(long, default_value = "1,2,3,5")]
-    epochs: String,
+    #[arg(long, value_delimiter = ',', default_value = "1,2,3,5")]
+    epochs: Vec<f64>,
     /// Iterations for the mini-batch trainer and Lloyd's
     #[arg(long, default_value_t = 30)]
     iters: usize,
@@ -276,7 +276,7 @@ fn main() {
     let (db, queries) = flat.split_at(n * dim);
 
     if args.stage_split {
-        for m in parse_list::<usize>(&args.ms) {
+        for &m in &args.ms {
             println!("--- IVF-PQ m = {m} ---");
             build_ivf_pq_index(
                 (db, n, dim),
@@ -319,11 +319,7 @@ fn main() {
     let mut methods = vec![Method::MiniBatch];
     if !args.mini_batch_only {
         methods.push(Method::Lloyd);
-        methods.extend(
-            parse_list::<f64>(&args.epochs)
-                .into_iter()
-                .map(Method::EMeans),
-        );
+        methods.extend(args.epochs.iter().copied().map(Method::EMeans));
     }
 
     println!(
@@ -334,7 +330,7 @@ fn main() {
         "{:>5} {:>4} {:<16} {:>10} {:>12} {:>9} {:>18}",
         "m", "sd", "method", "train s", "mse", "recall", "checksum"
     );
-    for m in parse_list::<usize>(&args.ms) {
+    for &m in &args.ms {
         for &method in &methods {
             let mut times = Vec::with_capacity(args.reps);
             let mut books = Vec::new();
@@ -362,20 +358,4 @@ fn main() {
             );
         }
     }
-}
-
-/// Parse a comma-separated list.
-///
-/// ### Params
-///
-/// * `s` - The list
-///
-/// ### Returns
-///
-/// The parsed values
-fn parse_list<V: std::str::FromStr>(s: &str) -> Vec<V>
-where
-    V::Err: std::fmt::Debug,
-{
-    s.split(',').map(|x| x.trim().parse().unwrap()).collect()
 }

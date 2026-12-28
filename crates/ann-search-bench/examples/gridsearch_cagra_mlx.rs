@@ -4,418 +4,142 @@ use ann_search_rs::prelude::*;
 use ann_search_rs::*;
 use clap::Parser;
 use commons::*;
-use faer::Mat;
-use std::time::Instant;
-use thousands::*;
+
+/// Beam search settings for one width, `None` for the library defaults.
+fn search_params(beam_width: Option<usize>) -> Option<CagraMlxSearchParams> {
+    beam_width.map(|bw| CagraMlxSearchParams::new(Some(bw), Some(bw * 3), None, None, None))
+}
 
 fn main() {
     let cli = Cli::parse();
-
-    println!("-----------------------------");
-    println!(
-        "Generating synthetic data: {} samples, {} dimensions, {} clusters, {} dist.",
-        cli.n_samples.separate_with_underscores(),
-        cli.dim,
-        cli.n_clusters,
-        cli.distance
+    let seed = cli.seed as usize;
+    let mut grid = Gridsearch::with_options(
+        &cli,
+        GridOptions {
+            n_query: cli.n_samples / 10,
+            label_prefix: "CPU-",
+            ..Default::default()
+        },
     );
-    println!("-----------------------------");
 
-    let (data, _): (Mat<f32>, _) = generate_data(&cli);
-    let query_data = subsample_with_noise(&data, cli.n_samples / 10, cli.seed + 1);
-    let mut results = Vec::new();
-
-    // Ground truth: CPU exhaustive
-    println!("Building CPU exhaustive index...");
-    let start = Instant::now();
-    let cpu_exhaustive_idx = build_exhaustive_index(data.as_ref(), &cli.distance, Verbosity::Quiet);
-    let cpu_ex_build = start.elapsed().as_secs_f64() * 1000.0;
-    let cpu_ex_size = cpu_exhaustive_idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0);
-
-    println!("Querying CPU exhaustive (ground truth)...");
-    let start = Instant::now();
-    let (true_neighbors, true_distances) = query_exhaustive_index(
-        query_data.as_ref(),
-        &cpu_exhaustive_idx,
-        cli.k,
-        true,
-        Verbosity::Quiet,
-    )
-    .unwrap();
-    let cpu_ex_query = start.elapsed().as_secs_f64() * 1000.0;
-
-    results.push(BenchmarkResultSize {
-        method: "CPU-Exhaustive (query)".to_string(),
-        build_time_ms: cpu_ex_build,
-        query_time_ms: cpu_ex_query,
-        total_time_ms: cpu_ex_build + cpu_ex_query,
-        recall_at_k: 1.0,
-        mean_dist_rat: 1.0,
-        median_dist_rat: 1.0,
-        index_size_mb: cpu_ex_size,
-    });
-
-    println!("Self-querying CPU exhaustive (ground truth)...");
-    let start = Instant::now();
-    let (true_neighbors_self, true_distances_self) =
-        query_exhaustive_self(&cpu_exhaustive_idx, cli.k, true, Verbosity::Quiet).unwrap();
-    let cpu_ex_self = start.elapsed().as_secs_f64() * 1000.0;
-
-    results.push(BenchmarkResultSize {
-        method: "CPU-Exhaustive (self)".to_string(),
-        build_time_ms: cpu_ex_build,
-        query_time_ms: cpu_ex_self,
-        total_time_ms: cpu_ex_build + cpu_ex_self,
-        recall_at_k: 1.0,
-        mean_dist_rat: 1.0,
-        median_dist_rat: 1.0,
-        index_size_mb: cpu_ex_size,
-    });
-
-    println!("-----------------------------");
-
-    // MLX exhaustive
     println!("Building MLX exhaustive index...");
-    let start = Instant::now();
-    let mlx_exhaustive_idx =
-        build_exhaustive_index_mlx(data.as_ref(), &cli.distance, Verbosity::Quiet).unwrap();
-    let mlx_ex_build = start.elapsed().as_secs_f64() * 1000.0;
-    let mlx_ex_size = mlx_exhaustive_idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0);
-
-    println!("Querying MLX exhaustive...");
-    let start = Instant::now();
-    let (mlx_ex_neighbors, mlx_ex_distances) = query_exhaustive_index_mlx(
-        query_data.as_ref(),
-        &mlx_exhaustive_idx,
-        cli.k,
-        true,
-        Verbosity::Quiet,
-    )
-    .unwrap();
-    let mlx_ex_query = start.elapsed().as_secs_f64() * 1000.0;
-
-    let recall = calculate_recall(&true_neighbors, &mlx_ex_neighbors, cli.k);
-    let dist_err = calculate_mean_distance_ratio(
-        true_distances.as_ref().unwrap(),
-        mlx_ex_distances.as_ref().unwrap(),
-        cli.k,
-    );
-    let dist_err_median = calculate_median_distance_ratio(
-        true_distances.as_ref().unwrap(),
-        mlx_ex_distances.as_ref().unwrap(),
-        cli.k,
-    );
-
-    results.push(BenchmarkResultSize {
-        method: "MLX-Exhaustive (query)".to_string(),
-        build_time_ms: mlx_ex_build,
-        query_time_ms: mlx_ex_query,
-        total_time_ms: mlx_ex_build + mlx_ex_query,
-        recall_at_k: recall,
-        mean_dist_rat: dist_err,
-        median_dist_rat: dist_err_median,
-        index_size_mb: mlx_ex_size,
+    let (ex_idx, build_ms) = timed(|| {
+        build_exhaustive_index_mlx(grid.data.as_ref(), &cli.distance, Verbosity::Quiet).unwrap()
+    });
+    let size_mb = to_mb(ex_idx.memory_usage_bytes());
+    grid.query("MLX-Exhaustive (query)", build_ms, size_mb, |q| {
+        query_exhaustive_index_mlx(q, &ex_idx, cli.k, true, Verbosity::Quiet).unwrap()
+    });
+    grid.self_query("MLX-Exhaustive (self)", build_ms, size_mb, || {
+        query_exhaustive_index_mlx_self(&ex_idx, cli.k, true, Verbosity::Quiet).unwrap()
     });
 
-    println!("Self-querying MLX exhaustive...");
-    let start = Instant::now();
-    let (mlx_ex_self_neighbors, mlx_ex_self_distances) =
-        query_exhaustive_index_mlx_self(&mlx_exhaustive_idx, cli.k, true, Verbosity::Quiet)
-            .unwrap();
-    let mlx_ex_self = start.elapsed().as_secs_f64() * 1000.0;
+    // The first entry is the library default
+    let beam_widths = [None, Some(16), Some(30), Some(48), Some(64)];
+    let label = |bw: Option<usize>| bw.map_or("auto".to_string(), |b| format!("bw{}", b));
 
-    let recall_self = calculate_recall(&true_neighbors_self, &mlx_ex_self_neighbors, cli.k);
-    let dist_err_self = calculate_mean_distance_ratio(
-        true_distances_self.as_ref().unwrap(),
-        mlx_ex_self_distances.as_ref().unwrap(),
-        cli.k,
-    );
-    let dist_err_self_median = calculate_median_distance_ratio(
-        true_distances_self.as_ref().unwrap(),
-        mlx_ex_self_distances.as_ref().unwrap(),
-        cli.k,
-    );
-
-    results.push(BenchmarkResultSize {
-        method: "MLX-Exhaustive (self)".to_string(),
-        build_time_ms: mlx_ex_build,
-        query_time_ms: mlx_ex_self,
-        total_time_ms: mlx_ex_build + mlx_ex_self,
-        recall_at_k: recall_self,
-        mean_dist_rat: dist_err_self,
-        median_dist_rat: dist_err_self_median,
-        index_size_mb: mlx_ex_size,
-    });
-
-    println!("-----------------------------");
-
-    // CAGRA beam search at different beam widths
     println!("Building MLX NNDescent/CAGRA index...");
-    let start = Instant::now();
-    let mlx_nndescent_idx = build_nndescent_index_mlx(
-        data.as_ref(),
-        &cli.distance,
-        Some(cli.k),
-        None,
-        Some(20),
-        None,
-        Some(0.0005),
-        None,
-        Some(1),
-        cli.seed as usize,
-        Verbosity::Quiet,
-    )
-    .unwrap();
-    let cagra_build = start.elapsed().as_secs_f64() * 1000.0;
-    let cagra_size = mlx_nndescent_idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0);
-
-    // Auto params (library defaults)
-    println!("Querying CAGRA (auto params)...");
-    let start = Instant::now();
-    let (cagra_neighbors, cagra_distances) = query_nndescent_index_mlx(
-        query_data.as_ref(),
-        &mlx_nndescent_idx,
-        cli.k,
-        None,
-        true,
-        Verbosity::Quiet,
-    )
-    .unwrap();
-    let cagra_query = start.elapsed().as_secs_f64() * 1000.0;
-
-    let recall = calculate_recall(&true_neighbors, &cagra_neighbors, cli.k);
-    let dist_err = calculate_mean_distance_ratio(
-        true_distances.as_ref().unwrap(),
-        cagra_distances.as_ref().unwrap(),
-        cli.k,
-    );
-    let dist_err_median = calculate_median_distance_ratio(
-        true_distances.as_ref().unwrap(),
-        cagra_distances.as_ref().unwrap(),
-        cli.k,
-    );
-
-    results.push(BenchmarkResultSize {
-        method: "CAGRA-auto (query)".to_string(),
-        build_time_ms: cagra_build,
-        query_time_ms: cagra_query,
-        total_time_ms: cagra_build + cagra_query,
-        recall_at_k: recall,
-        mean_dist_rat: dist_err,
-        median_dist_rat: dist_err_median,
-        index_size_mb: cagra_size,
-    });
-
-    println!("Self-querying CAGRA (auto params)...");
-    let start = Instant::now();
-    let (cagra_self_neighbors, cagra_self_distances) =
-        query_nndescent_index_mlx_self(&mlx_nndescent_idx, cli.k, None, true, Verbosity::Quiet)
-            .unwrap();
-    let cagra_self = start.elapsed().as_secs_f64() * 1000.0;
-
-    let recall_self = calculate_recall(&true_neighbors_self, &cagra_self_neighbors, cli.k);
-    let dist_err_self = calculate_mean_distance_ratio(
-        true_distances_self.as_ref().unwrap(),
-        cagra_self_distances.as_ref().unwrap(),
-        cli.k,
-    );
-    let dist_err_self_median = calculate_median_distance_ratio(
-        true_distances_self.as_ref().unwrap(),
-        cagra_self_distances.as_ref().unwrap(),
-        cli.k,
-    );
-
-    results.push(BenchmarkResultSize {
-        method: "CAGRA-auto (self)".to_string(),
-        build_time_ms: cagra_build,
-        query_time_ms: cagra_self,
-        total_time_ms: cagra_build + cagra_self,
-        recall_at_k: recall_self,
-        mean_dist_rat: dist_err_self,
-        median_dist_rat: dist_err_self_median,
-        index_size_mb: cagra_size,
-    });
-
-    let beam_widths = [16, 30, 48, 64];
-
-    for &bw in &beam_widths {
-        let max_iters = bw * 3;
-        let params = CagraMlxSearchParams::new(Some(bw), Some(max_iters), None, None, None);
-
-        // External query
-        println!(
-            "Querying CAGRA (beam_width={}, max_iters={})...",
-            bw, max_iters
-        );
-        let start = Instant::now();
-        let (cagra_neighbors, cagra_distances) = query_nndescent_index_mlx(
-            query_data.as_ref(),
-            &mlx_nndescent_idx,
-            cli.k,
-            Some(params),
-            true,
+    let (nnd_idx, build_ms) = timed(|| {
+        build_nndescent_index_mlx(
+            grid.data.as_ref(),
+            &cli.distance,
+            Some(cli.k),
+            None,
+            Some(20),
+            None,
+            Some(0.0005),
+            None,
+            Some(1),
+            seed,
             Verbosity::Quiet,
         )
-        .unwrap();
-        let cagra_query = start.elapsed().as_secs_f64() * 1000.0;
-
-        let recall = calculate_recall(&true_neighbors, &cagra_neighbors, cli.k);
-        let dist_err = calculate_mean_distance_ratio(
-            true_distances.as_ref().unwrap(),
-            cagra_distances.as_ref().unwrap(),
-            cli.k,
+        .unwrap()
+    });
+    let size_mb = to_mb(nnd_idx.memory_usage_bytes());
+    for bw in beam_widths {
+        grid.query(
+            format!("CAGRA-{} (query)", label(bw)),
+            build_ms,
+            size_mb,
+            |q| {
+                query_nndescent_index_mlx(
+                    q,
+                    &nnd_idx,
+                    cli.k,
+                    search_params(bw),
+                    true,
+                    Verbosity::Quiet,
+                )
+                .unwrap()
+            },
         );
-        let dist_err_median = calculate_median_distance_ratio(
-            true_distances.as_ref().unwrap(),
-            cagra_distances.as_ref().unwrap(),
-            cli.k,
+        grid.self_query(
+            format!("CAGRA-{} (self)", label(bw)),
+            build_ms,
+            size_mb,
+            || {
+                query_nndescent_index_mlx_self(
+                    &nnd_idx,
+                    cli.k,
+                    search_params(bw),
+                    true,
+                    Verbosity::Quiet,
+                )
+                .unwrap()
+            },
         );
-
-        results.push(BenchmarkResultSize {
-            method: format!("CAGRA-bw{} (query)", bw),
-            build_time_ms: cagra_build,
-            query_time_ms: cagra_query,
-            total_time_ms: cagra_build + cagra_query,
-            recall_at_k: recall,
-            mean_dist_rat: dist_err,
-            median_dist_rat: dist_err_median,
-            index_size_mb: cagra_size,
-        });
-
-        // Self query
-        let params = CagraMlxSearchParams::new(Some(bw), Some(max_iters), None, None, None);
-
-        println!("Self-querying CAGRA (beam_width={})...", bw);
-        let start = Instant::now();
-        let (cagra_self_neighbors, cagra_self_distances) = query_nndescent_index_mlx_self(
-            &mlx_nndescent_idx,
-            cli.k,
-            Some(params),
-            true,
-            Verbosity::Quiet,
-        )
-        .unwrap();
-        let cagra_self = start.elapsed().as_secs_f64() * 1000.0;
-
-        let recall_self = calculate_recall(&true_neighbors_self, &cagra_self_neighbors, cli.k);
-        let dist_err_self = calculate_mean_distance_ratio(
-            true_distances_self.as_ref().unwrap(),
-            cagra_self_distances.as_ref().unwrap(),
-            cli.k,
-        );
-        let dist_err_self_median = calculate_median_distance_ratio(
-            true_distances_self.as_ref().unwrap(),
-            cagra_self_distances.as_ref().unwrap(),
-            cli.k,
-        );
-
-        results.push(BenchmarkResultSize {
-            method: format!("CAGRA-bw{} (self)", bw),
-            build_time_ms: cagra_build,
-            query_time_ms: cagra_self,
-            total_time_ms: cagra_build + cagra_self,
-            recall_at_k: recall_self,
-            mean_dist_rat: dist_err_self,
-            median_dist_rat: dist_err_self_median,
-            index_size_mb: cagra_size,
-        });
     }
-
-    println!("-----------------------------");
 
     // PiPNN graph (built on the CPU), same beam search on the device
     println!("Building MLX PiPNN index...");
-    let start = Instant::now();
-    let pipnn_idx = build_pipnn_index_mlx(
-        data.as_ref(),
-        None,
-        &cli.distance,
-        cli.seed as usize,
-        Verbosity::Quiet,
-    )
-    .unwrap();
-    let pipnn_build = start.elapsed().as_secs_f64() * 1000.0;
-    let pipnn_size = pipnn_idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0);
-
-    for bw in [None, Some(16), Some(30), Some(48), Some(64)] {
-        let label = bw.map_or("auto".to_string(), |b| format!("bw{}", b));
-        let params =
-            || bw.map(|b| CagraMlxSearchParams::new(Some(b), Some(b * 3), None, None, None));
-
-        println!("Querying PiPNN ({})...", label);
-        let start = Instant::now();
-        let (nb, dist) = query_pipnn_index_mlx(
-            query_data.as_ref(),
-            &pipnn_idx,
-            cli.k,
-            params(),
-            true,
+    let (pipnn_idx, build_ms) = timed(|| {
+        build_pipnn_index_mlx(
+            grid.data.as_ref(),
+            None,
+            &cli.distance,
+            seed,
             Verbosity::Quiet,
         )
-        .unwrap();
-        results.push(scored_row(
-            format!("PiPNN-{} (query)", label),
-            pipnn_build,
-            start.elapsed().as_secs_f64() * 1000.0,
-            pipnn_size,
-            &true_neighbors,
-            true_distances.as_ref().unwrap(),
-            &nb,
-            dist.as_ref().unwrap(),
-            cli.k,
-        ));
-
-        println!("Self-querying PiPNN ({})...", label);
-        let start = Instant::now();
-        let (nb, dist) =
-            query_pipnn_index_mlx_self(&pipnn_idx, cli.k, params(), true, Verbosity::Quiet)
-                .unwrap();
-        results.push(scored_row(
-            format!("PiPNN-{} (self)", label),
-            pipnn_build,
-            start.elapsed().as_secs_f64() * 1000.0,
-            pipnn_size,
-            &true_neighbors_self,
-            true_distances_self.as_ref().unwrap(),
-            &nb,
-            dist.as_ref().unwrap(),
-            cli.k,
-        ));
+        .unwrap()
+    });
+    let size_mb = to_mb(pipnn_idx.memory_usage_bytes());
+    for bw in beam_widths {
+        grid.query(
+            format!("PiPNN-{} (query)", label(bw)),
+            build_ms,
+            size_mb,
+            |q| {
+                query_pipnn_index_mlx(
+                    q,
+                    &pipnn_idx,
+                    cli.k,
+                    search_params(bw),
+                    true,
+                    Verbosity::Quiet,
+                )
+                .unwrap()
+            },
+        );
+        grid.self_query(
+            format!("PiPNN-{} (self)", label(bw)),
+            build_ms,
+            size_mb,
+            || {
+                query_pipnn_index_mlx_self(
+                    &pipnn_idx,
+                    cli.k,
+                    search_params(bw),
+                    true,
+                    Verbosity::Quiet,
+                )
+                .unwrap()
+            },
+        );
     }
 
-    println!("-----------------------------");
-
-    print_results_size(
-        &format!(
-            "{}k samples, {}D (Exhaustive vs CAGRA and PiPNN beam search)",
-            cli.n_samples / 1000,
-            cli.dim
-        ),
-        &results,
-    );
-}
-
-/// Score one result set against the exhaustive ground truth.
-#[allow(clippy::too_many_arguments)]
-fn scored_row(
-    method: String,
-    build_ms: f64,
-    query_ms: f64,
-    size_mb: f64,
-    truth: &[Vec<usize>],
-    truth_dist: &[Vec<f32>],
-    got: &[Vec<usize>],
-    got_dist: &[Vec<f32>],
-    k: usize,
-) -> BenchmarkResultSize {
-    BenchmarkResultSize {
-        method,
-        build_time_ms: build_ms,
-        query_time_ms: query_ms,
-        total_time_ms: build_ms + query_ms,
-        recall_at_k: calculate_recall(truth, got, k),
-        mean_dist_rat: calculate_mean_distance_ratio(truth_dist, got_dist, k),
-        median_dist_rat: calculate_median_distance_ratio(truth_dist, got_dist, k),
-        index_size_mb: size_mb,
-    }
+    grid.print(&format!(
+        "{}k samples, {}D (Exhaustive vs CAGRA and PiPNN beam search)",
+        cli.n_samples / 1000,
+        cli.dim
+    ));
 }
