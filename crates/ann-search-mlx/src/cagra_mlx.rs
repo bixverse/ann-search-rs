@@ -166,8 +166,10 @@ const BEAM_SOURCE: &str = r#"
     }
 
     // Visited-set insert. NEW is true only for the lane that claimed the slot.
+    // Neighbours have close ids, since the rows are stored in leaf order; the
+    // multiply keeps them from piling up in one run of the linear probing.
     #define HASH_INSERT(ID, NEW) { \
-        uint hs_ = (ID) & HMASK; \
+        uint hs_ = (((ID) * 0x9E3779B1u) >> 16) & HMASK; \
         NEW = false; \
         for (uint ha_ = 0; ha_ < HASH; ) { \
             uint ex_ = SENT; \

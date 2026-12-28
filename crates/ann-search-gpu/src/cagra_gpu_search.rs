@@ -148,6 +148,23 @@ impl Default for CagraGpuSearchParams {
 // Beam search //
 /////////////////
 
+/// First slot of `id` in the visited table. Neighbours have close ids, since
+/// the rows are stored in leaf order, so the low bits alone would pile them up
+/// in one run of the linear probing; the multiply spreads them.
+///
+/// ### Params
+///
+/// * `id` - Node id
+/// * `mask` - Table size minus one, at most 16 bits
+///
+/// ### Returns
+///
+/// The slot
+#[cube]
+fn hash_slot(id: u32, mask: u32) -> u32 {
+    ((id * 0x9E3779B1u32) >> 16u32) & mask
+}
+
 /// CAGRA beam search kernel. One workgroup per query.
 ///
 /// Thread 0 manages the sorted candidate queue and the linear-probing hash
@@ -266,7 +283,7 @@ pub fn cagra_beam_search<F: Float, N: Size>(
         while e < n_entry {
             let node_id = entry_points[entry_base + e];
             if node_id < n_nodes {
-                let mut hs = node_id & hash_mask;
+                let mut hs = hash_slot(node_id, hash_mask);
                 let mut ha = 0u32;
                 let mut hd = false;
                 let mut is_new = false;
@@ -370,7 +387,7 @@ pub fn cagra_beam_search<F: Float, N: Size>(
                 let mut bi = 0u32;
                 while bi < nc {
                     let node = s_cand_idx[bi as usize];
-                    let mut hs = node & hash_mask;
+                    let mut hs = hash_slot(node, hash_mask);
                     let mut ha = 0u32;
                     let mut placed = false;
                     // Bounded like every other probe: a planner-shrunk table
@@ -402,7 +419,7 @@ pub fn cagra_beam_search<F: Float, N: Size>(
                     while j < k_graph {
                         let nbr = graph[gb + j];
                         if nbr < n_nodes && nbr != sentinel {
-                            let mut hs = nbr & hash_mask;
+                            let mut hs = hash_slot(nbr, hash_mask);
                             let mut ha = 0u32;
                             let mut hd = false;
                             let mut is_new = false;
@@ -755,7 +772,7 @@ fn plane_hash_insert(vis: &Shared<[Atomic<u32>]>, id: u32, #[comptime] hash_size
     let sentinel = 0x7FFFFFFFu32;
     let mask = comptime!((hash_size - 1) as u32);
     let cap = comptime!(hash_size as u32);
-    let mut hs = id & mask;
+    let mut hs = hash_slot(id, mask);
     let mut probes = 0u32;
     let mut inserted = 0u32;
     loop {
