@@ -1346,32 +1346,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_leaf_structure() {
-        let partition_ids = vec![2u32, 0, 1, 0, 2, 1, 0, 2];
-        let (leaf_points, leaf_offsets, n_leaves) = build_leaf_structure(&partition_ids, 8);
-
-        assert_eq!(n_leaves, 3);
-        let mut all_points: Vec<u32> = leaf_points.clone();
-        all_points.sort();
-        assert_eq!(all_points, vec![0, 1, 2, 3, 4, 5, 6, 7]);
-
-        let mut sizes: Vec<u32> = (0..n_leaves)
-            .map(|i| leaf_offsets[i + 1] - leaf_offsets[i])
-            .collect();
-        sizes.sort();
-        assert_eq!(sizes, vec![2, 3, 3]);
-    }
-
-    #[test]
-    fn test_compute_partition_medians() {
-        let partition_ids = vec![0u32, 0, 0, 0, 1, 1, 1, 1];
-        let dot_values = vec![1.0f32, 3.0, 5.0, 7.0, 2.0, 4.0, 6.0, 8.0];
-        let medians = compute_partition_medians(&partition_ids, &dot_values, 2);
-        assert!((medians[0] - 5.0).abs() < 1e-6);
-        assert!((medians[1] - 6.0).abs() < 1e-6);
-    }
-
-    #[test]
     fn test_mark_all_new() {
         let Some(device) = try_device() else {
             eprintln!("Skipping: no wgpu backend");

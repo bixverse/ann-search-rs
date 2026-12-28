@@ -20,8 +20,6 @@ pub struct ExhaustiveIndexGpu<T: Float + CubeclFloat> {
     /// Original vector data for distance calculations. Flattened for better
     /// cache locality
     pub vectors_flat: Vec<T>,
-    /// Pre-calculated L2 norms per sample; empty if metric is not Cosine
-    pub norms: Vec<T>,
     /// Embedding dimensionality
     pub dim: usize,
     /// Padded dimensions for line size
@@ -89,19 +87,6 @@ where
         let line = LINE_SIZE;
         let dim_padded = dim.next_multiple_of(line);
 
-        // Compute norms on the ORIGINAL vectors_flat (not padded)
-        let norms = if metric == Dist::Cosine {
-            (0..n)
-                .map(|i| {
-                    let start = i * dim;
-                    let end = start + dim;
-                    T::calculate_l2_norm(&vectors_flat[start..end])
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
         let vectors_padded = if dim_padded != dim {
             pad_vectors(&vectors_flat, n, dim, dim_padded)
         } else {
@@ -112,7 +97,6 @@ where
 
         Ok(Self {
             vectors_flat: vectors_padded,
-            norms,
             dim,
             dim_padded,
             n,
@@ -276,8 +260,7 @@ where
     /// Number of bytes used by the index
     pub fn memory_usage_bytes(&self) -> usize {
         // The device copy counts once a query has uploaded it.
-        let host =
-            (self.vectors_flat.capacity() + self.norms.capacity()) * std::mem::size_of::<T>();
+        let host = self.vectors_flat.capacity() * std::mem::size_of::<T>();
         let device = self
             .db_gpu
             .get()

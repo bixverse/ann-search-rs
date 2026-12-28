@@ -136,93 +136,6 @@ where
     out
 }
 
-/// Build leaf-point arrays from final partition IDs.
-///
-/// Groups points by partition, sorts them, and builds a CSR-style offset
-/// array for subsequent per-leaf device kernels.
-///
-/// ### Params
-///
-/// * `partition_ids` - Partition ID per point, length `n`
-/// * `n` - Number of points
-///
-/// ### Returns
-///
-/// `(leaf_points, leaf_offsets, n_leaves)` where `leaf_points` is the
-/// global point IDs sorted by partition, `leaf_offsets` is the CSR offset
-/// array of length `n_leaves + 1`, and `n_leaves` is the number of distinct
-/// partitions.
-pub fn build_leaf_structure(partition_ids: &[u32], n: usize) -> LeafStructure {
-    let mut sorted: Vec<(u32, u32)> = partition_ids
-        .iter()
-        .enumerate()
-        .map(|(i, &pid)| (pid, i as u32))
-        .collect();
-    sorted.par_sort_unstable_by_key(|&(pid, _)| pid);
-
-    let leaf_points: Vec<u32> = sorted.iter().map(|&(_, idx)| idx).collect();
-
-    let mut leaf_offsets = vec![0u32];
-    for i in 1..n {
-        if sorted[i].0 != sorted[i - 1].0 {
-            leaf_offsets.push(i as u32);
-        }
-    }
-    leaf_offsets.push(n as u32);
-
-    let n_leaves = leaf_offsets.len() - 1;
-    (leaf_points, leaf_offsets, n_leaves)
-}
-
-/// Compute per-partition median dot values on CPU.
-///
-/// Used after each random projection step to determine the split threshold
-/// for bisecting each partition.
-///
-/// ### Params
-///
-/// * `partition_ids` - Current partition ID per point, length `n`
-/// * `dot_values` - Dot product of each point with the projection vector,
-///   length `n`
-/// * `n_partitions` - Number of active partitions at the current tree level
-///
-/// ### Returns
-///
-/// Vector of length `n_partitions` containing the median dot value for each
-/// partition. Empty partitions retain `T::zero()`.
-pub fn compute_partition_medians<T: AnnSearchFloat>(
-    partition_ids: &[u32],
-    dot_values: &[T],
-    n_partitions: usize,
-) -> Vec<T> {
-    // add 50% slack to the expected capacity to accommodate uneven splits
-    // and drastically reduce reallocation thrashing.
-    let expected_cap = dot_values.len() / n_partitions + (dot_values.len() / n_partitions / 2);
-    let mut buckets: Vec<Vec<T>> = vec![Vec::with_capacity(expected_cap); n_partitions];
-
-    for (&pid, &dot) in partition_ids.iter().zip(dot_values.iter()) {
-        let p = pid as usize;
-        if p < n_partitions {
-            buckets[p].push(dot);
-        }
-    }
-
-    buckets
-        .into_par_iter()
-        .map(|mut bucket| {
-            if bucket.is_empty() {
-                T::zero()
-            } else {
-                let mid = bucket.len() / 2;
-                bucket.select_nth_unstable_by(mid, |a, b| {
-                    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                });
-                bucket[mid]
-            }
-        })
-        .collect()
-}
-
 /////////////////
 // Forest host //
 /////////////////
@@ -993,6 +906,31 @@ pub fn self_entry_points<R: Sync>(
 mod tests {
     use super::*;
 
+    /// Upper median per partition, `0` for empty ones.
+    ///
+    /// ### Params
+    ///
+    /// * `pids` - Partition per point
+    /// * `dots` - Projection per point
+    /// * `n_partitions` - Partitions on this level
+    ///
+    /// ### Returns
+    ///
+    /// One median per partition
+    fn partition_medians(pids: &[u32], dots: &[f32], n_partitions: usize) -> Vec<f32> {
+        let mut buckets = vec![Vec::new(); n_partitions];
+        for (&pid, &d) in pids.iter().zip(dots) {
+            buckets[pid as usize].push(d);
+        }
+        buckets
+            .into_iter()
+            .map(|mut b| {
+                b.sort_by(f32::total_cmp);
+                b.get(b.len() / 2).copied().unwrap_or(0.0)
+            })
+            .collect()
+    }
+
     /// Reference partitioner: level by level, medians per bucket.
     ///
     /// ### Params
@@ -1009,7 +947,7 @@ mod tests {
         let mut medians = Vec::new();
         for level in 0..depth {
             let row = &dots[level * n..(level + 1) * n];
-            let med = compute_partition_medians(&pids, row, 1 << level);
+            let med = partition_medians(&pids, row, 1 << level);
             for (pid, &d) in pids.iter_mut().zip(row) {
                 *pid = *pid * 2 + (d > med[*pid as usize]) as u32;
             }
