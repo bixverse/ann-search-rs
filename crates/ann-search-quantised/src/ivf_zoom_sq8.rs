@@ -14,10 +14,12 @@ use thousands::Separable;
 
 use crate::cell_scaled_quant::*;
 use crate::prelude::*;
-use crate::utils::{resolve_nprobe, row_to_cow, train_ivf_centroids};
+use crate::utils::resolve_nprobe;
 use ann_search_core::utils::gemm::gemm;
 use ann_search_core::utils::heap_structs::{push_l2_from_dots, BoundedMaxHeap};
+use ann_search_core::utils::k_means_utils::train_ivf_centroids;
 use ann_search_core::utils::k_means_utils::*;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 use ann_search_core::utils::{pack_knn_results, permute_rows_in_place, rows_to_input_order};
 use std::time::Instant;

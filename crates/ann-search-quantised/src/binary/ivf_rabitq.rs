@@ -15,10 +15,12 @@ use crate::binary::rabitq::rotator::RotatorKind;
 use crate::binary::rabitq::*;
 use crate::binary::vec_store::*;
 use crate::prelude::*;
-use crate::utils::{
-    resolve_nprobe, row_to_cow, train_centroids_logged, train_ivf_centroids, MAX_TRAIN,
-};
+use crate::utils::resolve_nprobe;
 use ann_search_core::utils::k_means_utils::*;
+use ann_search_core::utils::k_means_utils::{
+    train_centroids_logged, train_ivf_centroids, MAX_TRAIN,
+};
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 use ann_search_core::utils::{pack_knn_results, validate_dim};
 

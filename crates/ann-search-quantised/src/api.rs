@@ -6,7 +6,7 @@ use std::ops::AddAssign;
 use std::path::Path;
 
 use ann_search_core::query::*;
-use ann_search_core::utils::check_n_samples;
+use ann_search_core::utils::{check_n_samples, metric_or_default};
 use ann_search_cpu::vamana::{VamanaIndex, VamanaState};
 
 use crate::binary::rabitq::codec::HnswRaBitQIndex;
@@ -25,22 +25,6 @@ use crate::{
 /////////////
 // Helpers //
 /////////////
-
-/// Parse a metric name, falling back to squared Euclidean with a warning.
-///
-/// ### Params
-///
-/// * `dist_metric` - Metric name, see [`parse_ann_dist`]
-///
-/// ### Returns
-///
-/// The metric
-fn metric_or_default(dist_metric: &str) -> Dist {
-    parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    })
-}
 
 /// Hamming distances in the float type of the index.
 ///

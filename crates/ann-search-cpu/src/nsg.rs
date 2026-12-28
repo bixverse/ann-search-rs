@@ -22,7 +22,9 @@ use thousands::*;
 
 use crate::nndescent::{NNDescent, NNDescentQuery};
 use crate::prelude::*;
-use ann_search_core::utils::dist::{cosine_distance_static, cosine_from_dot, euclidean_distance_static};
+use ann_search_core::utils::dist::{
+    cosine_distance_static, cosine_from_dot, euclidean_distance_static,
+};
 use ann_search_core::utils::graph_utils::SearchState;
 use ann_search_core::utils::nndescent_utils::{ApplySortedUpdates, SENTINEL_PID};
 use ann_search_core::utils::parallelism::StripedLocks;
@@ -664,10 +666,7 @@ where
     ) -> Result<Self, AnnSearchErrors> {
         // The index keeps its rows in leaf order but its graph in input order,
         // so the rows go back to input order to match.
-        let mut old_to_new = vec![0u32; nnd.n];
-        for (new_id, &old_id) in nnd.original_ids().iter().enumerate() {
-            old_to_new[old_id as usize] = new_id as u32;
-        }
+        let old_to_new = invert_permutation(nnd.original_ids());
         let mut vectors = nnd.vectors_flat.to_owned();
         permute_rows_in_place(&mut vectors, nnd.dim, &old_to_new);
         let mut norms = nnd.norms.to_owned();
@@ -1280,7 +1279,7 @@ where
     /// per-unreachable-node patching. Persistent `reachable` flags carry
     /// across DFS restarts, so patching one unreachable `u` and restarting
     /// DFS from `u` propagates through `u`'s entire subtree in a single
-    /// pass — no re-visiting nodes that a patched ancestor already covered.
+    /// pass, not re-visiting nodes that a patched ancestor already covered.
     ///
     /// The patch itself is unconditional: `t -> u` is always added (via
     /// `push_neighbour_unchecked`), even if `t` already has degree `r`.
@@ -1617,13 +1616,7 @@ where
         k: usize,
         ef_search: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, ef_search);
-        }
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, ef_search)
+        self.query(&row_to_cow(query_row), k, ef_search)
     }
 
     /// Generate the full kNN graph by querying every internal vector.

@@ -240,47 +240,24 @@ where
 
         let (mut vectors_flat, n, dim) = data.into_row_major();
 
-        let mut norms = if metric == Dist::Cosine {
-            (0..n)
-                .map(|i| {
-                    let start = i * dim;
-                    T::calculate_l2_norm(&vectors_flat[start..start + dim])
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut norms = cosine_row_norms(&vectors_flat, dim, metric);
 
         let nlist = nlist.unwrap_or((n as f32).sqrt() as usize).max(1);
         let rule = resolve_soar_rule(rule, &metric);
 
-        let n_train = (256 * nlist).min(250_000).min(n).max(1);
-        let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
-
         if verbosity.detailed_verbosity() {
             println!(" Spilling rule {:?}", rule);
         }
-
-        let start = Instant::now();
-        let centroids = train_centroids(
-            &training_data,
+        let (centroids, _) = train_ivf_centroids(
+            &vectors_flat,
             dim,
-            n_train,
+            n,
             nlist,
             &metric,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        drop(training_data);
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
 
         let centroids_norm = if metric == Dist::Cosine {
             (0..nlist)
@@ -333,18 +310,11 @@ where
             &metric,
         );
 
-        let (all_indices, offsets) = build_csr_layout(assignments, n, nlist);
+        let (new_to_old, offsets) = build_csr_layout(assignments, n, nlist);
 
         // Reorder vectors into primary-cluster order. `new_to_old` doubles as
         // `original_ids`; nothing needs the inverse map, because the spill
         // lists are built by walking the new order directly.
-        let mut new_to_old: Vec<u32> = Vec::with_capacity(n);
-        for cluster in 0..nlist {
-            new_to_old.extend_from_slice(
-                &all_indices[offsets[cluster] as usize..offsets[cluster + 1] as usize],
-            );
-        }
-
         permute_rows_in_place(&mut vectors_flat, dim, &new_to_old);
         if !norms.is_empty() {
             permute_rows_in_place(&mut norms, 1, &new_to_old);
@@ -543,14 +513,7 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, nprobe);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, nprobe)
+        self.query(&row_to_cow(query_row), k, nprobe)
     }
 
     /// Generate kNN graph from vectors stored in the index
@@ -578,37 +541,21 @@ where
     ) -> KnnOptionResult<T> {
         let progress = QueryProgress::new("SOAR index", self.n, true, verbosity);
 
-        let unordered_results: Vec<(usize, Vec<usize>, Vec<T>)> = (0..self.n)
+        let results: Vec<(Vec<usize>, Vec<T>)> = (0..self.n)
             .into_par_iter()
             .map(|i| {
                 let start = i * self.dim;
                 let vec = &self.vectors_flat[start..start + self.dim];
-                let orig_id = self.original_ids[i] as usize;
 
                 progress.tick();
 
-                let (indices, dists) = self.query(vec, k, nprobe)?;
-                Ok((orig_id, indices, dists))
+                self.query(vec, k, nprobe)
             })
             .collect::<Result<Vec<_>, AnnSearchErrors>>()?;
         progress.finish();
 
-        let mut final_indices = vec![Vec::new(); self.n];
-        let mut final_dists = if return_dist {
-            Some(vec![Vec::new(); self.n])
-        } else {
-            None
-        };
-
-        for (orig_id, indices, dists) in unordered_results {
-            final_indices[orig_id] = indices;
-            if let Some(ref mut fd) = final_dists {
-                fd[orig_id] = dists;
-            }
-        }
-
-        fix_neg_dist(&mut final_dists);
-        Ok((final_indices, final_dists))
+        let results = rows_to_input_order(results, &self.original_ids);
+        Ok(pack_knn_results(results, return_dist))
     }
 }
 

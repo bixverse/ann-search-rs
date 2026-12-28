@@ -31,14 +31,15 @@ use std::borrow::Cow;
 use std::iter::Sum;
 use std::time::Instant;
 
+use crate::prelude::*;
 use crate::topk_gpu::atomic_u32_add_supported;
 use crate::{WORKGROUP_128, WORKGROUP_SIZE_X};
-use crate::prelude::*;
 use ann_search_core::utils::e_means::{
     epoch_seed, needs_revival, print_recipe, resolve_e_means_recipe, revive_unused,
     scheduled_alpha, split_rng, CHECK_UNUSED_EVERY, INIT_USAGE,
 };
 use ann_search_core::utils::k_means_utils::*;
+use ann_search_core::utils::metric_or_default;
 use thousands::*;
 
 ////////////
@@ -2616,10 +2617,7 @@ pub fn k_means_clusters_gpu<T>(
 where
     T: cubecl::prelude::Float + cubecl::CubeElement + num_traits::Float + Sum + AnnSearchFloat,
 {
-    let metric = parse_ann_dist(dist).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist);
 
     let (data_flat, n, dim) = data.into_row_major();
     let client = device.client();

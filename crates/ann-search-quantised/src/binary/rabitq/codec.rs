@@ -35,9 +35,9 @@ use crate::hnsw_quantised::build::GraphBuildParams;
 use crate::hnsw_quantised::codec::{finalise_sq_dist, GraphCodec};
 use crate::hnsw_quantised::index::HnswQuantisedIndex;
 use crate::prelude::*;
-use crate::utils::{normalise_rows, normalised_query, train_ivf_centroids};
+use crate::utils::{normalise_rows, normalised_query};
 use ann_search_core::utils::graph_utils::ThreadLocalSearchState;
-use ann_search_core::utils::k_means_utils::assign_all_parallel;
+use ann_search_core::utils::k_means_utils::{assign_all_parallel, train_ivf_centroids};
 use ann_search_core::utils::validate_dim;
 use ann_search_core::utils::verbosity::BuildLog;
 

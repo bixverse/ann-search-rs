@@ -11,8 +11,8 @@ use crate::binary::binariser::*;
 use crate::binary::dist_binary::*;
 use crate::binary::vec_store::*;
 use crate::prelude::*;
-use crate::utils::row_to_cow;
 use ann_search_core::utils::pack_knn_results;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 
 ///////////////////////////

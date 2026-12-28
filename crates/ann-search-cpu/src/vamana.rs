@@ -546,17 +546,7 @@ where
         build_graph.initialise_random(seed as u64);
 
         // pre-calculate norms for Cosine
-        let norms = if metric == Dist::Cosine {
-            (0..n)
-                .map(|i| {
-                    let start = i * dim;
-                    let end = start + dim;
-                    T::calculate_l2_norm(&vectors_flat[start..end])
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let norms = cosine_row_norms(&vectors_flat, dim, metric);
 
         let mut index = Self {
             vectors_flat,
@@ -691,10 +681,7 @@ where
     /// * `new_to_old` - Input row of each permuted row
     fn restore_order(&mut self, graph: Vec<u32>, new_to_old: &[u32]) {
         let (n, r) = (self.n, self.r);
-        let mut old_to_new = vec![0u32; n];
-        for (new, &old) in new_to_old.iter().enumerate() {
-            old_to_new[old as usize] = new as u32;
-        }
+        let old_to_new = invert_permutation(new_to_old);
         permute_rows_in_place(&mut self.vectors_flat, self.dim, &old_to_new);
         if !self.norms.is_empty() {
             permute_rows_in_place(&mut self.norms, 1, &old_to_new);
@@ -1125,14 +1112,7 @@ where
         k: usize,
         ef_search: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, ef_search);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, ef_search)
+        self.query(&row_to_cow(query_row), k, ef_search)
     }
 
     /// Generate kNN graph from vectors stored in the index
@@ -1141,7 +1121,7 @@ where
     ///
     /// * `k` - Number of neighbours to return
     /// * `ef_search` - Optional Beam width (higher = better recall, slower).
-    ///   If not provided, it will default to `100`.
+    ///   If not provided, it will default to `75`.
     /// * `return_dist` - Shall the distances be returned
     /// * `verbosity` - Prints start, progress and end at `Normal`
     ///

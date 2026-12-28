@@ -204,46 +204,20 @@ where
 
         let (vectors_flat, n, dim) = data.into_row_major();
 
-        let norms = if metric == Dist::Cosine {
-            (0..n)
-                .map(|i| {
-                    let start = i * dim;
-                    let end = start + dim;
-                    T::calculate_l2_norm(&vectors_flat[start..end])
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let norms = cosine_row_norms(&vectors_flat, dim, metric);
 
         let nlist = nlist.unwrap_or((n as f32).sqrt() as usize).max(1);
 
-        let n_train = (256 * nlist).min(250_000).min(n).max(1);
-        let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
-
-        // 2. train the centroids
-        let start = Instant::now();
-        let centroids = train_centroids(
-            &training_data,
+        let (centroids, _) = train_ivf_centroids(
+            &vectors_flat,
             dim,
-            n_train,
+            n,
             nlist,
             &metric,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        // the sample is a large fraction of the data and would otherwise live
-        // through assignment and the layout pass
-        drop(training_data);
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
 
         let centroids_norm = if metric == Dist::Cosine {
             (0..nlist)
@@ -319,22 +293,13 @@ where
     ///
     /// New to old mapping
     fn optimise_memory_layout(&mut self) -> Vec<u32> {
-        let mut new_to_old = Vec::with_capacity(self.n);
-
-        for cluster in 0..self.nlist {
-            let start = self.offsets[cluster] as usize;
-            let end = self.offsets[cluster + 1] as usize;
-            new_to_old.extend_from_slice(&self.all_indices[start..end]);
-        }
+        // Offsets index `vectors_flat` directly from here on
+        let new_to_old = std::mem::take(&mut self.all_indices);
 
         permute_rows_in_place(&mut self.vectors_flat, self.dim, &new_to_old);
         if !self.norms.is_empty() {
             permute_rows_in_place(&mut self.norms, 1, &new_to_old);
         }
-
-        // Offsets index `vectors_flat` directly; `all_indices` is no longer needed
-        self.all_indices.clear();
-        self.all_indices.shrink_to_fit();
 
         new_to_old
     }
@@ -456,15 +421,7 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, nprobe);
-        }
-
-        // fallback
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, nprobe)
+        self.query(&row_to_cow(query_row), k, nprobe)
     }
 
     /// Query the index with a batch of vectors
@@ -823,24 +780,8 @@ where
         let results = self.search_batched(&self.vectors_flat, self.n, k, nprobe, &progress);
         progress.finish();
 
-        let mut final_indices = vec![Vec::new(); self.n];
-        let mut final_dists = if return_dist {
-            Some(vec![Vec::new(); self.n])
-        } else {
-            None
-        };
-
-        // row `i` of the results is internal row `i`
-        for (i, (indices, dists)) in results.into_iter().enumerate() {
-            let orig_id = self.original_ids[i] as usize;
-            final_indices[orig_id] = indices;
-            if let Some(ref mut fd) = final_dists {
-                fd[orig_id] = dists;
-            }
-        }
-
-        fix_neg_dist(&mut final_dists);
-        Ok((final_indices, final_dists))
+        let results = rows_to_input_order(results, &self.original_ids);
+        Ok(pack_knn_results(results, return_dist))
     }
 }
 

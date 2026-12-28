@@ -38,6 +38,7 @@ use rand_distr::StandardNormal;
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::num::NonZero;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::prelude::*;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
@@ -685,13 +686,7 @@ where
         let n_cols = num_tables * n_proj;
 
         // Cosine needs the norms to hash with as well as to score with.
-        let norms: Vec<T> = if metric == Dist::Cosine {
-            (0..n)
-                .map(|i| T::calculate_l2_norm(&vectors_flat[i * dim..(i + 1) * dim]))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let norms: Vec<T> = cosine_row_norms(&vectors_flat, dim, metric);
 
         // generate random projection vectors from N(0,1)
         let mut rng = StdRng::seed_from_u64(seed as u64);
@@ -775,26 +770,13 @@ where
         if self.n == 0 {
             return Vec::new();
         }
-
-        let new_to_old: Vec<u32> = self.bucket_ids[..self.n].to_vec();
-
-        let mut old_to_new = vec![0u32; self.n];
-        for (new_id, &old_id) in new_to_old.iter().enumerate() {
-            old_to_new[old_id as usize] = new_id as u32;
-        }
-
-        permute_rows_in_place(&mut self.vectors_flat, self.dim, &new_to_old);
-        if !self.norms.is_empty() {
-            permute_rows_in_place(&mut self.norms, 1, &new_to_old);
-        }
-
-        // Every table, table 0 included: its entries become `0..n` in order,
-        // which is exactly what makes that scan sequential.
-        for id in self.bucket_ids.iter_mut() {
-            *id = old_to_new[*id as usize];
-        }
-
-        new_to_old
+        reorder_to_partition(
+            &mut self.vectors_flat,
+            &mut self.norms,
+            self.dim,
+            self.n,
+            &mut self.bucket_ids,
+        )
     }
 
     /// Returns the size of the index in bytes
@@ -1119,14 +1101,7 @@ where
         max_cand: Option<usize>,
         n_probes: usize,
     ) -> Result<(Vec<usize>, Vec<T>, bool), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, max_cand, n_probes);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, max_cand, n_probes)
+        self.query(&row_to_cow(query_row), k, max_cand, n_probes)
     }
 
     /// Generate kNN graph from vectors stored in the index
@@ -1153,48 +1128,25 @@ where
     ) -> (Vec<Vec<usize>>, Option<Vec<Vec<T>>>) {
         let progress = QueryProgress::new("LSH index", self.n, true, verbosity);
 
-        let results: Vec<(usize, Vec<usize>, Vec<T>, bool)> = (0..self.n)
+        let missed = AtomicUsize::new(0);
+        let results: Vec<(Vec<usize>, Vec<T>)> = (0..self.n)
             .into_par_iter()
             .map(|vec_idx| {
                 progress.tick();
 
                 let (indices, dists, fallback) = self.self_query_at(vec_idx, k, max_cand, n_probes);
-                (
-                    self.original_ids[vec_idx] as usize,
-                    indices,
-                    dists,
-                    fallback,
-                )
+                missed.fetch_add(fallback as usize, Ordering::Relaxed);
+                (indices, dists)
             })
             .collect();
         progress.finish();
 
-        let missed = results
-            .iter()
-            .filter(|(_, _, _, fallback)| *fallback)
-            .count();
-        if (missed as f32) / (self.n as f32) >= 0.01 {
+        if (missed.into_inner() as f32) / (self.n as f32) >= 0.01 {
             println!("[WARNING] More than 1% of samples were not represented in the buckets. Please verify the underlying data.");
         }
 
-        // Rows come back in internal order, so they are scattered into the
-        // caller's order rather than pushed in the order they were produced.
-        let mut final_indices = vec![Vec::new(); self.n];
-        let mut final_dists = if return_dist {
-            Some(vec![Vec::new(); self.n])
-        } else {
-            None
-        };
-
-        for (orig_id, idx, dist, _) in results {
-            final_indices[orig_id] = idx;
-            if let Some(dists) = final_dists.as_mut() {
-                dists[orig_id] = dist;
-            }
-        }
-
-        fix_neg_dist(&mut final_dists);
-        (final_indices, final_dists)
+        let results = rows_to_input_order(results, &self.original_ids);
+        pack_knn_results(results, return_dist)
     }
 
     /// Self-query for a vector already stored in the index

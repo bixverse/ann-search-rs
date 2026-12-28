@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use thousands::*;
 
 use crate::nndescent::permute_to_leaf_order;
-use crate::vamana::compute_medoid;
 use crate::prelude::*;
+use crate::vamana::compute_medoid;
 use ann_search_core::utils::ball_carving::{ball_carve, BallCarvingParams};
 use ann_search_core::utils::dist::normalise_vector;
 use ann_search_core::utils::gemm::gemm;
@@ -1168,11 +1168,7 @@ where
             })
             .collect();
         progress.finish();
-        // rows come out in stored order; scatter them back to the input order
-        let mut results = vec![(Vec::new(), Vec::new()); self.n];
-        for (i, row) in internal.into_iter().enumerate() {
-            results[self.original_ids[i] as usize] = row;
-        }
+        let results = rows_to_input_order(internal, &self.original_ids);
         Ok(pack_knn_results(results, return_dist))
     }
 

@@ -37,10 +37,10 @@ use crate::binary::turboquant::quantiser::{
 use crate::binary::turboquant::search::{encode_four, pad_luts, score_into_heaps, TopK};
 use crate::binary::vec_store::*;
 use crate::prelude::*;
-use crate::utils::{
-    normalise_rows, normalised_query, resolve_nprobe, row_to_cow, top_k_heap, train_ivf_centroids,
-};
+use crate::utils::{normalise_rows, normalised_query, resolve_nprobe, top_k_heap};
+use ann_search_core::utils::k_means_utils::train_ivf_centroids;
 use ann_search_core::utils::k_means_utils::*;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 use ann_search_core::utils::{pack_knn_results, validate_dim};
 

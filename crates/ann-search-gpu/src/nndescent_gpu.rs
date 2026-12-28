@@ -44,21 +44,25 @@ use std::sync::Mutex;
 use std::time::Instant;
 use thousands::*;
 
-use ann_search_cpu::nndescent::permute_to_leaf_order;
+use crate::cagra_gpu_search::*;
+use crate::forest_gpu::*;
+use crate::prelude::*;
+use crate::*;
+use ann_search_core::utils::nndescent_utils::unpack_knn_graph;
 use ann_search_core::utils::nndescent_utils::ApplySortedUpdates;
+pub use ann_search_core::utils::rp_forest::{compact_knn_rows, default_forest_trees};
+use ann_search_core::utils::rp_forest::{
+    router_entry_points, self_entry_points, unpermute_knn_rows,
+};
+use ann_search_core::utils::verbosity::BuildLog;
+use ann_search_core::utils::SEED_MIX_32;
+use ann_search_core::utils::{
+    ids_to_input, invert_permutation, permute_rows_in_place, rows_to_input_order,
+};
+use ann_search_cpu::nndescent::permute_to_leaf_order;
 use ann_search_cpu::nndescent::{NNDescent, NNDescentQuery};
 use ann_search_cpu::nsg::{NsgBuildParams, NsgIndex, NsgState};
 use ann_search_cpu::vamana::compute_medoid;
-use crate::cagra_gpu_search::*;
-use crate::forest_gpu::*;
-use crate::*;
-use crate::prelude::*;
-use ann_search_core::utils::nndescent_utils::unpack_knn_graph;
-use ann_search_core::utils::{ids_to_input, permute_rows_in_place, rows_to_input_order};
-use ann_search_core::utils::rp_forest::{router_entry_points, self_entry_points, unpermute_knn_rows};
-pub use ann_search_core::utils::rp_forest::{compact_knn_rows, default_forest_trees};
-use ann_search_core::utils::verbosity::BuildLog;
-use ann_search_core::utils::SEED_MIX_32;
 
 ///////////
 // Const //
@@ -2584,7 +2588,16 @@ where
         resolve_half_rows(
             &self.half_rows,
             choice,
-            || device_rows(&self.vectors_flat, self.n, self.dim, self.dim_padded, self.metric).into_owned(),
+            || {
+                device_rows(
+                    &self.vectors_flat,
+                    self.n,
+                    self.dim,
+                    self.dim_padded,
+                    self.metric,
+                )
+                .into_owned()
+            },
             self.n,
             self.dim_padded,
             client,
@@ -2996,10 +3009,7 @@ where
     )?;
 
     drop(vectors_padded);
-    let mut old_to_new = vec![0u32; n];
-    for (new_id, &old_id) in new_to_old.iter().enumerate() {
-        old_to_new[old_id as usize] = new_id as u32;
-    }
+    let old_to_new = invert_permutation(&new_to_old);
     permute_rows_in_place(&mut vectors_flat, dim, &old_to_new);
     let knn_graph = unpermute_knn_rows(
         &compact_knn_rows(&graph_idx, &graph_dist, n, k, build_k),

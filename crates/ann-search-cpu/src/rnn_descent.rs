@@ -452,26 +452,6 @@ where
     }
 }
 
-/////////////
-// Helpers //
-/////////////
-
-/// Whether a metric requires pre-computed L2 norms.
-fn metric_needs_norms(metric: Dist) -> bool {
-    matches!(metric, Dist::Cosine)
-}
-
-/// Row-wise L2 norms.
-fn precompute_norms<T: AnnSearchFloat>(vectors_flat: &[T], n: usize, dim: usize) -> Vec<T> {
-    (0..n)
-        .map(|i| {
-            let start = i * dim;
-            let end = start + dim;
-            T::calculate_l2_norm(&vectors_flat[start..end])
-        })
-        .collect()
-}
-
 //////////////
 // Distance //
 //////////////
@@ -535,7 +515,7 @@ where
     /// * `metric` - Distance metric
     /// * `params` - Build parameters
     /// * `n_trees` - Kd-forest size for query entry points. `None` picks a
-    ///   dataset-scaled default `min(5 + n^0.25 / 2, 16)` — half of
+    ///   dataset-scaled default `min(5 + n^0.25 / 2, 16)`, half of
     ///   NN-Descent's rule since the forest is only queried at search time
     ///   (not per build node), so a lower budget is sufficient.
     /// * `seed` - Random seed for reproducibility
@@ -579,11 +559,7 @@ where
                 start.elapsed()
             );
         }
-        let norms = if metric_needs_norms(metric) {
-            precompute_norms(&forest.vectors_flat, n, dim)
-        } else {
-            Vec::new()
-        };
+        let norms = cosine_row_norms(&forest.vectors_flat, dim, metric);
         let original_ids = KnnValidation::original_ids(&forest).to_vec();
 
         let mut index = Self {
@@ -1109,13 +1085,7 @@ where
         ef_search: Option<usize>,
         k_search: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, ef_search, k_search);
-        }
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, ef_search, k_search)
+        self.query(&row_to_cow(query_row), k, ef_search, k_search)
     }
 
     /// Generate the full kNN graph by querying every internal vector.
@@ -1155,13 +1125,8 @@ where
             .collect::<Result<Vec<_>, AnnSearchErrors>>()?;
         progress.finish();
 
-        // row `i` is internal row `i`; put it back at its original id
-        let mut ordered = vec![(Vec::new(), Vec::new()); self.n];
-        for (i, r) in results.into_iter().enumerate() {
-            ordered[self.original_ids[i] as usize] = r;
-        }
-
-        Ok(pack_knn_results(ordered, return_dist))
+        let results = rows_to_input_order(results, &self.original_ids);
+        Ok(pack_knn_results(results, return_dist))
     }
 }
 

@@ -8,8 +8,9 @@ use crate::hnsw_quantised::codec::GraphCodec;
 use crate::prelude::*;
 use crate::sq8u_codec::*;
 use crate::uniform_quant::*;
-use crate::utils::{row_to_cow, top_k_heap};
+use crate::utils::top_k_heap;
 use ann_search_core::utils::pack_knn_results;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 
 /////////////////////

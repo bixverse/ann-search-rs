@@ -26,18 +26,18 @@ use std::borrow::Cow;
 use std::time::Instant;
 use thousands::*;
 
-use ann_search_cpu::nndescent::permute_to_leaf_order;
-use ann_search_cpu::vamana::compute_medoid;
 use crate::ffi::*;
 use crate::forest_mlx::forest_init_mlx;
 use crate::prelude::*;
 use ann_search_core::utils::nndescent_utils::unpack_knn_graph;
-use ann_search_core::utils::permute_rows_in_place;
 use ann_search_core::utils::rp_forest::{
     compact_knn_rows, default_forest_trees, unpermute_knn_rows, ForestRouter,
 };
 use ann_search_core::utils::verbosity::BuildLog;
 use ann_search_core::utils::SEED_MIX_32;
+use ann_search_core::utils::{invert_permutation, permute_rows_in_place};
+use ann_search_cpu::nndescent::permute_to_leaf_order;
+use ann_search_cpu::vamana::compute_medoid;
 
 ////////////
 // Consts //
@@ -1498,10 +1498,7 @@ pub fn build_knn_graph_mlx(
     };
 
     let out = nndescent_core_mlx(&vectors_flat, &permuted_norms, n, dim, &cfg, verbosity)?;
-    let mut old_to_new = vec![0u32; n];
-    for (new_id, &old_id) in new_to_old.iter().enumerate() {
-        old_to_new[old_id as usize] = new_id as u32;
-    }
+    let old_to_new = invert_permutation(&new_to_old);
     permute_rows_in_place(&mut vectors_flat, dim, &old_to_new);
     let knn_graph = unpermute_knn_rows(
         &compact_knn_rows(&out.graph_idx, &out.graph_dist, n, k, build_k),

@@ -30,6 +30,7 @@ use rand::Rng;
 use rand::SeedableRng;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
+use std::borrow::Cow;
 use std::collections::BinaryHeap;
 use std::iter::Sum;
 
@@ -70,8 +71,7 @@ pub const SEED_MIX_32: u32 = 0x9E37_79B9;
 ///
 /// Query paths that build their results as `Vec<(Vec<usize>, Vec<T>)>` should
 /// call [`crate::utils::pack_knn_results`] instead, which applies this on the
-/// way through. This one is for the paths that scatter results back into
-/// original positions and already hold an `Option<Vec<Vec<T>>>`.
+/// way through. This one is for the paths that already hold an `Option<Vec<Vec<T>>>`.
 ///
 /// ### Params
 ///
@@ -117,12 +117,61 @@ where
     T::calculate_l2_norm(&vec)
 }
 
+/// Parse a metric name, falling back to squared Euclidean with a warning.
+///
+/// ### Params
+///
+/// * `dist_metric` - Metric name, see [`parse_ann_dist`]
+///
+/// ### Returns
+///
+/// The metric
+pub fn metric_or_default(dist_metric: &str) -> Dist {
+    parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    })
+}
+
+/// View a matrix row as a slice, copying only when it is not contiguous.
+///
+/// ### Params
+///
+/// * `row` - Row reference
+///
+/// ### Returns
+///
+/// The row's elements
+#[inline]
+pub fn row_to_cow<T: Clone>(row: RowRef<'_, T>) -> Cow<'_, [T]> {
+    match row.try_as_row_major() {
+        Some(contiguous) => Cow::Borrowed(contiguous.as_slice()),
+        None => Cow::Owned(row.iter().cloned().collect()),
+    }
+}
+
+/// Row-wise L2 norms, needed by cosine only.
+///
+/// ### Params
+///
+/// * `rows` - Row-major rows
+/// * `dim` - Row length
+/// * `metric` - Metric of the index
+///
+/// ### Returns
+///
+/// One norm per row for cosine, empty otherwise
+pub fn cosine_row_norms<T: SimdDistance>(rows: &[T], dim: usize, metric: Dist) -> Vec<T> {
+    if metric != Dist::Cosine {
+        return Vec::new();
+    }
+    rows.chunks_exact(dim).map(T::calculate_l2_norm).collect()
+}
+
 /// Pack per-query results into the crate's `KnnOptionResult` shape
 ///
 /// Applies [`fix_neg_dist`] on the way through, so every query path funnelling
-/// through here returns non-negative distances. Paths that scatter results back
-/// into original positions cannot use this and should call `fix_neg_dist`
-/// directly.
+/// through here returns non-negative distances.
 ///
 /// ### Params
 ///
@@ -276,6 +325,57 @@ pub fn ids_to_input(rows: &mut [Vec<usize>], new_to_old: &[u32]) {
     rows.par_iter_mut().for_each(|row| {
         row.iter_mut().for_each(|id| *id = new_to_old[*id] as usize);
     });
+}
+
+/// Store rows in the order the first partition of an index lists them, so
+/// scanning one of its leaves reads neighbouring memory.
+///
+/// ### Params
+///
+/// * `vectors` - Row-major rows, permuted in place
+/// * `norms` - Row norms, permuted alongside; may be empty
+/// * `dim` - Row length
+/// * `n` - Number of rows
+/// * `members` - Row ids of every partition back to back, rewritten to the new
+///   ids. The first `n` must hold each row exactly once
+///
+/// ### Returns
+///
+/// Input id of each stored row
+pub fn reorder_to_partition<T: Copy>(
+    vectors: &mut [T],
+    norms: &mut [T],
+    dim: usize,
+    n: usize,
+    members: &mut [u32],
+) -> Vec<u32> {
+    let new_to_old = members[..n].to_vec();
+    let old_to_new = invert_permutation(&new_to_old);
+    permute_rows_in_place(vectors, dim, &new_to_old);
+    if !norms.is_empty() {
+        permute_rows_in_place(norms, 1, &new_to_old);
+    }
+    members
+        .par_iter_mut()
+        .for_each(|id| *id = old_to_new[*id as usize]);
+    new_to_old
+}
+
+/// Invert a row permutation.
+///
+/// ### Params
+///
+/// * `new_to_old` - Input id of each stored row; must be a permutation
+///
+/// ### Returns
+///
+/// Stored id of each input row
+pub fn invert_permutation(new_to_old: &[u32]) -> Vec<u32> {
+    let mut old_to_new = vec![0u32; new_to_old.len()];
+    for (new, &old) in new_to_old.iter().enumerate() {
+        old_to_new[old as usize] = new as u32;
+    }
+    old_to_new
 }
 
 /// Move per-row results from stored order to input order.

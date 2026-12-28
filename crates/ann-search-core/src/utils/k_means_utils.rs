@@ -28,6 +28,13 @@ use crate::utils::Dist;
 // Consts //
 ////////////
 
+/// Training rows per centroid for k-means. The usual FAISS rule: enough to
+/// place a centroid, more only costs build time.
+const TRAIN_PER_CENTROID: usize = 256;
+
+/// Upper limit on the k-means training sample.
+pub const MAX_TRAIN: usize = 250_000;
+
 /// Default shift for [`SoarRule::Shifted`] under squared Euclidean.
 ///
 /// The derived shift is `eps * gamma`, with `eps` the local kNN radius and
@@ -3817,6 +3824,100 @@ pub fn print_cluster_summary(assignments: &[u32], nlist: usize) {
     println!("     Max:    {}", max);
     println!("     Mean:   {}", mean);
     println!("     Imbalance ratio: {:.2}", max as f64 / mean as f64);
+}
+
+/// Sample training rows and run k-means on them.
+///
+/// ### Params
+///
+/// * `rows` - Row-major rows, `n * dim`
+/// * `dim` - Row length
+/// * `n` - Number of rows
+/// * `nlist` - Number of centroids
+/// * `metric` - Metric to cluster under
+/// * `k_means_params` - K-means parameters, defaults when `None`
+/// * `seed` - Random seed
+/// * `verbosity` - Prints one timed stage line at `Detailed`
+///
+/// ### Returns
+///
+/// `(centroids, training rows)`, both row-major
+#[allow(clippy::too_many_arguments)]
+pub fn train_ivf_centroids<T>(
+    rows: &[T],
+    dim: usize,
+    n: usize,
+    nlist: usize,
+    metric: &Dist,
+    k_means_params: Option<KMeansTrainingParams>,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<(Vec<T>, Vec<T>), AnnSearchErrors>
+where
+    T: AnnSearchFloat,
+{
+    let n_train = (TRAIN_PER_CENTROID * nlist).min(MAX_TRAIN).min(n).max(1);
+    let (training, _) = sample_vectors(rows, dim, n, n_train, seed);
+    let centroids = train_centroids_logged(
+        &training,
+        dim,
+        nlist,
+        metric,
+        k_means_params,
+        seed,
+        verbosity,
+    )?;
+    Ok((centroids, training))
+}
+
+/// Run k-means and print the timed stage line of the parent build.
+///
+/// ### Params
+///
+/// * `training` - Row-major training rows
+/// * `dim` - Row length
+/// * `nlist` - Number of centroids
+/// * `metric` - Metric to cluster under
+/// * `k_means_params` - K-means parameters, defaults when `None`
+/// * `seed` - Random seed
+/// * `verbosity` - Prints the stage line at `Detailed`
+///
+/// ### Returns
+///
+/// Row-major centroids, `nlist * dim`
+pub fn train_centroids_logged<T>(
+    training: &[T],
+    dim: usize,
+    nlist: usize,
+    metric: &Dist,
+    k_means_params: Option<KMeansTrainingParams>,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<Vec<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat,
+{
+    let n_train = training.len() / dim;
+    let start = Instant::now();
+    let centroids = train_centroids(
+        training,
+        dim,
+        n_train,
+        nlist,
+        metric,
+        k_means_params,
+        seed,
+        Verbosity::Quiet,
+    )?;
+    if verbosity.detailed_verbosity() {
+        println!(
+            " Trained k-means ({} centroids, {} samples) in {:.2?}",
+            nlist.separate_with_underscores(),
+            n_train.separate_with_underscores(),
+            start.elapsed()
+        );
+    }
+    Ok(centroids)
 }
 
 ///////////

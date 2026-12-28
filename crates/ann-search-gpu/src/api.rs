@@ -3,9 +3,9 @@
 use cubecl::Device;
 
 use ann_search_core::query::*;
-use ann_search_core::utils::check_n_samples;
 use ann_search_core::utils::nndescent_utils::ApplySortedUpdates;
 use ann_search_core::utils::verbosity::QueryProgress;
+use ann_search_core::utils::{check_n_samples, metric_or_default};
 
 use crate::prelude::*;
 use crate::{exhaustive_gpu::*, ivf_gpu::*, pipnn_gpu::PipnnIndexGpu};
@@ -23,9 +23,7 @@ use ann_search_cpu::{nndescent::*, nsg::*, pipnn::*};
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
 ///   not supported.
 /// * `device` - The GPU device to use
@@ -45,10 +43,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     ExhaustiveIndexGpu::new(mat, metric, device, verbosity)
 }
 
@@ -56,9 +51,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - The exhaustive GPU index
 /// * `k` - Number of neighbours to return
 /// * `return_dist` - Shall the distances be returned
@@ -92,9 +85,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - The exhaustive GPU index
 /// * `k` - Number of neighbours to return
 /// * `return_dist` - Shall the distances be returned
@@ -125,9 +116,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `nlist` - Number of clusters (defaults to √n)
 /// * `k_means_params` - Optional k-means training parameters, see
 ///   [`crate::k_means_gpu::KMeansGpuParams`]. If not provided, will
@@ -153,10 +142,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     IvfIndexGpu::build(mat, metric, nlist, k_means_params, seed, verbosity, device)
 }
 
@@ -164,9 +150,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - Reference to built index
 /// * `k` - Number of neighbours
 /// * `nprobe` - Clusters to search (defaults to √nlist)
@@ -204,9 +188,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - Reference to built index
 /// * `k` - Number of neighbours
 /// * `nprobe` - Clusters to search (defaults to √nlist)
@@ -240,9 +222,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
 ///   not supported.
 /// * `k` - Final neighbours per node (default 30)
@@ -279,10 +259,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_NND)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     NNDescentGpu::build(
         mat, metric, k, build_k, max_iters, n_trees, delta, rho, refine_knn, seed, verbosity,
@@ -294,9 +271,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - Reference to built index
 /// * `k` - Number of neighbours
 /// * `query_params` - Optional GPU beam search parameters. Pass
@@ -357,10 +332,7 @@ pub fn build_pipnn_index_gpu<T>(
 where
     T: AnnSearchFloat + CubeclFloat + ThreadLocalSearchState,
 {
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     PipnnIndexGpu::build(
         mat.into_row_major(),
         metric,
@@ -544,9 +516,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `dist_metric` - Distance metric string
 /// * `k` - Neighbours per node (default 30)
 /// * `build_k` - Internal NNDescent working degree (default 1.5*k)
@@ -582,10 +552,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_NND)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     crate::nndescent_gpu::build_knn_graph_gpu::<T>(
         mat, metric, k, build_k, max_iters, n_trees, delta, rho, refine_knn, seed, verbosity,
@@ -605,9 +572,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `dist_metric` - Distance metric string
 /// * `k` - Neighbours per node (default 30)
 /// * `build_k` - Internal NNDescent working degree (default 1.5*k)
@@ -657,10 +622,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_NND)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     crate::clustered_nndescent_gpu::build_clustered_knn_graph_gpu::<T>(
         mat,
@@ -688,9 +650,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `dist_metric` - Distance metric string
 /// * `params` - Optional [`crate::nndescent_gpu::NNDescentGpuKnnParams`];
 ///   `None` uses the defaults
@@ -722,10 +682,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_NND)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     let p = params.unwrap_or_default();
 
     let KnnGraphGpu {
@@ -798,9 +755,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `r` - Maximum out-degree of the NSG graph
 /// * `l_build` - Beam width for the per-node candidate search on the input
 ///   kNN graph
@@ -843,10 +798,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_NND)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     let p = knn_params.unwrap_or_default();
 
     let KnnGraphGpu {

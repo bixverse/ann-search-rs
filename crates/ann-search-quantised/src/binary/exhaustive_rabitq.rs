@@ -14,8 +14,8 @@ use crate::binary::rabitq::rotator::RotatorKind;
 use crate::binary::rabitq::*;
 use crate::binary::vec_store::*;
 use crate::prelude::*;
-use crate::utils::row_to_cow;
 use ann_search_core::utils::k_means_utils::CentroidDistance;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 use ann_search_core::utils::{pack_knn_results, validate_dim};
 

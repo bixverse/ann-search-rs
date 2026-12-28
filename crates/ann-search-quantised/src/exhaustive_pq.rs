@@ -6,9 +6,9 @@ use rayon::prelude::*;
 use crate::pq_search::*;
 use crate::prelude::*;
 use crate::quantisers::*;
-use crate::utils::row_to_cow;
 use ann_search_core::utils::k_means_utils::sample_vectors;
 use ann_search_core::utils::pack_knn_results;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 
 /// Exhaustive PQ index

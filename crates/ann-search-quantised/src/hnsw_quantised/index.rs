@@ -17,9 +17,9 @@ use crate::hnsw_quantised::flat_graph::*;
 use crate::prelude::*;
 use crate::sq8u_codec::*;
 use crate::uniform_quant::*;
-use crate::utils::row_to_cow;
 use ann_search_core::utils::graph_utils::*;
 use ann_search_core::utils::heap_structs::BoundedMaxHeap;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 use ann_search_core::utils::{pack_knn_results, prefetch_read};
 

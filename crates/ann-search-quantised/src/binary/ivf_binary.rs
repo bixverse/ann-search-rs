@@ -11,8 +11,10 @@ use crate::binary::binariser::*;
 use crate::binary::dist_binary::*;
 use crate::binary::vec_store::*;
 use crate::prelude::*;
-use crate::utils::{resolve_nprobe, row_to_cow, train_ivf_centroids};
+use crate::utils::resolve_nprobe;
+use ann_search_core::utils::k_means_utils::train_ivf_centroids;
 use ann_search_core::utils::k_means_utils::*;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 use ann_search_core::utils::{pack_knn_results, rows_to_input_order};
 
