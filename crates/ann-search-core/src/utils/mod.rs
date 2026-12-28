@@ -161,11 +161,28 @@ pub fn row_to_cow<T: Clone>(row: RowRef<'_, T>) -> Cow<'_, [T]> {
 /// ### Returns
 ///
 /// One norm per row for cosine, empty otherwise
-pub fn cosine_row_norms<T: SimdDistance>(rows: &[T], dim: usize, metric: Dist) -> Vec<T> {
+pub fn cosine_row_norms<T: SimdDistance + Send + Sync>(
+    rows: &[T],
+    dim: usize,
+    metric: Dist,
+) -> Vec<T> {
     if metric != Dist::Cosine {
         return Vec::new();
     }
-    rows.chunks_exact(dim).map(T::calculate_l2_norm).collect()
+    rows.par_chunks_exact(dim)
+        .map(T::calculate_l2_norm)
+        .collect()
+}
+
+/// Scale every row to unit length; zero rows are left alone.
+///
+/// ### Params
+///
+/// * `data` - Row-major rows, padded or not
+/// * `dim` - Row length, padding included
+pub fn normalise_rows<T: AnnSearchFloat>(data: &mut [T], dim: usize) {
+    data.par_chunks_exact_mut(dim)
+        .for_each(dist::normalise_vector);
 }
 
 /// Pack per-query results into the crate's `KnnOptionResult` shape
@@ -503,48 +520,24 @@ where
         let k = k.min(n_vectors);
         let mut heap: BinaryHeap<(OrderedFloat<T>, usize)> = BinaryHeap::with_capacity(k + 1);
 
-        match self.metric() {
-            Dist::SquaredEuclidean => {
-                for idx in 0..n_vectors {
-                    let dist = self.euclidean_distance_to_query(idx, query_vec);
+        let query_norm = query_vec
+            .iter()
+            .map(|v| *v * *v)
+            .fold(T::zero(), |a, b| a + b)
+            .sqrt();
 
-                    if heap.len() < k {
-                        heap.push((OrderedFloat(dist), idx));
-                    } else if dist < heap.peek().unwrap().0 .0 {
-                        heap.pop();
-                        heap.push((OrderedFloat(dist), idx));
-                    }
-                }
-            }
-            Dist::Cosine => {
-                let query_norm = query_vec
-                    .iter()
-                    .map(|v| *v * *v)
-                    .fold(T::zero(), |a, b| a + b)
-                    .sqrt();
+        for idx in 0..n_vectors {
+            let dist = match self.metric() {
+                Dist::SquaredEuclidean => self.euclidean_distance_to_query(idx, query_vec),
+                Dist::Cosine => self.cosine_distance_to_query(idx, query_vec, query_norm),
+                Dist::Manhattan => self.manhattan_distance_to_query(idx, query_vec),
+            };
 
-                for idx in 0..n_vectors {
-                    let dist = self.cosine_distance_to_query(idx, query_vec, query_norm);
-
-                    if heap.len() < k {
-                        heap.push((OrderedFloat(dist), idx));
-                    } else if dist < heap.peek().unwrap().0 .0 {
-                        heap.pop();
-                        heap.push((OrderedFloat(dist), idx));
-                    }
-                }
-            }
-            Dist::Manhattan => {
-                for idx in 0..n_vectors {
-                    let dist = self.manhattan_distance_to_query(idx, query_vec);
-
-                    if heap.len() < k {
-                        heap.push((OrderedFloat(dist), idx));
-                    } else if dist < heap.peek().unwrap().0 .0 {
-                        heap.pop();
-                        heap.push((OrderedFloat(dist), idx));
-                    }
-                }
+            if heap.len() < k {
+                heap.push((OrderedFloat(dist), idx));
+            } else if dist < heap.peek().unwrap().0 .0 {
+                heap.pop();
+                heap.push((OrderedFloat(dist), idx));
             }
         }
 
@@ -650,14 +643,7 @@ pub trait DimensionValidation {
     ///
     /// An error upon dimension mismatch
     fn check_dim(&self, query_dim: usize) -> Result<(), AnnSearchErrors> {
-        if query_dim != self.dim() {
-            return Err(AnnSearchErrors::DimensionMismatch {
-                index_dim: self.dim(),
-                query_dim,
-            });
-        }
-
-        Ok(())
+        validate_dim(query_dim, self.dim())
     }
 }
 
