@@ -67,7 +67,7 @@ class ExhaustiveGpuIndex(_BaseGpuIndex):
 
     Recall is 1 by construction, and on a dataset too large to score on the CPU
     this is the cheapest way to get ground truth. No build-time knobs: the data
-    goes up, the norms get recorded, and that is the index.
+    goes up, and that is the index.
 
     Do not expect an order of magnitude for it. On the benchmark M1 Max runs it
     comes out around 1.7x faster than `ExhaustiveIndex`; a discrete card with
@@ -118,10 +118,9 @@ class IvfGpuIndex(_BaseGpuIndex):
         nprobe: Cells visited per query, the recall knob. ``None`` defaults to
             ``sqrt(nlist)``. Search-time: override it per call as
             ``index.kneighbors(nprobe=32)``.
-        nquery: Queries staged on the device per batch. ``None`` sizes the
-            batch from `nprobe`, the average cell size and the device's
-            maximum binding, clamped into ``100..=20_000``. Lower it if a
-            large `nprobe` overruns the candidate buffer. Search-time.
+        nquery: Queries staged on the device per batch. ``None`` takes up to
+            32,768, fewer where the device's maximum binding asks for it.
+            Lower it if a batch does not fit in device memory. Search-time.
         kmeans_algorithm: ``"emeans"`` (default) or ``"lloyd"``. e-means is
             mini-batch k-means with an EMA update and fitted batch and step
             laws (Bessa et al., 2026).

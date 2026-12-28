@@ -3,6 +3,41 @@
 Changes to the `ann-search-rs` crate. The Python package `ann-search` has its
 own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
+## 0.16.0
+
+**Breaking**
+
+- The wgpu and MLX CAGRA indices store their rows in leaf order. `nav_graph()`
+  and `knn_graph()` return stored ids; the new `original_ids()` maps them back.
+  Queries still return input ids. Results differ at the same seed.
+- `self_entry_points()` takes a closure that reads the id from a row.
+- `IvfScanMlx::Auto` and `IvfScanMlx::ClusterMatrix` are gone; `ClusterMajor`
+  is the default.
+- `plan_proposal_passes()` is now `plan_proposals()` and returns a
+  `ProposalPlan`. `plan_cluster_count_mlx()` takes the working set as well.
+- The `ivf_tiled()` kernel is now `ivf_tiled_filtered()`.
+- Removed `build_leaf_structure()`, `compute_partition_medians()` and
+  `ExhaustiveIndexGpu::norms`.
+
+**Features**
+
+- `build_clustered_knn_graph_mlx()` also splits the data when one build would
+  exceed the device's recommended working set. Results differ at the same seed
+  where that adds a split.
+
+**Changes**
+
+- Faster CAGRA and PiPNN beam search on wgpu and MLX, self-queries most.
+- Faster IVF queries on wgpu and MLX. Still exact over the probed cells; ties
+  can resolve differently.
+- Faster exhaustive search on wgpu for short rows and small `k`, and on MLX for
+  large datasets. Still exact; ties can resolve differently.
+- Faster random projection forest for NN-Descent on wgpu and MLX.
+- wgpu NN-Descent past ~8.4M points keeps fewer proposals per node before it
+  adds a pass. Results differ at the same seed there.
+- Planned clusters of the clustered NN-Descent average at most 5M points.
+  Results differ at the same seed when that raises the cluster count.
+
 ## 0.15.1
 
 **Fixes**

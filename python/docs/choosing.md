@@ -19,7 +19,7 @@ Beyond that:
   graph: `knn_graph_nndescent()`, or `knn_graph_nndescent_gpu()` on a GPU
   (`knn_graph_nndescent_mlx()` on Apple Silicon). They run NN-Descent's
   graph-only build and keep no index. The device builders split a dataset too
-  large for one buffer into overlapping k-means clusters. If you also want to
+  large for the device into overlapping k-means clusters. If you also want to
   query the graph later, `NNDescentIndex` and then `extract_knn()`.
 - **You need exactness but brute force is too slow**: `KmknnIndex`. Recall is 1
   by construction. The triangle-inequality bounds go slack as the

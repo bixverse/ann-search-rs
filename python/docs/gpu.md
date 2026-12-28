@@ -26,6 +26,8 @@ unaffected.
 
 ## When CAGRA is worth the build
 
+These timings are from 0.2.0; both indices have become faster since.
+
 The graph costs 1.3 to 3.2 seconds to build on the benchmark shapes, and that
 dominates until the dataset is large. For one query batch of 250k points at 128
 dimensions `ExhaustiveGpuIndex` finishes the whole job in 2.4 s against CAGRA's
@@ -67,9 +69,8 @@ fine.
 ## Getting ground truth cheaply
 
 `ExhaustiveGpuIndex` is exact by construction and has no build-time knobs at
-all: the data goes up, the norms get recorded, and that's the index. On a
-dataset too large to score on the CPU it's the cheapest route to the truth you
-need for a recall measurement.
+all: the data goes up, and that's the index. On a dataset too large to score on
+the CPU it's the cheapest route to the truth you need for a recall measurement.
 
 Don't expect an order of magnitude out of it. On the M1 Max the benchmarks ran
 on it comes out around 1.7x faster than the CPU exhaustive path (250k points at
@@ -147,7 +148,8 @@ four estimators mirror the GPU ones: `ExhaustiveMlxIndex`, `IvfMlxIndex`,
 | CAGRA, self-kNN | 784 ms | 87 ms | 935 ms | 354 ms |
 
 That's `make_cell_embeddings` with 15k queries from `subsample_queries`,
-default parameters, median of three warm calls on an M1 Max. Recall@15 is
+default parameters, median of three warm calls on an M1 Max, measured on 0.4.1.
+Both backends have become faster since. Recall@15 is
 identical between the two backends: 1.0 for exhaustive and CAGRA, 0.9997 to
 0.9999 for IVF. CAGRA's beam search gains the most, about 9x at 32 dimensions,
 but its build barely moves, so that still dominates a one-off self-kNN. For
