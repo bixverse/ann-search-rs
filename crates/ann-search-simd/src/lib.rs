@@ -84,6 +84,59 @@ pub fn parse_ann_dist(s: &str) -> Option<Dist> {
 // VectorDistance //
 ////////////////////
 
+//////////////
+// Dispatch //
+//////////////
+
+/// Call the kernel for the detected [`SimdLevel`]: AVX-512, AVX2, SSE, scalar.
+macro_rules! dispatch {
+    ($avx512:ident, $avx2:ident, $sse:ident, $scalar:ident; $($arg:expr),+) => {{
+        // SAFETY: the level is only reported when the CPU has its features.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            match detect_simd_level() {
+                SimdLevel::Avx512 => $avx512($($arg),+),
+                SimdLevel::Avx2 => $avx2($($arg),+),
+                SimdLevel::Sse => $sse($($arg),+),
+                SimdLevel::Scalar => $scalar($($arg),+),
+            }
+        }
+
+        #[cfg(not(target_arch = "x86_64"))]
+        match detect_simd_level() {
+            SimdLevel::Sse => $sse($($arg),+),
+            _ => $scalar($($arg),+),
+        }
+    }};
+}
+
+/// As `dispatch!` for the bf16 kernels, which have a NEON version of their own.
+#[cfg(feature = "bf16")]
+macro_rules! dispatch_bf16 {
+    ($avx512:ident, $avx2:ident, $sse:ident, $neon:ident, $scalar:ident; $($arg:expr),+) => {{
+        // SAFETY: the level is only reported when the CPU has its features.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            match detect_simd_level() {
+                SimdLevel::Avx512 => $avx512($($arg),+),
+                SimdLevel::Avx2 => $avx2($($arg),+),
+                SimdLevel::Sse => $sse($($arg),+),
+                SimdLevel::Scalar => $scalar($($arg),+),
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            $neon($($arg),+)
+        }
+
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            $scalar($($arg),+)
+        }
+    }};
+}
+
 //////////////////////
 // SIMD for f32/f64 //
 //////////////////////
@@ -4336,230 +4389,62 @@ fn manhattan_f64_batch4_avx512(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
 impl SimdDistance for f32 {
     #[inline]
     fn euclidean_simd(a: &[f32], b: &[f32]) -> f32 {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => euclidean_f32_avx512(a, b),
-                SimdLevel::Avx2 => euclidean_f32_avx2(a, b),
-                SimdLevel::Sse => euclidean_f32_sse(a, b),
-                SimdLevel::Scalar => euclidean_f32_scalar(a, b),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => euclidean_f32_sse(a, b),
-            _ => euclidean_f32_scalar(a, b),
-        }
+        dispatch!(euclidean_f32_avx512, euclidean_f32_avx2, euclidean_f32_sse, euclidean_f32_scalar; a, b)
     }
 
     #[inline]
     fn dot_simd(a: &[f32], b: &[f32]) -> f32 {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => dot_f32_avx512(a, b),
-                SimdLevel::Avx2 => dot_f32_avx2(a, b),
-                SimdLevel::Sse => dot_f32_sse(a, b),
-                SimdLevel::Scalar => dot_f32_scalar(a, b),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => dot_f32_sse(a, b),
-            _ => dot_f32_scalar(a, b),
-        }
+        dispatch!(dot_f32_avx512, dot_f32_avx2, dot_f32_sse, dot_f32_scalar; a, b)
     }
 
     #[inline]
     fn euclidean_simd_batch_4(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => euclidean_f32_batch4_avx512(q, y),
-                SimdLevel::Avx2 => euclidean_f32_batch4_avx2(q, y),
-                SimdLevel::Sse => euclidean_f32_batch4_sse(q, y),
-                SimdLevel::Scalar => euclidean_f32_batch4_scalar(q, y),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => euclidean_f32_batch4_sse(q, y),
-            _ => euclidean_f32_batch4_scalar(q, y),
-        }
+        dispatch!(euclidean_f32_batch4_avx512, euclidean_f32_batch4_avx2, euclidean_f32_batch4_sse, euclidean_f32_batch4_scalar; q, y)
     }
 
     #[inline]
     fn dot_simd_batch_4(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => dot_f32_batch4_avx512(q, y),
-                SimdLevel::Avx2 => dot_f32_batch4_avx2(q, y),
-                SimdLevel::Sse => dot_f32_batch4_sse(q, y),
-                SimdLevel::Scalar => dot_f32_batch4_scalar(q, y),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => dot_f32_batch4_sse(q, y),
-            _ => dot_f32_batch4_scalar(q, y),
-        }
+        dispatch!(dot_f32_batch4_avx512, dot_f32_batch4_avx2, dot_f32_batch4_sse, dot_f32_batch4_scalar; q, y)
     }
 
     #[inline]
     fn manhattan_simd_batch_4(q: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => manhattan_f32_batch4_avx512(q, y),
-                SimdLevel::Avx2 => manhattan_f32_batch4_avx2(q, y),
-                SimdLevel::Sse => manhattan_f32_batch4_sse(q, y),
-                SimdLevel::Scalar => manhattan_f32_batch4_scalar(q, y),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => manhattan_f32_batch4_sse(q, y),
-            _ => manhattan_f32_batch4_scalar(q, y),
-        }
+        dispatch!(manhattan_f32_batch4_avx512, manhattan_f32_batch4_avx2, manhattan_f32_batch4_sse, manhattan_f32_batch4_scalar; q, y)
     }
 
     #[inline]
     fn manhattan_simd(a: &[f32], b: &[f32]) -> f32 {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => manhattan_f32_avx512(a, b),
-                SimdLevel::Avx2 => manhattan_f32_avx2(a, b),
-                SimdLevel::Sse => manhattan_f32_sse(a, b),
-                SimdLevel::Scalar => manhattan_f32_scalar(a, b),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => manhattan_f32_sse(a, b),
-            _ => manhattan_f32_scalar(a, b),
-        }
+        dispatch!(manhattan_f32_avx512, manhattan_f32_avx2, manhattan_f32_sse, manhattan_f32_scalar; a, b)
     }
 
     #[inline]
     fn canberra_simd(a: &[f32], b: &[f32]) -> f32 {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => canberra_f32_avx512(a, b),
-                SimdLevel::Avx2 => canberra_f32_avx2(a, b),
-                SimdLevel::Sse => canberra_f32_sse(a, b),
-                SimdLevel::Scalar => canberra_f32_sse(a, b),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => canberra_f32_sse(a, b),
-            _ => canberra_f32_sse(a, b),
-        }
+        dispatch!(canberra_f32_avx512, canberra_f32_avx2, canberra_f32_sse, canberra_f32_sse; a, b)
     }
 
     #[inline]
     fn subtract_simd(a: &[f32], b: &[f32]) -> Vec<f32> {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => subtract_f32_avx512(a, b),
-                SimdLevel::Avx2 => subtract_f32_avx2(a, b),
-                SimdLevel::Sse => subtract_f32_sse(a, b),
-                SimdLevel::Scalar => subtract_f32_scalar(a, b),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => subtract_f32_sse(a, b),
-            _ => subtract_f32_scalar(a, b),
-        }
+        dispatch!(subtract_f32_avx512, subtract_f32_avx2, subtract_f32_sse, subtract_f32_scalar; a, b)
     }
 
     #[inline]
     fn add_simd(a: &[Self], b: &[Self]) -> Vec<Self> {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => add_f32_avx512(a, b),
-                SimdLevel::Avx2 => add_f32_avx2(a, b),
-                SimdLevel::Sse => add_f32_sse(a, b),
-                SimdLevel::Scalar => add_f32_scalar(a, b),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => add_f32_sse(a, b),
-            _ => add_f32_scalar(a, b),
-        }
+        dispatch!(add_f32_avx512, add_f32_avx2, add_f32_sse, add_f32_scalar; a, b)
     }
 
     #[inline]
     fn add_assign_simd(dst: &mut [Self], src: &[Self]) {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => add_assign_f32_avx512(dst, src),
-                SimdLevel::Avx2 => add_assign_f32_avx2(dst, src),
-                SimdLevel::Sse => add_assign_f32_sse(dst, src),
-                SimdLevel::Scalar => add_assign_f32_scalar(dst, src),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => add_assign_f32_sse(dst, src),
-            _ => add_assign_f32_scalar(dst, src),
-        }
+        dispatch!(add_assign_f32_avx512, add_assign_f32_avx2, add_assign_f32_sse, add_assign_f32_scalar; dst, src)
     }
 
     #[inline]
     fn calculate_l2_norm(vec: &[Self]) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => compute_l2_norm_f32_avx512(vec),
-                SimdLevel::Avx2 => compute_l2_norm_f32_avx2(vec),
-                SimdLevel::Sse => compute_l2_norm_f32_sse(vec),
-                SimdLevel::Scalar => compute_l2_norm_f32_scalar(vec),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => compute_l2_norm_f32_sse(vec),
-            _ => compute_l2_norm_f32_scalar(vec),
-        }
+        dispatch!(compute_l2_norm_f32_avx512, compute_l2_norm_f32_avx2, compute_l2_norm_f32_sse, compute_l2_norm_f32_scalar; vec)
     }
 
     #[inline]
     fn calculate_l1_norm(vec: &[Self]) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => compute_l1_norm_f32_avx512(vec),
-                SimdLevel::Avx2 => compute_l1_norm_f32_avx2(vec),
-                SimdLevel::Sse => compute_l1_norm_f32_sse(vec),
-                SimdLevel::Scalar => compute_l1_norm_f32_scalar(vec),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => compute_l1_norm_f32_sse(vec),
-            _ => compute_l1_norm_f32_scalar(vec),
-        }
+        dispatch!(compute_l1_norm_f32_avx512, compute_l1_norm_f32_avx2, compute_l1_norm_f32_sse, compute_l1_norm_f32_scalar; vec)
     }
 }
 
@@ -4570,230 +4455,62 @@ impl SimdDistance for f32 {
 impl SimdDistance for f64 {
     #[inline]
     fn euclidean_simd(a: &[f64], b: &[f64]) -> f64 {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => euclidean_f64_avx512(a, b),
-                SimdLevel::Avx2 => euclidean_f64_avx2(a, b),
-                SimdLevel::Sse => euclidean_f64_sse(a, b),
-                SimdLevel::Scalar => euclidean_f64_scalar(a, b),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => euclidean_f64_sse(a, b),
-            _ => euclidean_f64_scalar(a, b),
-        }
+        dispatch!(euclidean_f64_avx512, euclidean_f64_avx2, euclidean_f64_sse, euclidean_f64_scalar; a, b)
     }
 
     #[inline]
     fn dot_simd(a: &[f64], b: &[f64]) -> f64 {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => dot_f64_avx512(a, b),
-                SimdLevel::Avx2 => dot_f64_avx2(a, b),
-                SimdLevel::Sse => dot_f64_sse(a, b),
-                SimdLevel::Scalar => dot_f64_scalar(a, b),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => dot_f64_sse(a, b),
-            _ => dot_f64_scalar(a, b),
-        }
+        dispatch!(dot_f64_avx512, dot_f64_avx2, dot_f64_sse, dot_f64_scalar; a, b)
     }
 
     #[inline]
     fn euclidean_simd_batch_4(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => euclidean_f64_batch4_avx512(q, y),
-                SimdLevel::Avx2 => euclidean_f64_batch4_avx2(q, y),
-                SimdLevel::Sse => euclidean_f64_batch4_sse(q, y),
-                SimdLevel::Scalar => euclidean_f64_batch4_scalar(q, y),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => euclidean_f64_batch4_sse(q, y),
-            _ => euclidean_f64_batch4_scalar(q, y),
-        }
+        dispatch!(euclidean_f64_batch4_avx512, euclidean_f64_batch4_avx2, euclidean_f64_batch4_sse, euclidean_f64_batch4_scalar; q, y)
     }
 
     #[inline]
     fn dot_simd_batch_4(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => dot_f64_batch4_avx512(q, y),
-                SimdLevel::Avx2 => dot_f64_batch4_avx2(q, y),
-                SimdLevel::Sse => dot_f64_batch4_sse(q, y),
-                SimdLevel::Scalar => dot_f64_batch4_scalar(q, y),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => dot_f64_batch4_sse(q, y),
-            _ => dot_f64_batch4_scalar(q, y),
-        }
+        dispatch!(dot_f64_batch4_avx512, dot_f64_batch4_avx2, dot_f64_batch4_sse, dot_f64_batch4_scalar; q, y)
     }
 
     #[inline]
     fn manhattan_simd_batch_4(q: &[f64], y: [&[f64]; 4]) -> [f64; 4] {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => manhattan_f64_batch4_avx512(q, y),
-                SimdLevel::Avx2 => manhattan_f64_batch4_avx2(q, y),
-                SimdLevel::Sse => manhattan_f64_batch4_sse(q, y),
-                SimdLevel::Scalar => manhattan_f64_batch4_scalar(q, y),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => manhattan_f64_batch4_sse(q, y),
-            _ => manhattan_f64_batch4_scalar(q, y),
-        }
+        dispatch!(manhattan_f64_batch4_avx512, manhattan_f64_batch4_avx2, manhattan_f64_batch4_sse, manhattan_f64_batch4_scalar; q, y)
     }
 
     #[inline]
     fn manhattan_simd(a: &[f64], b: &[f64]) -> f64 {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => manhattan_f64_avx512(a, b),
-                SimdLevel::Avx2 => manhattan_f64_avx2(a, b),
-                SimdLevel::Sse => manhattan_f64_sse(a, b),
-                SimdLevel::Scalar => manhattan_f64_scalar(a, b),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => manhattan_f64_sse(a, b),
-            _ => manhattan_f64_scalar(a, b),
-        }
+        dispatch!(manhattan_f64_avx512, manhattan_f64_avx2, manhattan_f64_sse, manhattan_f64_scalar; a, b)
     }
 
     #[inline]
     fn canberra_simd(a: &[f64], b: &[f64]) -> f64 {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => canberra_f64_avx512(a, b),
-                SimdLevel::Avx2 => canberra_f64_avx2(a, b),
-                SimdLevel::Sse => canberra_f64_sse(a, b),
-                SimdLevel::Scalar => canberra_f64_sse(a, b),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => canberra_f64_sse(a, b),
-            _ => canberra_f64_sse(a, b),
-        }
+        dispatch!(canberra_f64_avx512, canberra_f64_avx2, canberra_f64_sse, canberra_f64_sse; a, b)
     }
 
     #[inline]
     fn subtract_simd(a: &[f64], b: &[f64]) -> Vec<f64> {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => subtract_f64_avx512(a, b),
-                SimdLevel::Avx2 => subtract_f64_avx2(a, b),
-                SimdLevel::Sse => subtract_f64_sse(a, b),
-                SimdLevel::Scalar => subtract_f64_scalar(a, b),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => subtract_f64_sse(a, b),
-            _ => subtract_f64_scalar(a, b),
-        }
+        dispatch!(subtract_f64_avx512, subtract_f64_avx2, subtract_f64_sse, subtract_f64_scalar; a, b)
     }
 
     #[inline]
     fn add_simd(a: &[Self], b: &[Self]) -> Vec<Self> {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => add_f64_avx512(a, b),
-                SimdLevel::Avx2 => add_f64_avx2(a, b),
-                SimdLevel::Sse => add_f64_sse(a, b),
-                SimdLevel::Scalar => add_f64_scalar(a, b),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => add_f64_sse(a, b),
-            _ => add_f64_scalar(a, b),
-        }
+        dispatch!(add_f64_avx512, add_f64_avx2, add_f64_sse, add_f64_scalar; a, b)
     }
 
     #[inline]
     fn add_assign_simd(dst: &mut [Self], src: &[Self]) {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => add_assign_f64_avx512(dst, src),
-                SimdLevel::Avx2 => add_assign_f64_avx2(dst, src),
-                SimdLevel::Sse => add_assign_f64_sse(dst, src),
-                SimdLevel::Scalar => add_assign_f64_scalar(dst, src),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => add_assign_f64_sse(dst, src),
-            _ => add_assign_f64_scalar(dst, src),
-        }
+        dispatch!(add_assign_f64_avx512, add_assign_f64_avx2, add_assign_f64_sse, add_assign_f64_scalar; dst, src)
     }
 
     #[inline]
     fn calculate_l2_norm(vec: &[Self]) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => compute_l2_norm_f64_avx512(vec),
-                SimdLevel::Avx2 => compute_l2_norm_f64_avx2(vec),
-                SimdLevel::Sse => compute_l2_norm_f64_sse(vec),
-                SimdLevel::Scalar => compute_l2_norm_f64_scalar(vec),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => compute_l2_norm_f64_sse(vec),
-            _ => compute_l2_norm_f64_scalar(vec),
-        }
+        dispatch!(compute_l2_norm_f64_avx512, compute_l2_norm_f64_avx2, compute_l2_norm_f64_sse, compute_l2_norm_f64_scalar; vec)
     }
 
     #[inline]
     fn calculate_l1_norm(vec: &[Self]) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            match detect_simd_level() {
-                SimdLevel::Avx512 => compute_l1_norm_f64_avx512(vec),
-                SimdLevel::Avx2 => compute_l1_norm_f64_avx2(vec),
-                SimdLevel::Sse => compute_l1_norm_f64_sse(vec),
-                SimdLevel::Scalar => compute_l1_norm_f64_scalar(vec),
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        match detect_simd_level() {
-            SimdLevel::Sse => compute_l1_norm_f64_sse(vec),
-            _ => compute_l1_norm_f64_scalar(vec),
-        }
+        dispatch!(compute_l1_norm_f64_avx512, compute_l1_norm_f64_avx2, compute_l1_norm_f64_sse, compute_l1_norm_f64_scalar; vec)
     }
 }
 
@@ -5584,25 +5301,7 @@ fn euclidean_bf16_neon(a: &[bf16], b: &[bf16]) -> f32 {
 #[cfg(feature = "bf16")]
 #[inline]
 pub fn euclidean_bf16_simd(a: &[bf16], b: &[bf16]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        match crate::detect_simd_level() {
-            crate::SimdLevel::Avx512 => euclidean_bf16_avx512(a, b),
-            crate::SimdLevel::Avx2 => euclidean_bf16_avx2(a, b),
-            crate::SimdLevel::Sse => euclidean_bf16_sse(a, b),
-            crate::SimdLevel::Scalar => euclidean_bf16_scalar(a, b),
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        euclidean_bf16_neon(a, b)
-    }
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        euclidean_bf16_scalar(a, b)
-    }
+    dispatch_bf16!(euclidean_bf16_avx512, euclidean_bf16_avx2, euclidean_bf16_sse, euclidean_bf16_neon, euclidean_bf16_scalar; a, b)
 }
 
 //////////////////////////
@@ -6007,25 +5706,7 @@ fn euclidean_bf16_f64_neon(a: &[bf16], b: &[f64]) -> f32 {
 #[cfg(feature = "bf16")]
 #[inline]
 pub fn euclidean_bf16_f32_simd(a: &[bf16], b: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        match detect_simd_level() {
-            SimdLevel::Avx512 => euclidean_bf16_f32_avx512(a, b),
-            SimdLevel::Avx2 => euclidean_bf16_f32_avx2(a, b),
-            SimdLevel::Sse => euclidean_bf16_f32_sse(a, b),
-            SimdLevel::Scalar => euclidean_bf16_f32_scalar(a, b),
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        euclidean_bf16_f32_neon(a, b)
-    }
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        euclidean_bf16_f32_scalar(a, b)
-    }
+    dispatch_bf16!(euclidean_bf16_f32_avx512, euclidean_bf16_f32_avx2, euclidean_bf16_f32_sse, euclidean_bf16_f32_neon, euclidean_bf16_f32_scalar; a, b)
 }
 
 /// Euclidean distance: bf16 storage vs f64 query - SIMD dispatcher
@@ -6041,25 +5722,7 @@ pub fn euclidean_bf16_f32_simd(a: &[bf16], b: &[f32]) -> f32 {
 #[cfg(feature = "bf16")]
 #[inline]
 pub fn euclidean_bf16_f64_simd(a: &[bf16], b: &[f64]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        match detect_simd_level() {
-            SimdLevel::Avx512 => euclidean_bf16_f64_avx512(a, b),
-            SimdLevel::Avx2 => euclidean_bf16_f64_avx2(a, b),
-            SimdLevel::Sse => euclidean_bf16_f64_sse(a, b),
-            SimdLevel::Scalar => euclidean_bf16_f64_scalar(a, b),
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        euclidean_bf16_f64_neon(a, b)
-    }
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        euclidean_bf16_f64_scalar(a, b)
-    }
+    dispatch_bf16!(euclidean_bf16_f64_avx512, euclidean_bf16_f64_avx2, euclidean_bf16_f64_sse, euclidean_bf16_f64_neon, euclidean_bf16_f64_scalar; a, b)
 }
 
 ////////////
@@ -6233,25 +5896,7 @@ fn dot_bf16_neon(a: &[bf16], b: &[bf16]) -> f32 {
 #[cfg(feature = "bf16")]
 #[inline]
 pub fn dot_bf16_simd(a: &[bf16], b: &[bf16]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        match crate::detect_simd_level() {
-            crate::SimdLevel::Avx512 => dot_bf16_avx512(a, b),
-            crate::SimdLevel::Avx2 => dot_bf16_avx2(a, b),
-            crate::SimdLevel::Sse => dot_bf16_sse(a, b),
-            crate::SimdLevel::Scalar => dot_bf16_scalar(a, b),
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        dot_bf16_neon(a, b)
-    }
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        dot_bf16_scalar(a, b)
-    }
+    dispatch_bf16!(dot_bf16_avx512, dot_bf16_avx2, dot_bf16_sse, dot_bf16_neon, dot_bf16_scalar; a, b)
 }
 
 //////////////////////////
@@ -6608,25 +6253,7 @@ fn dot_bf16_f64_neon(a: &[bf16], b: &[f64]) -> f32 {
 #[cfg(feature = "bf16")]
 #[inline]
 pub fn dot_bf16_f32_simd(a: &[bf16], b: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        match detect_simd_level() {
-            SimdLevel::Avx512 => dot_bf16_f32_avx512(a, b),
-            SimdLevel::Avx2 => dot_bf16_f32_avx2(a, b),
-            SimdLevel::Sse => dot_bf16_f32_sse(a, b),
-            SimdLevel::Scalar => dot_bf16_f32_scalar(a, b),
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        dot_bf16_f32_neon(a, b)
-    }
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        dot_bf16_f32_scalar(a, b)
-    }
+    dispatch_bf16!(dot_bf16_f32_avx512, dot_bf16_f32_avx2, dot_bf16_f32_sse, dot_bf16_f32_neon, dot_bf16_f32_scalar; a, b)
 }
 
 /// Dot product: bf16 storage vs f64 query - SIMD dispatcher
@@ -6642,25 +6269,7 @@ pub fn dot_bf16_f32_simd(a: &[bf16], b: &[f32]) -> f32 {
 #[cfg(feature = "bf16")]
 #[inline]
 pub fn dot_bf16_f64_simd(a: &[bf16], b: &[f64]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        match detect_simd_level() {
-            SimdLevel::Avx512 => dot_bf16_f64_avx512(a, b),
-            SimdLevel::Avx2 => dot_bf16_f64_avx2(a, b),
-            SimdLevel::Sse => dot_bf16_f64_sse(a, b),
-            SimdLevel::Scalar => dot_bf16_f64_scalar(a, b),
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        dot_bf16_f64_neon(a, b)
-    }
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        dot_bf16_f64_scalar(a, b)
-    }
+    dispatch_bf16!(dot_bf16_f64_avx512, dot_bf16_f64_avx2, dot_bf16_f64_sse, dot_bf16_f64_neon, dot_bf16_f64_scalar; a, b)
 }
 
 ////////////////////
