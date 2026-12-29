@@ -400,17 +400,7 @@ where
 
         let (mut vectors_flat, n, dim) = data.into_row_major();
 
-        let mut norms = if metric == Dist::Cosine {
-            (0..n)
-                .map(|i| {
-                    let start = i * dim;
-                    let end = start + dim;
-                    T::calculate_l2_norm(&vectors_flat[start..end])
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut norms = cosine_row_norms(&vectors_flat, dim, metric);
 
         let max_parallel_depth = (rayon::current_num_threads() as f32).log2().ceil() as usize;
         let mut rng = StdRng::seed_from_u64(seed as u64);
@@ -447,17 +437,7 @@ where
         }
         let original_ids = perm;
 
-        let centers_data_norm = if metric == Dist::Cosine {
-            (0..centers_data.len() / dim)
-                .map(|i| {
-                    let start = i * dim;
-                    let end = start + dim;
-                    T::calculate_l2_norm(&centers_data[start..end])
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let centers_data_norm = cosine_row_norms(&centers_data, dim, metric);
 
         log.finish();
 
@@ -845,11 +825,40 @@ impl<T> BallTreeIndex<T>
 where
     T: AnnSearchFloat,
 {
+    /// Distance from the query to the centre of a node
+    ///
+    /// ### Params
+    ///
+    /// * `query_vec` - The query vector
+    /// * `query_norm` - Its L2 norm, read for cosine only
+    /// * `node` - The node
+    ///
+    /// ### Returns
+    ///
+    /// The distance under the metric of the index
+    #[inline(always)]
+    fn center_distance(&self, query_vec: &[T], query_norm: T, node: &BallNode<T>) -> T {
+        let idx = node.center_idx as usize;
+        // SAFETY: every node owns one row of `centers_data`
+        let center = unsafe {
+            self.centers_data
+                .get_unchecked(idx * self.dim..(idx + 1) * self.dim)
+        };
+        match self.metric {
+            Dist::SquaredEuclidean => T::euclidean_simd(query_vec, center),
+            Dist::Cosine => {
+                let norm = unsafe { *self.centers_data_norm.get_unchecked(idx) };
+                cosine_from_dot(T::dot_simd(query_vec, center), query_norm * norm)
+            }
+            Dist::Manhattan => unreachable!(),
+        }
+    }
+
     /// Query the index
     ///
     /// ### Params
     ///
-    /// * `query_vec` - The vector to query aginst
+    /// * `query_vec` - The vector to query against
     /// * `k` - Number of neighbours to return.
     /// * `search_k` - The budget. How many nodes to maximally visit per given
     ///   query.
@@ -935,49 +944,8 @@ where
                     let left_node = unsafe { self.nodes.get_unchecked(node.child_a as usize) };
                     let right_node = unsafe { self.nodes.get_unchecked(node.child_b as usize) };
 
-                    let left_center_offset = left_node.center_idx as usize * self.dim;
-                    let left_center = unsafe {
-                        self.centers_data
-                            .get_unchecked(left_center_offset..left_center_offset + self.dim)
-                    };
-
-                    let dist_to_left = match self.metric {
-                        Dist::SquaredEuclidean => T::euclidean_simd(query_vec, left_center),
-                        Dist::Cosine => {
-                            let left_norm = unsafe {
-                                *self
-                                    .centers_data_norm
-                                    .get_unchecked(left_node.center_idx as usize)
-                            };
-                            cosine_from_dot(
-                                T::dot_simd(query_vec, left_center),
-                                query_norm * left_norm,
-                            )
-                        }
-                        Dist::Manhattan => unreachable!(),
-                    };
-
-                    let right_center_offset = right_node.center_idx as usize * self.dim;
-                    let right_center = unsafe {
-                        self.centers_data
-                            .get_unchecked(right_center_offset..right_center_offset + self.dim)
-                    };
-
-                    let dist_to_right = match self.metric {
-                        Dist::SquaredEuclidean => T::euclidean_simd(query_vec, right_center),
-                        Dist::Cosine => {
-                            let right_norm = unsafe {
-                                *self
-                                    .centers_data_norm
-                                    .get_unchecked(right_node.center_idx as usize)
-                            };
-                            cosine_from_dot(
-                                T::dot_simd(query_vec, right_center),
-                                query_norm * right_norm,
-                            )
-                        }
-                        Dist::Manhattan => unreachable!(),
-                    };
+                    let dist_to_left = self.center_distance(query_vec, query_norm, left_node);
+                    let dist_to_right = self.center_distance(query_vec, query_norm, right_node);
 
                     let (closer, farther, farther_dist, farther_radius) =
                         if dist_to_left <= dist_to_right {
@@ -1033,14 +1001,7 @@ where
         k: usize,
         search_k: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, search_k);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, search_k)
+        self.query(&row_to_cow(query_row), k, search_k)
     }
 
     /// Generate the kNN graph from self
@@ -1079,13 +1040,8 @@ where
             .collect::<Result<Vec<_>, AnnSearchErrors>>()?;
         progress.finish();
 
-        // Rows come out in storage order; put them back in original order.
-        let mut ordered = vec![(Vec::new(), Vec::new()); self.n];
-        for (internal, res) in results.into_iter().enumerate() {
-            ordered[self.original_ids[internal] as usize] = res;
-        }
-
-        Ok(pack_knn_results(ordered, return_dist))
+        let results = rows_to_input_order(results, &self.original_ids);
+        Ok(pack_knn_results(results, return_dist))
     }
 }
 

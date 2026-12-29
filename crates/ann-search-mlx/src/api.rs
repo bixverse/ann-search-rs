@@ -1,8 +1,8 @@
 //! Public `build_*` / `query_*` wrappers for the MLX indices.
 
 use ann_search_core::query::*;
-use ann_search_core::utils::check_n_samples;
 use ann_search_core::utils::verbosity::QueryProgress;
+use ann_search_core::utils::{check_n_samples, metric_or_default};
 
 use crate::ivf_mlx::*;
 use crate::nndescent_index_mlx::NNDescentIndexMlx;
@@ -37,10 +37,7 @@ pub fn build_exhaustive_index_mlx(
 ) -> Result<ExhaustiveIndexMlx, AnnSearchErrors> {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     let index = ExhaustiveIndexMlx::new(mat.into_row_major(), metric, verbosity)?;
     crate::clear_cache()?;
     Ok(index)
@@ -198,10 +195,7 @@ pub fn build_ivf_index_mlx(
 ) -> Result<IvfIndexMlx, AnnSearchErrors> {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     let index = IvfIndexMlx::build(
         mat.into_row_major(),
         metric,
@@ -313,10 +307,7 @@ pub fn build_knn_graph_mlx(
 ) -> Result<KnnGraphMlx, AnnSearchErrors> {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_NND)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     let graph = crate::nndescent_mlx::build_knn_graph_mlx(
         mat.into_row_major(),
@@ -386,10 +377,7 @@ pub fn build_clustered_knn_graph_mlx(
 ) -> Result<KnnGraphMlx, AnnSearchErrors> {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_NND)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     let graph = crate::clustered_nndescent_mlx::build_clustered_knn_graph_mlx(
         mat.into_row_major(),
@@ -450,10 +438,7 @@ pub fn build_nndescent_index_mlx(
 ) -> Result<NNDescentIndexMlx, AnnSearchErrors> {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_NND)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     let index = NNDescentIndexMlx::build(
         mat.into_row_major(),
@@ -554,10 +539,7 @@ pub fn build_pipnn_index_mlx(
     seed: usize,
     verbosity: Verbosity,
 ) -> Result<PipnnIndexMlx, AnnSearchErrors> {
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     let index = PipnnIndexMlx::build(
         mat.into_row_major(),
         metric,

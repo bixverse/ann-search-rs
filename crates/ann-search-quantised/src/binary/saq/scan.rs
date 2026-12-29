@@ -760,19 +760,6 @@ pub(crate) fn rerank<T: AnnSearchFloat + bytemuck::Pod>(
     k: usize,
 ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
     let store = store.ok_or(AnnSearchErrors::VectorStoreNotAvailable)?;
-    let query_norm = compute_l2_norm(query_vec);
-
-    let mut scored: Vec<(T, usize)> = candidates
-        .into_iter()
-        .map(|(_, idx)| {
-            let d = match metric {
-                Dist::Cosine => store.cosine_distance_to_query(idx, query_vec, query_norm),
-                _ => store.euclidean_distance_to_query(idx, query_vec),
-            };
-            (d, idx)
-        })
-        .collect();
-    scored.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(k);
-    Ok(scored.into_iter().map(|(d, i)| (i, d)).unzip())
+    let ids = candidates.into_iter().map(|(_, idx)| idx);
+    Ok(store.rerank(metric, query_vec, ids, k))
 }

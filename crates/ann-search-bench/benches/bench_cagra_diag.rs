@@ -11,6 +11,9 @@
 //! cargo run --example bench_cagra_diag --release --features gpu,mlx -- \
 //!   --dir /path/to/sift --metric euclidean
 
+#[path = "../examples/commons/mod.rs"]
+mod commons;
+
 use ann_search_rs::cpu::pipnn::{PipnnIndex, PipnnParams};
 use ann_search_rs::gpu::cagra_gpu_search::*;
 use ann_search_rs::mlx::cagra_mlx::*;
@@ -18,12 +21,13 @@ use ann_search_rs::prelude::*;
 use ann_search_rs::utils::KnnValidation;
 use ann_search_rs::*;
 use clap::Parser;
+use commons::drivers::*;
 use cubecl::wgpu::WgpuDevice;
 use cubecl_utils_rs::prelude::*;
 use rand::{rngs::SmallRng, Rng, SeedableRng};
 use rayon::prelude::*;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 /// Command line
@@ -129,12 +133,18 @@ fn recall_dist(
 /// Exact neighbours of `queries`, flat `[n_queries, TRUTH_K]`.
 fn exact(train: &[f32], n: usize, dim: usize, queries: &[f32], metric: &str) -> Vec<u32> {
     let idx = build_exhaustive_index((train, n, dim), metric, Verbosity::Quiet);
-    query_exhaustive_index((queries, queries.len() / dim, dim), &idx, TRUTH_K, false, Verbosity::Quiet)
-        .unwrap()
-        .0
-        .into_iter()
-        .flat_map(|r| r.into_iter().map(|j| j as u32))
-        .collect()
+    query_exhaustive_index(
+        (queries, queries.len() / dim, dim),
+        &idx,
+        TRUTH_K,
+        false,
+        Verbosity::Quiet,
+    )
+    .unwrap()
+    .0
+    .into_iter()
+    .flat_map(|r| r.into_iter().map(|j| j as u32))
+    .collect()
 }
 
 /// One shipped index of [`totals`].
@@ -147,9 +157,32 @@ enum Shipped {
 
 impl Shipped {
     /// Search `queries`, or every indexed row without them.
-    fn search(&mut self, queries: Option<(&[f32], usize, usize)>, k: usize, bw: usize, iters: usize, half: Option<bool>) -> Vec<Vec<usize>> {
-        let g = || Some(CagraGpuSearchParams::new(Some(bw), Some(iters), None, None, half));
-        let m = || Some(CagraMlxSearchParams::new(Some(bw), Some(iters), None, None, half));
+    fn search(
+        &mut self,
+        queries: Option<(&[f32], usize, usize)>,
+        k: usize,
+        bw: usize,
+        iters: usize,
+        half: Option<bool>,
+    ) -> Vec<Vec<usize>> {
+        let g = || {
+            Some(CagraGpuSearchParams::new(
+                Some(bw),
+                Some(iters),
+                None,
+                None,
+                half,
+            ))
+        };
+        let m = || {
+            Some(CagraMlxSearchParams::new(
+                Some(bw),
+                Some(iters),
+                None,
+                None,
+                half,
+            ))
+        };
         let v = Verbosity::Quiet;
         match (self, queries) {
             (Self::CagraWgpu(i), Some(q)) => query_nndescent_index_gpu(q, i, k, g(), false, v),
@@ -181,7 +214,10 @@ fn totals(a: &Args, train: &[f32], n: usize, dim: usize, test: &[f32], nq: usize
     }
     let (truth, _, cols) = read_bin(&truth_path);
     let ev: Vec<usize> = (0..N_SELF_EVAL).map(|i| i * n / N_SELF_EVAL).collect();
-    let ev_q: Vec<f32> = ev.iter().flat_map(|&i| train[i * dim..(i + 1) * dim].to_vec()).collect();
+    let ev_q: Vec<f32> = ev
+        .iter()
+        .flat_map(|&i| train[i * dim..(i + 1) * dim].to_vec())
+        .collect();
     let ev_truth = exact(train, n, dim, &ev_q, &a.metric);
     let mat = (train, n, dim);
     let (m, v) = (a.metric.as_str(), Verbosity::Quiet);
@@ -193,13 +229,35 @@ fn totals(a: &Args, train: &[f32], n: usize, dim: usize, test: &[f32], nq: usize
             let dev = || WgpuDevice::default().into();
             let mut idx = match (g.as_str(), b.as_str()) {
                 ("cagra", "wgpu") => Shipped::CagraWgpu(Box::new(
-                    build_nndescent_index_gpu::<f32>(mat, m, None, None, None, None, None, None, None, 42, v, true, dev()).unwrap(),
+                    build_nndescent_index_gpu::<f32>(
+                        mat,
+                        m,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        42,
+                        v,
+                        true,
+                        dev(),
+                    )
+                    .unwrap(),
                 )),
                 ("cagra", _) => Shipped::CagraMlx(Box::new(
-                    build_nndescent_index_mlx(mat, m, None, None, None, None, None, None, None, 42, v).unwrap(),
+                    build_nndescent_index_mlx(
+                        mat, m, None, None, None, None, None, None, None, 42, v,
+                    )
+                    .unwrap(),
                 )),
-                (_, "wgpu") => Shipped::PipnnWgpu(Box::new(build_pipnn_index_gpu::<f32>(mat, None, m, 42, v, dev()).unwrap())),
-                _ => Shipped::PipnnMlx(Box::new(build_pipnn_index_mlx(mat, None, m, 42, v).unwrap())),
+                (_, "wgpu") => Shipped::PipnnWgpu(Box::new(
+                    build_pipnn_index_gpu::<f32>(mat, None, m, 42, v, dev()).unwrap(),
+                )),
+                _ => Shipped::PipnnMlx(Box::new(
+                    build_pipnn_index_mlx(mat, None, m, 42, v).unwrap(),
+                )),
             };
             println!("BUILD\t{data}\t{g}\t{b}\t{:.2}", t.elapsed().as_secs_f64());
             for mode in &a.modes {
@@ -222,40 +280,15 @@ fn totals(a: &Args, train: &[f32], n: usize, dim: usize, test: &[f32], nq: usize
                         total = total.min(t.elapsed().as_secs_f64());
                         drop(r);
                     }
-                    println!("TOTAL\t{data}\t{g}\t{b}\t{mode}\t{}\t{bw}\t{rec:.4}\t{:.4}\t{count}", a.k, total * 1e3);
+                    println!(
+                        "TOTAL\t{data}\t{g}\t{b}\t{mode}\t{}\t{bw}\t{rec:.4}\t{:.4}\t{count}",
+                        a.k,
+                        total * 1e3
+                    );
                 }
             }
         }
     }
-}
-
-/// Read a `[rows, cols]`-headed binary file as raw words.
-fn read_bin(path: &Path) -> (Vec<u32>, usize, usize) {
-    let bytes = std::fs::read(path).expect("readable dataset file");
-    let words: Vec<u32> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let (rows, cols) = (words[0] as usize, words[1] as usize);
-    (words[2..].to_vec(), rows, cols)
-}
-
-/// Recall@k against the first k ground-truth ids.
-fn recall(truth: &[u32], cols: usize, found: &[Vec<usize>], k: usize) -> f64 {
-    let hits: usize = found
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let t = &truth[i * cols..i * cols + k];
-            row.iter()
-                .take(k)
-                .filter(|&&j| t.contains(&(j as u32)))
-                .count()
-        })
-        .sum();
-    hits as f64 / (found.len() * k) as f64
 }
 
 /// Best of three timed runs after one untimed warm-up.
@@ -394,8 +427,19 @@ fn eps_count(a: &Args, train: &[f32], n: usize, dim: usize, test: &[f32], nq: us
     let (truth, m, cols) = read_bin(&a.dir.join("neighbors.bin"));
     let m = m.min(nq);
     let nnd = build_nndescent_index_gpu::<f32>(
-        (train, n, dim), &a.metric, None, None, None, None, None, None, None, 42,
-        Verbosity::Quiet, true, WgpuDevice::default().into(),
+        (train, n, dim),
+        &a.metric,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        42,
+        Verbosity::Quiet,
+        true,
+        WgpuDevice::default().into(),
     )
     .unwrap();
     let g = Graph {
@@ -408,9 +452,15 @@ fn eps_count(a: &Args, train: &[f32], n: usize, dim: usize, test: &[f32], nq: us
     };
     let ne = N_ENTRY_POINTS;
     let rows: Vec<usize> = (0..N_SELF_EVAL).map(|i| i * n / N_SELF_EVAL).collect();
-    let self_q: Vec<f32> = rows.iter().flat_map(|&i| g.vectors[i * dim..(i + 1) * dim].to_vec()).collect();
+    let self_q: Vec<f32> = rows
+        .iter()
+        .flat_map(|&i| g.vectors[i * dim..(i + 1) * dim].to_vec())
+        .collect();
     let all = self_entry_points(nnd.knn_graph(), |&(p, _)| p, nnd.k, n, ne, 42);
-    let self_e: Vec<u32> = rows.iter().flat_map(|&i| all[i * ne..(i + 1) * ne].to_vec()).collect();
+    let self_e: Vec<u32> = rows
+        .iter()
+        .flat_map(|&i| all[i * ne..(i + 1) * ne].to_vec())
+        .collect();
     let self_t = exact(train, n, dim, &self_q, &a.metric);
     let query_e = nnd.query_entry_points(&test[..m * dim], m, ne);
     let data = a.dir.file_name().unwrap().to_string_lossy().to_string();
@@ -426,12 +476,27 @@ fn eps_count(a: &Args, train: &[f32], n: usize, dim: usize, test: &[f32], nq: us
                     .into_par_iter()
                     .map(|i| {
                         let (qi, ei) = (&q[i * dim..(i + 1) * dim], &e[i * ne..(i + 1) * ne]);
-                        mirror(&g, dim, qi, ei, bw, 3, 3 * bw, cosine, eps.map(|x| (a.k, x)))
+                        mirror(
+                            &g,
+                            dim,
+                            qi,
+                            ei,
+                            bw,
+                            3,
+                            3 * bw,
+                            cosine,
+                            eps.map(|x| (a.k, x)),
+                        )
                     })
                     .collect();
                 let found: Vec<Vec<usize>> = stats
                     .iter()
-                    .map(|s| s.0.iter().take(a.k).map(|&j| g.to_input[j as usize] as usize).collect())
+                    .map(|s| {
+                        s.0.iter()
+                            .take(a.k)
+                            .map(|&j| g.to_input[j as usize] as usize)
+                            .collect()
+                    })
                     .collect();
                 let rec = recall_dist(train, dim, q, t, c, &found, a.k, cosine);
                 let mean = |f: fn(&(Vec<u32>, usize, usize, usize)) -> usize| {
@@ -476,18 +541,41 @@ fn main() {
     if a.shipped {
         let t = Instant::now();
         let idx = build_nndescent_index_mlx(
-            (&train[..], n, dim), &a.metric, None, None, None, None, None, None, None, 42,
+            (&train[..], n, dim),
+            &a.metric,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            42,
             Verbosity::Quiet,
         )
         .unwrap();
-        println!("MLX NN-Descent/CAGRA build {:.1} s", t.elapsed().as_secs_f64());
+        println!(
+            "MLX NN-Descent/CAGRA build {:.1} s",
+            t.elapsed().as_secs_f64()
+        );
         for &bw in &a.beams {
             let p = CagraMlxSearchParams::new(Some(bw), Some(3 * bw), None, None, a.half);
             let (secs, (ids, _)) = time_best(|| {
-                query_nndescent_index_mlx((&test[..], nq, dim), &idx, k, Some(p.clone()), false, Verbosity::Quiet)
-                    .unwrap()
+                query_nndescent_index_mlx(
+                    (&test[..], nq, dim),
+                    &idx,
+                    k,
+                    Some(p.clone()),
+                    false,
+                    Verbosity::Quiet,
+                )
+                .unwrap()
             });
-            println!("shipped mlx beam {bw:>4} qps {:>9.0} recall {:.4}", nq as f64 / secs, recall(&truth, cols, &ids, k));
+            println!(
+                "shipped mlx beam {bw:>4} qps {:>9.0} recall {:.4}",
+                nq as f64 / secs,
+                recall_flat(&truth, cols, &ids, k)
+            );
         }
         return;
     }
@@ -496,46 +584,119 @@ fn main() {
     if a.shipped_wgpu {
         let t = Instant::now();
         let mut idx = build_nndescent_index_gpu::<f32>(
-            (&train[..], n, dim), &a.metric, None, None, None, None, None, None, None, 42,
-            Verbosity::Quiet, true, device.clone(),
+            (&train[..], n, dim),
+            &a.metric,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            42,
+            Verbosity::Quiet,
+            true,
+            device.clone(),
         )
         .unwrap();
-        println!("wgpu NN-Descent/CAGRA build {:.1} s", t.elapsed().as_secs_f64());
+        println!(
+            "wgpu NN-Descent/CAGRA build {:.1} s",
+            t.elapsed().as_secs_f64()
+        );
         for &bw in &a.beams {
             let p = || CagraGpuSearchParams::new(Some(bw), Some(3 * bw), None, None, a.half);
             let (secs, (ids, _)) = time_best(|| {
-                query_nndescent_index_gpu((&test[..], nq, dim), &mut idx, k, Some(p()), false, Verbosity::Quiet)
-                    .unwrap()
+                query_nndescent_index_gpu(
+                    (&test[..], nq, dim),
+                    &mut idx,
+                    k,
+                    Some(p()),
+                    false,
+                    Verbosity::Quiet,
+                )
+                .unwrap()
             });
-            println!("shipped wgpu beam {bw:>4} qps {:>9.0} recall {:.4}", nq as f64 / secs, recall(&truth, cols, &ids, k));
+            println!(
+                "shipped wgpu beam {bw:>4} qps {:>9.0} recall {:.4}",
+                nq as f64 / secs,
+                recall_flat(&truth, cols, &ids, k)
+            );
         }
         return;
     }
     if a.shipped_pipnn {
         let t = Instant::now();
-        let cpu = build_pipnn_index::<f32>((&train[..], n, dim), None, &a.metric, 42, Verbosity::Quiet).unwrap();
+        let cpu =
+            build_pipnn_index::<f32>((&train[..], n, dim), None, &a.metric, 42, Verbosity::Quiet)
+                .unwrap();
         println!("PiPNN CPU build {:.1} s", t.elapsed().as_secs_f64());
         let t = Instant::now();
-        let mlx = build_pipnn_index_mlx((&train[..], n, dim), None, &a.metric, 42, Verbosity::Quiet).unwrap();
+        let mlx =
+            build_pipnn_index_mlx((&train[..], n, dim), None, &a.metric, 42, Verbosity::Quiet)
+                .unwrap();
         println!("PiPNN-MLX build {:.1} s", t.elapsed().as_secs_f64());
         let t = Instant::now();
-        let gpu = build_pipnn_index_gpu::<f32>((&train[..], n, dim), None, &a.metric, 42, Verbosity::Quiet, device.clone()).unwrap();
+        let gpu = build_pipnn_index_gpu::<f32>(
+            (&train[..], n, dim),
+            None,
+            &a.metric,
+            42,
+            Verbosity::Quiet,
+            device.clone(),
+        )
+        .unwrap();
         println!("PiPNN-GPU build {:.1} s", t.elapsed().as_secs_f64());
         for &bw in &a.beams {
             let (secs, (ids, _)) = time_best(|| {
-                query_pipnn_index((&test[..], nq, dim), &cpu, k, Some(bw), false, Verbosity::Quiet).unwrap()
+                query_pipnn_index(
+                    (&test[..], nq, dim),
+                    &cpu,
+                    k,
+                    Some(bw),
+                    false,
+                    Verbosity::Quiet,
+                )
+                .unwrap()
             });
-            println!("pipnn cpu  beam {bw:>4} qps {:>9.0} recall {:.4}", nq as f64 / secs, recall(&truth, cols, &ids, k));
+            println!(
+                "pipnn cpu  beam {bw:>4} qps {:>9.0} recall {:.4}",
+                nq as f64 / secs,
+                recall_flat(&truth, cols, &ids, k)
+            );
             let p = CagraMlxSearchParams::new(Some(bw), Some(3 * bw), None, None, a.half);
             let (secs, (ids, _)) = time_best(|| {
-                query_pipnn_index_mlx((&test[..], nq, dim), &mlx, k, Some(p.clone()), false, Verbosity::Quiet).unwrap()
+                query_pipnn_index_mlx(
+                    (&test[..], nq, dim),
+                    &mlx,
+                    k,
+                    Some(p.clone()),
+                    false,
+                    Verbosity::Quiet,
+                )
+                .unwrap()
             });
-            println!("pipnn mlx  beam {bw:>4} qps {:>9.0} recall {:.4}", nq as f64 / secs, recall(&truth, cols, &ids, k));
+            println!(
+                "pipnn mlx  beam {bw:>4} qps {:>9.0} recall {:.4}",
+                nq as f64 / secs,
+                recall_flat(&truth, cols, &ids, k)
+            );
             let p = || CagraGpuSearchParams::new(Some(bw), Some(3 * bw), None, None, a.half);
             let (secs, (ids, _)) = time_best(|| {
-                query_pipnn_index_gpu((&test[..], nq, dim), &gpu, k, Some(p()), false, Verbosity::Quiet).unwrap()
+                query_pipnn_index_gpu(
+                    (&test[..], nq, dim),
+                    &gpu,
+                    k,
+                    Some(p()),
+                    false,
+                    Verbosity::Quiet,
+                )
+                .unwrap()
             });
-            println!("pipnn wgpu beam {bw:>4} qps {:>9.0} recall {:.4}", nq as f64 / secs, recall(&truth, cols, &ids, k));
+            println!(
+                "pipnn wgpu beam {bw:>4} qps {:>9.0} recall {:.4}",
+                nq as f64 / secs,
+                recall_flat(&truth, cols, &ids, k)
+            );
         }
         return;
     }
@@ -612,9 +773,16 @@ fn main() {
     for g in &graphs {
         let mean_deg = g.graph.iter().filter(|&&x| (x as usize) < n).count() as f64 / n as f64;
         let entries = random_entries(g.medoid, n, nq, n_entry);
-        let mlx =
-            CagraSearchMlx::new(&g.vectors, n, dim, metric, g.graph.clone(), g.degree, g.medoid)
-                .unwrap();
+        let mlx = CagraSearchMlx::new(
+            &g.vectors,
+            n,
+            dim,
+            metric,
+            g.graph.clone(),
+            g.degree,
+            g.medoid,
+        )
+        .unwrap();
         let dim_padded = dim.next_multiple_of(LINE_SIZE);
         let mut vpad = vec![0.0f32; n * dim_padded];
         for i in 0..n {
@@ -628,8 +796,7 @@ fn main() {
         }
         let v_gpu = GpuTensor::<f32>::from_slice(&vpad, vec![n, dim_padded], &client).unwrap();
         drop(vpad);
-        let g_gpu =
-            GpuTensor::<u32>::from_slice(&g.graph, vec![n, g.degree], &client).unwrap();
+        let g_gpu = GpuTensor::<u32>::from_slice(&g.graph, vec![n, g.degree], &client).unwrap();
 
         for &bw in &a.beams {
             let iters = 3 * bw;
@@ -652,14 +819,20 @@ fn main() {
                 .collect();
             let m_found: Vec<Vec<usize>> = stats
                 .iter()
-                .map(|s| s.0.iter().map(|&j| g.to_input[j as usize] as usize).collect())
+                .map(|s| {
+                    s.0.iter()
+                        .map(|&j| g.to_input[j as usize] as usize)
+                        .collect()
+                })
                 .collect();
-            let m_rec = recall(&truth, cols, &m_found, k);
+            let m_rec = recall_flat(&truth, cols, &m_found, k);
             let d_q = stats.iter().map(|s| s.1).sum::<usize>() as f64 / nq as f64;
             let it_q = stats.iter().map(|s| s.2).sum::<usize>() as f64 / nq as f64;
             let in_q = stats.iter().map(|s| s.3).sum::<usize>() as f64 / nq as f64;
 
-            let params = || CagraMlxSearchParams::new(Some(bw), Some(iters), Some(n_entry), Some(expand), None);
+            let params = || {
+                CagraMlxSearchParams::new(Some(bw), Some(iters), Some(n_entry), Some(expand), None)
+            };
             let (secs, (ids, _)) = time_best(|| {
                 mlx.search(&test, nq, k, Some(params()), Some(&entries), 42)
                     .unwrap()
@@ -675,7 +848,7 @@ fn main() {
                     kern,
                     bw,
                     nq as f64 / secs,
-                    recall(&truth, cols, found, k),
+                    recall_flat(&truth, cols, found, k),
                     d_q,
                     it_q,
                     in_q,
@@ -687,7 +860,13 @@ fn main() {
             row("mlx", secs, &found);
 
             if !a.no_wgpu {
-                let gp = CagraGpuSearchParams::new(Some(bw), Some(iters), Some(n_entry), Some(expand), None);
+                let gp = CagraGpuSearchParams::new(
+                    Some(bw),
+                    Some(iters),
+                    Some(n_entry),
+                    Some(expand),
+                    None,
+                );
                 let (secs, (ids, _)) = time_best(|| {
                     cagra_search_batch_gpu(
                         &test,

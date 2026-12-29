@@ -2,7 +2,7 @@
 //! ITQ-PCA hashing and sign-based binarisation.
 
 use ann_search_core::utils::gemm::{clear_upper_vector_state, gemm};
-use ann_search_core::utils::SEED_MIX_32;
+use ann_search_core::utils::{validate_dim, SEED_MIX_32};
 use faer::{Accum, Col, ColRef, Mat, MatRef, Par, Side};
 use num_traits::{Float, FromPrimitive};
 use rand::rngs::StdRng;
@@ -163,47 +163,24 @@ where
         })
         .collect();
 
-    // Orthogonalise the projections via Gram-Schmidt
-    for i in 0..n_orthogonal {
-        let i_base = i * dim;
-
-        // Subtract projection onto all previous vectors
-        for j in 0..i {
-            let j_base = j * dim;
-            let mut dot = T::zero();
-            for d in 0..dim {
-                dot = dot + random_projections[i_base + d] * random_projections[j_base + d];
-            }
-            for d in 0..dim {
-                random_projections[i_base + d] =
-                    random_projections[i_base + d] - dot * random_projections[j_base + d];
+    // Gram-Schmidt over the first `n_orthogonal` rows, unit length for all
+    for i in 0..n_bits {
+        let (done, rest) = random_projections.split_at_mut(i * dim);
+        let row = &mut rest[..dim];
+        if i < n_orthogonal {
+            for prev in done.chunks_exact(dim) {
+                let dot = row
+                    .iter()
+                    .zip(prev)
+                    .fold(T::zero(), |acc, (&x, &p)| acc + x * p);
+                row.iter_mut()
+                    .zip(prev)
+                    .for_each(|(x, &p)| *x = *x - dot * p);
             }
         }
-
-        // Normalise to unit length
-        let mut norm_sq = T::zero();
-        for d in 0..dim {
-            norm_sq = norm_sq + random_projections[i_base + d] * random_projections[i_base + d];
-        }
-        let norm = norm_sq.sqrt();
+        let norm = row.iter().fold(T::zero(), |acc, &x| acc + x * x).sqrt();
         if norm > T::epsilon() {
-            for d in 0..dim {
-                random_projections[i_base + d] = random_projections[i_base + d] / norm;
-            }
-        }
-    }
-
-    for i in n_orthogonal..n_bits {
-        let i_base = i * dim;
-        let mut norm_sq = T::zero();
-        for d in 0..dim {
-            norm_sq = norm_sq + random_projections[i_base + d] * random_projections[i_base + d];
-        }
-        let norm = norm_sq.sqrt();
-        if norm > T::epsilon() {
-            for d in 0..dim {
-                random_projections[i_base + d] = random_projections[i_base + d] / norm;
-            }
+            row.iter_mut().for_each(|x| *x = *x / norm);
         }
     }
 
@@ -695,8 +672,7 @@ where
     let n_bytes = n_bits.div_ceil(8);
     let mut binary = vec![0u8; n_bytes];
 
-    // Centre once, not once per bit: the subtraction used to sit in the
-    // innermost loop and ran `n_bits` times for every dimension.
+    // Centre once, not once per bit
     let centred: Vec<T> = if mean.is_empty() {
         Vec::new()
     } else {
@@ -983,6 +959,36 @@ where
         }
     }
 
+    /// Fit the binariser an init method asks for
+    ///
+    /// ### Params
+    ///
+    /// * `init` - Binarisation method
+    /// * `data` - Row-major vectors, `n * dim`
+    /// * `n` - Number of vectors
+    /// * `dim` - Vector dimensionality
+    /// * `n_bits` - Bits per code; sign-based ignores it and emits `dim` bits
+    /// * `seed` - Random seed
+    ///
+    /// ### Returns
+    ///
+    /// The fitted binariser. Take the code length from [`Self::n_bytes`], not
+    /// from `n_bits`.
+    pub(crate) fn from_init(
+        init: &BinarisationInit,
+        data: &[T],
+        n: usize,
+        dim: usize,
+        n_bits: usize,
+        seed: usize,
+    ) -> Result<Self, AnnSearchErrors> {
+        match init {
+            BinarisationInit::PcaHashing => Self::new_pca_hashing(data, n, dim, n_bits, seed),
+            BinarisationInit::RandomProjections => Self::new_simhash(data, n, dim, n_bits, seed),
+            BinarisationInit::SignBased => Ok(Self::new_sign_based(dim)),
+        }
+    }
+
     /// Length of the codes this binariser emits
     ///
     /// This is the only correct stride for a flattened code array. It is *not*
@@ -1008,18 +1014,11 @@ where
     ///
     /// Binary code as `Vec<u8>`
     pub fn encode(&self, vec: &[T]) -> Result<Vec<u8>, AnnSearchErrors> {
-        if vec.len() != self.dim {
-            return Err(AnnSearchErrors::DimensionMismatch {
-                index_dim: self.dim,
-                query_dim: vec.len(),
-            });
-        }
+        validate_dim(vec.len(), self.dim)?;
 
         match &self.method {
-            BinarisationMethod::SimHash { projections, mean } => {
-                encode_with_projections(vec, projections, mean, self.n_bits, self.dim)
-            }
-            BinarisationMethod::PcaHashing { projections, mean } => {
+            BinarisationMethod::SimHash { projections, mean }
+            | BinarisationMethod::PcaHashing { projections, mean } => {
                 encode_with_projections(vec, projections, mean, self.n_bits, self.dim)
             }
             BinarisationMethod::SignBased => Ok(encode_sign_based(vec, self.dim)),

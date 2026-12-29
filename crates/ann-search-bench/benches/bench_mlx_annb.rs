@@ -7,10 +7,14 @@
 //! cargo run --example bench_mlx_annb --release --features gpu,mlx -- \
 //!   --dir /path/to/fashion --metric euclidean --k 10
 
+#[path = "../examples/commons/mod.rs"]
+mod commons;
+
 use ann_search_rs::*;
 use clap::Parser;
+use commons::drivers::*;
 use cubecl::wgpu::WgpuDevice;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 /// Number of warm query runs timed after the cold one.
@@ -28,54 +32,6 @@ struct Args {
     /// Neighbours per query
     #[arg(long, default_value_t = 10)]
     k: usize,
-}
-
-/// Read a `[rows, cols]`-headed binary file.
-///
-/// ### Params
-///
-/// * `path` - File to read
-///
-/// ### Returns
-///
-/// `(raw little-endian words, rows, cols)`
-fn read_bin(path: &Path) -> (Vec<u32>, usize, usize) {
-    let bytes = std::fs::read(path).expect("readable dataset file");
-    let words: Vec<u32> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let (rows, cols) = (words[0] as usize, words[1] as usize);
-    (words[2..].to_vec(), rows, cols)
-}
-
-/// Recall@k against the first k ground-truth ids.
-///
-/// ### Params
-///
-/// * `truth` - Ground-truth ids, `cols` per row
-/// * `cols` - Width of the ground-truth rows
-/// * `found` - Returned neighbours per query
-/// * `k` - Neighbours compared
-///
-/// ### Returns
-///
-/// Mean recall
-fn recall(truth: &[u32], cols: usize, found: &[Vec<usize>], k: usize) -> f64 {
-    let hits: usize = found
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let t = &truth[i * cols..i * cols + k];
-            row.iter()
-                .take(k)
-                .filter(|&&j| t.contains(&(j as u32)))
-                .count()
-        })
-        .sum();
-    hits as f64 / (found.len() * k) as f64
 }
 
 /// Time a cold query then `WARM_RUNS` warm ones.
@@ -124,7 +80,7 @@ fn row(
         build,
         q.0,
         q.1,
-        recall(truth, cols, &q.2, k)
+        recall_flat(truth, cols, &q.2, k)
     );
 }
 

@@ -11,14 +11,15 @@ use std::marker::PhantomData;
 use std::time::Instant;
 use thousands::*;
 
-use crate::prelude::*;
 use crate::hnsw_quantised::build::*;
 use crate::hnsw_quantised::codec::*;
 use crate::hnsw_quantised::flat_graph::*;
+use crate::prelude::*;
 use crate::sq8u_codec::*;
 use crate::uniform_quant::*;
 use ann_search_core::utils::graph_utils::*;
 use ann_search_core::utils::heap_structs::BoundedMaxHeap;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 use ann_search_core::utils::{pack_knn_results, prefetch_read};
 
@@ -394,13 +395,7 @@ where
         k: usize,
         ef_search: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, ef_search);
-        }
-        let owned: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&owned, k, ef_search)
+        self.query(&row_to_cow(query_row), k, ef_search)
     }
 
     /// Number of stored vectors.
@@ -678,7 +673,7 @@ where
         let start = Instant::now();
         // The float vectors are not retained: everything downstream of here
         // works on codes. Re-ranking against the originals is the caller's
-        // job until the refiner lands.
+        // job.
         let codec = Sq8uCodec::from_owned(flat, n, dim, *metric, quant_params)?;
         if verbosity.detailed_verbosity() {
             println!(

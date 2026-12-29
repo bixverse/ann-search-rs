@@ -1,7 +1,7 @@
 //! Shared primitives for NN-Descent-style flat kNN graphs.
 //!
-//! Both the CPU NN-Descent build (`src/cpu/nndescent.rs`) and Relative
-//! NN-Descent (`src/cpu/rnn_descent.rs`) operate on the same layout: a flat
+//! Both the CPU NN-Descent build and Relative
+//! NN-Descent operate on the same layout: a flat
 //! `Vec<Neighbour<T>>` of size `n * k`, sorted by distance ascending per
 //! node, with unused trailing slots marked by [`SENTINEL_PID`]. Updates flow
 //! through radix-sorted [`Update<T>`] batches applied lock-free via

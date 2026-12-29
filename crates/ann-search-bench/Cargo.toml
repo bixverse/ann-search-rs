@@ -31,7 +31,6 @@ faer.workspace = true
 half.workspace = true
 num-traits.workspace = true
 rand.workspace = true
-rand_distr.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 tempfile.workspace = true
@@ -49,11 +48,6 @@ required-features = ["gpu"]
 name = "bench_mlx_annb"
 path = "benches/bench_mlx_annb.rs"
 required-features = ["gpu", "mlx"]
-
-[[example]]
-name = "bench_mlx_exhaustive"
-path = "benches/bench_mlx_exhaustive.rs"
-required-features = ["gpu", "mlx", "synthetic"]
 
 [[example]]
 name = "bench_mlx_ivf"
@@ -78,11 +72,6 @@ required-features = ["gpu", "mlx", "synthetic"]
 [[example]]
 name = "bench_mlx_nndescent"
 path = "benches/bench_mlx_nndescent.rs"
-required-features = ["gpu", "mlx", "synthetic"]
-
-[[example]]
-name = "bench_mlx_nndescent_index"
-path = "benches/bench_mlx_nndescent_index.rs"
 required-features = ["gpu", "mlx", "synthetic"]
 
 [[example]]
@@ -143,15 +132,6 @@ name = "gridsearch_rabitq"
 required-features = ["binary"]
 
 [[example]]
-name = "gridsearch_store_encoding"
-required-features = ["binary"]
-
-[[example]]
-name = "bench_store_kernels"
-path = "benches/bench_store_kernels.rs"
-required-features = ["binary"]
-
-[[example]]
 name = "gridsearch_tq"
 required-features = ["binary"]
 
@@ -191,16 +171,8 @@ name = "bench_ivf_batch"
 path = "benches/bench_ivf_batch.rs"
 
 [[example]]
-name = "bench_kmeans_algos"
-path = "benches/bench_kmeans_algos.rs"
-
-[[example]]
 name = "profile_hnsw"
 path = "benches/profile_hnsw.rs"
-
-[[example]]
-name = "profile_kmeans"
-path = "benches/profile_kmeans.rs"
 
 [[example]]
 name = "profile_pipnn"
@@ -209,30 +181,6 @@ path = "benches/profile_pipnn.rs"
 [[example]]
 name = "profile_vamana"
 path = "benches/profile_vamana.rs"
-
-[[example]]
-name = "profile_nnd_query"
-path = "benches/profile_nnd_query.rs"
-
-[[example]]
-name = "profile_pq_query"
-path = "benches/profile_pq_query.rs"
-required-features = ["quantised"]
-
-[[example]]
-name = "bench_saq"
-path = "benches/bench_saq.rs"
-required-features = ["binary"]
-
-[[example]]
-name = "profile_saq"
-path = "benches/profile_saq.rs"
-required-features = ["binary"]
-
-[[example]]
-name = "profile_zoom_sq"
-path = "benches/profile_zoom_sq.rs"
-required-features = ["quantised"]
 
 ##################
 # Other examples #

@@ -10,16 +10,18 @@
 
 use faer::{Accum, MatMut, MatRef, Par, RowRef};
 use rayon::prelude::*;
-use thousands::*;
+use thousands::Separable;
 
-use crate::prelude::*;
-use ann_search_core::utils::fix_neg_dist;
 use crate::cell_scaled_quant::*;
+use crate::prelude::*;
+use crate::utils::resolve_nprobe;
 use ann_search_core::utils::gemm::gemm;
 use ann_search_core::utils::heap_structs::{push_l2_from_dots, BoundedMaxHeap};
+use ann_search_core::utils::k_means_utils::train_ivf_centroids;
 use ann_search_core::utils::k_means_utils::*;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
-use ann_search_core::utils::{pack_knn_results, permute_rows_in_place};
+use ann_search_core::utils::{pack_knn_results, permute_rows_in_place, rows_to_input_order};
 use std::time::Instant;
 
 /// One cell's encoded rows: codes and ids of the coded rows, then the exact
@@ -229,28 +231,16 @@ where
                 .for_each(|chunk| normalise_vector(chunk));
         }
 
-        let n_train = (256 * nlist).min(250_000).min(n).max(1);
-        let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
-        let start = Instant::now();
-        let mut centroids = train_centroids(
-            &training_data,
+        let (mut centroids, _) = train_ivf_centroids(
+            &vectors_flat,
             dim,
-            n_train,
+            n,
             nlist,
             &metric,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        drop(training_data);
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
         if metric == Dist::Cosine {
             centroids
                 .par_chunks_mut(dim)
@@ -417,8 +407,7 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        let q: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&q, k, nprobe)
+        self.query(&row_to_cow(query_row), k, nprobe)
     }
 
     /// Query a batch of vectors.
@@ -453,7 +442,7 @@ where
         let progress = QueryProgress::new("IVF-ZoomSQ8 index", nq, false, verbosity);
         let results = if nq >= BATCH_MIN_QUERIES {
             let cosine = self.metric == Dist::Cosine;
-            let nprobe = self.resolve_nprobe(nprobe);
+            let nprobe = resolve_nprobe(nprobe, self.nlist);
             let kk = k.min(self.n);
             let c_sq = self.centroid_sq();
             let probes: Vec<Vec<usize>> = queries
@@ -499,13 +488,6 @@ where
         };
         progress.finish();
         Ok(pack_knn_results(results, return_dist))
-    }
-
-    /// `nprobe` with its default applied, capped at `nlist`.
-    fn resolve_nprobe(&self, nprobe: Option<usize>) -> usize {
-        nprobe
-            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
-            .min(self.nlist)
     }
 
     /// Probed cells of a query, nearest first.
@@ -689,13 +671,14 @@ where
         }
     }
 
-    /// Sort a heap and map it to original ids and distances in the metric.
-    fn finish(&self, mut out: Vec<(T, usize)>) -> (Vec<usize>, Vec<T>) {
+    /// Keep the `k` nearest, sorted, as original ids and distances in the metric.
+    fn finish(&self, mut out: Vec<(T, usize)>, k: usize) -> (Vec<usize>, Vec<T>) {
         out.sort_unstable_by(|a, b| {
             a.0.partial_cmp(&b.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.1.cmp(&b.1))
         });
+        out.truncate(k);
         let half = T::from_f64(0.5).unwrap();
         out.into_iter()
             .map(|(s, i)| {
@@ -722,7 +705,7 @@ where
     ///
     /// Tuple of `(original indices, distances)`, nearest first
     fn search(&self, q: &[T], k: usize, nprobe: Option<usize>) -> (Vec<usize>, Vec<T>) {
-        let nprobe = self.resolve_nprobe(nprobe);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k = k.min(self.n);
         let mut heap = BoundedMaxHeap::new(k);
         let mut qr = vec![T::zero(); self.dim];
@@ -736,7 +719,7 @@ where
             .copied()
             .zip(heap.ids().iter().copied())
             .collect();
-        self.finish(out)
+        self.finish(out, k)
     }
 
     /// Batched search over queries supplied by index.
@@ -915,18 +898,12 @@ where
                     .map(|(bi, (&qi, heap))| {
                         progress.tick();
                         let q = &s.q_block[bi * dim..(bi + 1) * dim];
-                        let mut out: Vec<(T, usize)> = heap
+                        let out: Vec<(T, usize)> = heap
                             .ids()
                             .iter()
                             .map(|&id| (self.exact_dist(q, id, &mut s.qr, &mut s.w_tile), id))
                             .collect();
-                        out.sort_unstable_by(|a, b| {
-                            a.0.partial_cmp(&b.0)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                                .then(a.1.cmp(&b.1))
-                        });
-                        out.truncate(k);
-                        let (ids, dists) = self.finish(out);
+                        let (ids, dists) = self.finish(out, k);
                         (qi, ids, dists)
                     })
                     .collect()
@@ -994,22 +971,15 @@ where
             |i, out| self.decode_into(i, out),
             None,
             k,
-            self.resolve_nprobe(nprobe),
+            resolve_nprobe(nprobe, self.nlist),
             &progress,
         );
         progress.finish();
 
-        let mut indices = vec![Vec::new(); self.n];
-        let mut dists = return_dist.then(|| vec![Vec::new(); self.n]);
-        for (i, (idx, d)) in results.into_iter().enumerate() {
-            let orig = self.original_ids[i] as usize;
-            indices[orig] = idx;
-            if let Some(ref mut fd) = dists {
-                fd[orig] = d;
-            }
-        }
-        fix_neg_dist(&mut dists);
-        (indices, dists)
+        pack_knn_results(
+            rows_to_input_order(results, &self.original_ids),
+            return_dist,
+        )
     }
 
     /// Returns the size of the index in bytes

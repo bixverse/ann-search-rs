@@ -3,11 +3,12 @@
 use faer::RowRef;
 use rayon::prelude::*;
 
-use crate::prelude::*;
 use crate::pq_search::*;
+use crate::prelude::*;
 use crate::quantisers::*;
 use ann_search_core::utils::k_means_utils::sample_vectors;
 use ann_search_core::utils::pack_knn_results;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 
 /// Exhaustive PQ index
@@ -349,14 +350,7 @@ where
         query_row: RowRef<T>,
         k: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k)
+        self.query(&row_to_cow(query_row), k)
     }
 
     /// Generate kNN graph from vectors stored in the index
@@ -412,10 +406,6 @@ where
     }
 }
 
-///////////
-// Tests //
-///////////
-
 /////////////
 // IndexIo //
 /////////////
@@ -438,26 +428,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{create_simple_dataset, flat, noisy_matrix};
     use approx::assert_relative_eq;
     use faer::Mat;
-
-    fn create_simple_dataset() -> Mat<f32> {
-        let mut data = Vec::new();
-        // Create 6 vectors of 32 dimensions
-        // First 3 near origin
-        for i in 0..3 {
-            for j in 0..32 {
-                data.push(i as f32 * 0.1 + j as f32 * 0.01);
-            }
-        }
-        // Next 3 far from origin
-        for i in 0..3 {
-            for j in 0..32 {
-                data.push(10.0 + i as f32 * 0.1 + j as f32 * 0.01);
-            }
-        }
-        Mat::from_fn(6, 32, |i, j| data[i * 32 + j])
-    }
 
     #[test]
     fn test_build_euclidean() {
@@ -872,24 +845,6 @@ mod tests {
             saw_a_real_distance,
             "fixture is degenerate: every neighbour sits at cosine distance ~0"
         );
-    }
-
-    /// Deterministic pseudo-random rows with no exact distance ties
-    fn noisy_matrix(n: usize, dim: usize, seed: u64) -> Mat<f32> {
-        let mut state = seed;
-        Mat::from_fn(n, dim, |_, _| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((state >> 33) as f32 / (1u64 << 31) as f32) - 0.5
-        })
-    }
-
-    /// Row-major copy of a matrix
-    fn flat(mat: &Mat<f32>) -> Vec<f32> {
-        (0..mat.nrows())
-            .flat_map(|i| (0..mat.ncols()).map(move |j| mat[(i, j)]))
-            .collect()
     }
 
     /// Blocks of queries against code tiles have to give the same answer as

@@ -24,6 +24,7 @@ use ann_search_core::utils::e_means::{
     scheduled_alpha, split_rng, CHECK_UNUSED_EVERY, INIT_USAGE,
 };
 use ann_search_core::utils::k_means_utils::*;
+use ann_search_core::utils::metric_or_default;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
@@ -653,10 +654,7 @@ pub fn k_means_clusters_mlx(
     seed: usize,
     verbosity: Verbosity,
 ) -> Result<(faer::Mat<f32>, Vec<u32>), AnnSearchErrors> {
-    let metric = parse_ann_dist(dist).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist);
     let (data, n, dim) = data.into_row_major();
     let s = Stream::default_gpu();
     let centroids = train_centroids_mlx(

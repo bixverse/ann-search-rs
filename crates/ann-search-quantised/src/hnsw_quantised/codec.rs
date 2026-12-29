@@ -160,3 +160,25 @@ where
     /// The approximate distance under this codec's metric
     fn finalise(&self, score: T) -> T;
 }
+
+/// Turn an estimated squared Euclidean distance into the reported one.
+///
+/// On unit rows the squared distance is twice the cosine distance. An estimate
+/// can dip below zero for a vertex on the query, so it is clamped.
+///
+/// ### Params
+///
+/// * `metric` - Metric of the index
+/// * `score` - Estimated squared distance
+///
+/// ### Returns
+///
+/// The distance in the metric
+#[inline]
+pub(crate) fn finalise_sq_dist<T: AnnSearchFloat>(metric: Dist, score: T) -> T {
+    let clamped = if score < T::zero() { T::zero() } else { score };
+    match metric {
+        Dist::Cosine => clamped / (T::one() + T::one()),
+        _ => clamped,
+    }
+}

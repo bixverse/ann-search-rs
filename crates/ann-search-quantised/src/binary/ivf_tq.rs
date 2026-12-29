@@ -25,22 +25,24 @@
 use bytemuck::Pod;
 use faer::RowRef;
 use rayon::prelude::*;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::path::Path;
-use thousands::*;
 
 use crate::binary::turboquant::dists::{prepare_scalar_scoring, VectorDistanceTurboQuant};
 use crate::binary::turboquant::pack::{repack, BlockedLayout};
 use crate::binary::turboquant::quantiser::{
     TurboQuantEncoder, TurboQuantQuantiser, TurboQuantStorage,
 };
-use crate::binary::turboquant::search::{build_query_lut, score_into_heaps, QueryLut, TopK};
+use crate::binary::turboquant::search::{encode_four, pad_luts, score_into_heaps, TopK};
 use crate::binary::vec_store::*;
 use crate::prelude::*;
+use crate::utils::{normalise_rows, normalised_query, resolve_nprobe, top_k_heap};
+use ann_search_core::utils::k_means_utils::train_ivf_centroids;
 use ann_search_core::utils::k_means_utils::*;
-use ann_search_core::utils::pack_knn_results;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
-use std::time::Instant;
+use ann_search_core::utils::{pack_knn_results, validate_dim};
 
 /// One cluster's blocked SIMD layout (2-bit / 4-bit only).
 #[cfg_attr(feature = "serialise", derive(serde::Serialize, serde::Deserialize))]
@@ -185,90 +187,35 @@ where
 
         let (vectors_flat, n, dim) = data.into_row_major();
 
-        // original L2 norms; used for cluster assignment (Cosine) and routing.
-        let norms: Vec<T> = (0..n)
-            .map(|i| compute_l2_norm(&vectors_flat[i * dim..(i + 1) * dim]))
-            .collect();
-
-        // vectors used for clustering: unit-normalised for Cosine, raw for
-        // squared euclidean.
-
         let nlist = nlist.unwrap_or((n as f32).sqrt() as usize).max(1);
 
-        let cluster_norms = if metric == Dist::Cosine {
-            vec![T::one(); n]
-        } else {
-            norms.clone()
-        };
-
-        // subsample for centroid training when the data set is large.
-        let n_train = (256 * nlist).min(250_000).min(n).max(1);
-        let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
-
-        let start = Instant::now();
-        let mut centroids = train_centroids(
-            &training_data,
+        let (mut centroids, _) = train_ivf_centroids(
+            &vectors_flat,
             dim,
-            n_train,
+            n,
             nlist,
             &metric,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
-        drop(training_data);
 
-        // normalise centroids for Cosine so routing dots are cosine similarities.
         if metric == Dist::Cosine {
-            for c in 0..nlist {
-                let start = c * dim;
-                let end = start + dim;
-                let norm = compute_l2_norm(&centroids[start..end]);
-                if norm > T::epsilon() {
-                    for x in &mut centroids[start..end] {
-                        *x /= norm;
-                    }
-                }
-            }
+            normalise_rows(&mut centroids, dim);
         }
-
-        let centroids_norm: Vec<T> = (0..nlist)
-            .map(|i| compute_l2_norm(&centroids[i * dim..(i + 1) * dim]))
-            .collect();
-
-        // Cosine routes on unit rows; that copy lives only for the assignment,
-        // the encoder below takes the raw rows.
-        let assignments = if metric == Dist::Cosine {
-            let mut unit = vectors_flat.clone();
-            unit.par_chunks_mut(dim)
-                .zip(norms.par_iter())
-                .for_each(|(v, &norm)| {
-                    if norm > T::epsilon() {
-                        v.iter_mut().for_each(|x| *x /= norm);
-                    }
-                });
+        let centroids_norm: Vec<T> = centroids.chunks_exact(dim).map(compute_l2_norm).collect();
+        let assignments = {
+            // Cosine routes on unit rows. That copy lives only for this block,
+            // the encoder below takes the raw rows.
+            let mut routing_rows = Cow::Borrowed(&vectors_flat);
+            if metric == Dist::Cosine {
+                normalise_rows(routing_rows.to_mut(), dim);
+            }
+            // Only read under cosine
+            let unit_norms = vec![T::one(); n];
             assign_all_parallel(
-                &unit,
-                &cluster_norms,
-                dim,
-                n,
-                &centroids,
-                &centroids_norm,
-                nlist,
-                &metric,
-            )
-        } else {
-            assign_all_parallel(
-                &vectors_flat,
-                &cluster_norms,
+                &routing_rows,
+                &unit_norms,
                 dim,
                 n,
                 &centroids,
@@ -285,21 +232,15 @@ where
             TurboQuantQuantiser::new((vectors_flat, n, dim), &metric, bits, seed as u64)?;
         let bits = quantiser.storage.bits;
 
-        // per-vector raw norms and dot-corrections reordered into CSR slot order for the kernels.
-        let norms_f32_csr: Vec<f32> = (0..n)
-            .map(|s| {
-                quantiser.storage.norms[vector_indices[s] as usize]
-                    .to_f32()
-                    .unwrap()
-            })
-            .collect();
-        let corrections_f32_csr: Vec<f32> = (0..n)
-            .map(|s| {
-                quantiser.storage.corrections[vector_indices[s] as usize]
-                    .to_f32()
-                    .unwrap()
-            })
-            .collect();
+        // The kernels read these in CSR slot order
+        let to_csr = |values: &[T]| -> Vec<f32> {
+            vector_indices
+                .iter()
+                .map(|&id| values[id as usize].to_f32().unwrap())
+                .collect()
+        };
+        let norms_f32_csr = to_csr(&quantiser.storage.norms);
+        let corrections_f32_csr = to_csr(&quantiser.storage.corrections);
 
         // Per-cluster blocked layouts for 2/4-bit. 3-bit scores via the scalar
         // path over the global storage and needs no blocked layout.
@@ -322,14 +263,10 @@ where
 
                 // Throwaway storage purely to drive `repack`; only packed_codes,
                 // n, bits, and dim are read, so norms and corrections are left empty.
-
-                let norms: Vec<T> = Vec::new();
-                let corrections: Vec<T> = Vec::new();
-
                 let cell = TurboQuantStorage {
                     packed_codes: packed,
-                    norms,
-                    corrections,
+                    norms: Vec::<T>::new(),
+                    corrections: Vec::new(),
                     dim,
                     bits,
                     bytes_per_vec,
@@ -433,37 +370,9 @@ where
     /// and the walk keeps going until `>= k` reachable vectors are covered,
     /// so the query never short-returns due to small cells.
     fn probed_clusters(&self, query_vec: &[T], nprobe: usize, k: usize) -> Vec<usize> {
-        let query_normalised: Vec<T> = match self.metric {
-            Dist::Cosine => {
-                let norm = compute_l2_norm(query_vec);
-                if norm > T::epsilon() {
-                    query_vec.iter().map(|&x| x / norm).collect()
-                } else {
-                    query_vec.to_vec()
-                }
-            }
-            Dist::SquaredEuclidean => query_vec.to_vec(),
-            Dist::Manhattan => unreachable!("Manhattan rejected at construction"),
-        };
-
-        let mut cluster_dists = self.get_centroids_prenorm(&query_normalised, nprobe);
+        let query = normalised_query(query_vec, self.metric);
+        let mut cluster_dists = self.get_centroids_prenorm(&query, nprobe);
         select_probed_clusters(&mut cluster_dists, &self.cluster_offsets, nprobe, k)
-    }
-
-    /// Default `nprobe` is `sqrt(nlist)`, clamped to `nlist`.
-    ///
-    /// ### Params
-    ///
-    /// * `nprobe` - Optional number of n_probes
-    ///
-    /// ### Returns
-    ///
-    /// The number of clusters to probe
-    #[inline]
-    fn resolve_nprobe(&self, nprobe: Option<usize>) -> usize {
-        nprobe
-            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
-            .min(self.nlist)
     }
 
     /// Approximate k nearest neighbours for a query.
@@ -484,77 +393,34 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        let nprobe = self.resolve_nprobe(nprobe);
+        validate_dim(query_vec.len(), self.dim)?;
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k = k.min(self.n);
         if k == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
 
         let probed = self.probed_clusters(query_vec, nprobe, k);
+        if self.bits != 3 {
+            let mut res = self.query_four(&[query_vec], probed, k, None)?;
+            return Ok(res.remove(0));
+        }
 
+        // Scalar bit-plane scan over the probed cells' vectors
         let eq = self.quantiser.encode_query(query_vec)?;
         let (q_rot_f32, levels_f32) = prepare_scalar_scoring(&eq, &self.quantiser.encoder);
-
-        if self.bits == 3 {
-            // Scalar bit-plane scan over the probed cells' vectors.
-            let mut heap: BinaryHeap<(OrderedFloat<T>, usize)> = BinaryHeap::with_capacity(k + 1);
-            for &c in &probed {
-                for s in self.cluster_offsets[c] as usize..self.cluster_offsets[c + 1] as usize {
-                    let orig = self.vector_indices[s] as usize;
-                    let dist = self.turboquant_dist(&eq, &q_rot_f32, &levels_f32, orig);
-                    if heap.len() < k {
-                        heap.push((OrderedFloat(dist), orig));
-                    } else if dist < heap.peek().unwrap().0 .0 {
-                        heap.pop();
-                        heap.push((OrderedFloat(dist), orig));
-                    }
-                }
-            }
-            let mut results: Vec<_> = heap.into_iter().collect();
-            results.sort_unstable();
-            let (distances, indices): (Vec<T>, Vec<usize>) =
-                results.into_iter().map(|(d, i)| (d.0, i)).unzip();
-            return Ok((indices, distances));
-        }
-
-        // 2/4-bit: fused scan into one persistent heap, accumulating across the
-        // probed cells via per-cell `base_index`.
-        let lut = build_query_lut(&q_rot_f32, &levels_f32, self.bits, self.dim)?;
-        let lut_refs: [&QueryLut; 4] = [&lut, &lut, &lut, &lut];
-        let qn = eq.query_norm.to_f32().unwrap();
-        let blocked = self.blocked.as_ref().expect("blocked present for 2/4-bit");
-
-        let mut heaps = vec![TopK::new(k.max(1))];
-        for &c in &probed {
-            let off = self.cluster_offsets[c] as usize;
-            let end = self.cluster_offsets[c + 1] as usize;
-            let csize = end - off;
-            if csize == 0 {
-                continue;
-            }
-            let cb = &blocked[c];
-            score_into_heaps(
-                &lut_refs,
-                &cb.data,
-                csize,
-                cb.n_blocks,
-                &self.norms_f32_csr[off..end],
-                &self.corrections_f32_csr[off..end],
-                [qn; 4],
-                self.metric,
-                1,
-                off as u32,
-                &mut heaps,
-            );
-        }
-
-        let (csr_idx, dists_f32) = heaps.pop().unwrap().into_sorted(qn, self.metric);
-        let indices = csr_idx
-            .iter()
-            .map(|&s| self.vector_indices[s as usize] as usize)
-            .collect();
-        let distances = dists_f32.iter().map(|&d| T::from_f32(d).unwrap()).collect();
-        Ok((indices, distances))
+        let ids = probed.iter().flat_map(|&c| {
+            self.vector_indices
+                [self.cluster_offsets[c] as usize..self.cluster_offsets[c + 1] as usize]
+                .iter()
+                .map(|&id| id as usize)
+        });
+        let heap = top_k_heap(ids, k, |id| {
+            self.turboquant_dist(&eq, &q_rot_f32, &levels_f32, id)
+        });
+        let mut results = heap.into_vec();
+        results.sort_unstable();
+        Ok(results.into_iter().map(|(d, i)| (i, d.0)).unzip())
     }
 
     /// Approximate k nearest neighbours for a query row.
@@ -574,61 +440,76 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, nprobe);
-        }
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, nprobe)
+        self.query(&row_to_cow(query_row), k, nprobe)
     }
 
-    /// Re-rank approximate candidates with exact distances from the store.
+    /// Score up to four queries against the given cells in one fused scan
+    /// (2/4-bit only)
     ///
     /// ### Params
     ///
-    /// * `vector_store` - The internal vector store
-    /// * `query_vec` - The query vector
-    /// * `candidates` - Indices of the candidates
-    /// * `k` - Number of neighbours to return
+    /// * `queries` - One to four queries
+    /// * `probed` - Cells to scan for all of them, in scan order
+    /// * `k_search` - Candidates to collect per query
+    /// * `rerank` - Vector store and neighbours to keep for exact re-ranking,
+    ///   `None` returns the estimates
     ///
     /// ### Returns
     ///
-    /// `(indices, distances)` of the re-ranked data.
-    fn rerank_candidates(
+    /// `(indices, distances)` per query, nearest-first
+    fn query_four(
         &self,
-        vector_store: &VectorStore<T>,
-        query_vec: &[T],
-        candidates: &[usize],
-        k: usize,
-    ) -> (Vec<usize>, Vec<T>) {
-        let query_norm = match self.metric {
-            Dist::Cosine => compute_l2_norm(query_vec),
-            _ => T::one(),
-        };
+        queries: &[&[T]],
+        probed: impl IntoIterator<Item = usize>,
+        k_search: usize,
+        rerank: Option<(&VectorStore<T>, usize)>,
+    ) -> KnnBatchResult<T> {
+        let blocked = self.blocked.as_ref().expect("blocked present for 2/4-bit");
+        let (luts, qnorms) = encode_four(&self.quantiser, queries)?;
+        let lut_refs = pad_luts(&luts);
 
-        let mut scored: Vec<(T, usize)> = candidates
-            .iter()
-            .map(|&idx| {
-                let dist = match self.metric {
-                    Dist::Cosine => {
-                        vector_store.cosine_distance_to_query(idx, query_vec, query_norm)
-                    }
-                    Dist::SquaredEuclidean => {
-                        vector_store.euclidean_distance_to_query(idx, query_vec)
-                    }
-                    Dist::Manhattan => unreachable!("Manhattan rejected at construction"),
-                };
-                (dist, idx)
+        // Persistent heaps, accumulating across the cells via `base_index`
+        let mut heaps: Vec<TopK> = queries.iter().map(|_| TopK::new(k_search.max(1))).collect();
+        for c in probed {
+            let off = self.cluster_offsets[c] as usize;
+            let end = self.cluster_offsets[c + 1] as usize;
+            if off == end {
+                continue;
+            }
+            let cell = &blocked[c];
+            score_into_heaps(
+                &lut_refs,
+                &cell.data,
+                end - off,
+                cell.n_blocks,
+                &self.norms_f32_csr[off..end],
+                &self.corrections_f32_csr[off..end],
+                qnorms,
+                self.metric,
+                queries.len(),
+                off as u32,
+                &mut heaps,
+            );
+        }
+
+        Ok(heaps
+            .into_iter()
+            .zip(queries)
+            .zip(qnorms)
+            .map(|((heap, query), qnorm)| {
+                let (slots, dists) = heap.into_sorted(qnorm, self.metric);
+                let ids = slots
+                    .into_iter()
+                    .map(|s| self.vector_indices[s as usize] as usize);
+                match rerank {
+                    Some((store, k)) => store.rerank(self.metric, query, ids, k),
+                    None => (
+                        ids.collect(),
+                        dists.iter().map(|&d| T::from_f32(d).unwrap()).collect(),
+                    ),
+                }
             })
-            .collect();
-
-        scored.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        scored.truncate(k);
-
-        let indices = scored.iter().map(|p| p.1).collect();
-        let dists = scored.iter().map(|p| p.0).collect();
-        (indices, dists)
+            .collect())
     }
 
     /// k nearest neighbours with exact-distance re-ranking.
@@ -660,7 +541,7 @@ where
             .ok_or(AnnSearchErrors::VectorStoreNotAvailable)?;
 
         let (candidates, _) = self.query(query_vec, k * rerank_factor, nprobe)?;
-        Ok(self.rerank_candidates(vector_store, query_vec, &candidates, k))
+        Ok(vector_store.rerank(self.metric, query_vec, candidates, k))
     }
 
     /// k nearest neighbours with re-ranking, from a query row.
@@ -682,13 +563,7 @@ where
         nprobe: Option<usize>,
         rerank_factor: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query_reranking(slice, k, nprobe, rerank_factor);
-        }
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query_reranking(&query_vec, k, nprobe, rerank_factor)
+        self.query_reranking(&row_to_cow(query_row), k, nprobe, rerank_factor)
     }
 
     /// k nearest neighbours for a batch of queries, with 4-query fusion.
@@ -726,13 +601,7 @@ where
         verbosity: Verbosity,
     ) -> KnnOptionResult<T> {
         let (queries_flat, nq, query_dim) = queries.into_row_major();
-
-        if query_dim != self.dim {
-            return Err(AnnSearchErrors::DimensionMismatch {
-                index_dim: self.dim,
-                query_dim,
-            });
-        }
+        validate_dim(query_dim, self.dim)?;
 
         let vector_store = if rerank {
             Some(
@@ -744,7 +613,7 @@ where
             None
         };
 
-        let nprobe = self.resolve_nprobe(nprobe);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k_eff = k.min(self.n);
         let k_search = if rerank {
             (k_eff * rerank_factor.unwrap_or(20)).max(1)
@@ -755,8 +624,6 @@ where
         let progress = QueryProgress::new("IVF-TurboQuant index", nq, false, verbosity);
 
         let results: Vec<(Vec<usize>, Vec<T>)> = if self.bits == 3 {
-            // No fused kernel for 3-bit: score each query independently.
-            // This is sloooooow...
             (0..nq)
                 .into_par_iter()
                 .map(|i| {
@@ -771,92 +638,20 @@ where
                 })
                 .collect::<Result<Vec<_>, AnnSearchErrors>>()?
         } else {
-            let blocked = self.blocked.as_ref().expect("blocked present for 2/4-bit");
-
-            let batch_starts: Vec<usize> = (0..nq).step_by(4).collect();
-            let nested: Vec<Vec<(Vec<usize>, Vec<T>)>> = batch_starts
-                .into_par_iter()
-                .map(|start| {
-                    let batch_nq = (nq - start).min(4);
-
-                    let qrows: Vec<&[T]> = (0..batch_nq)
-                        .map(|qi| {
-                            let q = start + qi;
-                            &queries_flat[q * self.dim..(q + 1) * self.dim]
-                        })
+            let nested: Vec<Vec<_>> = queries_flat
+                .par_chunks(4 * self.dim)
+                .map(|batch| {
+                    let rows: Vec<&[T]> = batch.chunks_exact(self.dim).collect();
+                    let probed: BTreeSet<usize> = rows
+                        .iter()
+                        .flat_map(|q| self.probed_clusters(q, nprobe, k_search))
                         .collect();
-
-                    // Encode each query, build its LUT, and union its probe set.
-                    let mut luts_owned: Vec<QueryLut> = Vec::with_capacity(batch_nq);
-                    let mut qnorms = [0.0f32; 4];
-                    let mut probed: BTreeSet<usize> = BTreeSet::new();
-                    for qi in 0..batch_nq {
-                        let eq = self.quantiser.encode_query(qrows[qi])?;
-                        let (q_rot_f32, levels_f32) =
-                            prepare_scalar_scoring(&eq, &self.quantiser.encoder);
-                        luts_owned.push(build_query_lut(
-                            &q_rot_f32,
-                            &levels_f32,
-                            self.bits,
-                            self.dim,
-                        )?);
-                        qnorms[qi] = eq.query_norm.to_f32().unwrap();
-                        probed.extend(self.probed_clusters(qrows[qi], nprobe, k_search));
-                    }
-
-                    let last = batch_nq - 1;
-                    let lut_refs: [&QueryLut; 4] = [
-                        &luts_owned[0],
-                        &luts_owned[1.min(last)],
-                        &luts_owned[2.min(last)],
-                        &luts_owned[3.min(last)],
-                    ];
-
-                    let mut heaps: Vec<TopK> =
-                        (0..batch_nq).map(|_| TopK::new(k_search.max(1))).collect();
-                    for &c in &probed {
-                        let off = self.cluster_offsets[c] as usize;
-                        let end = self.cluster_offsets[c + 1] as usize;
-                        let csize = end - off;
-                        if csize == 0 {
-                            continue;
-                        }
-                        let cb = &blocked[c];
-                        score_into_heaps(
-                            &lut_refs,
-                            &cb.data,
-                            csize,
-                            cb.n_blocks,
-                            &self.norms_f32_csr[off..end],
-                            &self.corrections_f32_csr[off..end],
-                            qnorms,
-                            self.metric,
-                            batch_nq,
-                            off as u32,
-                            &mut heaps,
-                        );
-                    }
-
-                    let mut out = Vec::with_capacity(batch_nq);
-                    for (qi, heap) in heaps.into_iter().enumerate().take(batch_nq) {
-                        let (csr_idx, dists_f32) = heap.into_sorted(qnorms[qi], self.metric);
-                        let cands: Vec<usize> = csr_idx
-                            .iter()
-                            .map(|&s| self.vector_indices[s as usize] as usize)
-                            .collect();
-                        if let Some(vs) = vector_store {
-                            out.push(self.rerank_candidates(vs, qrows[qi], &cands, k));
-                        } else {
-                            let dists =
-                                dists_f32.iter().map(|&d| T::from_f32(d).unwrap()).collect();
-                            out.push((cands, dists));
-                        }
-                    }
-                    progress.tick_n(batch_nq);
+                    let rerank = vector_store.map(|vs| (vs, k));
+                    let out = self.query_four(&rows, probed, k_search, rerank)?;
+                    progress.tick_n(rows.len());
                     Ok(out)
                 })
-                .collect::<Result<Vec<_>, AnnSearchErrors>>()?;
-
+                .collect::<Result<_, AnnSearchErrors>>()?;
             nested.into_iter().flatten().collect()
         };
 
@@ -938,10 +733,6 @@ where
     }
 }
 
-///////////
-// Tests //
-///////////
-
 /////////////
 // IndexIo //
 /////////////
@@ -975,57 +766,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ann_search_core::utils::SEED_MIX;
-    use faer::Mat;
+    use crate::test_utils::{brute_force, row, test_data};
+
     use std::collections::HashSet;
     use tempfile::TempDir;
 
-    /// Decorrelated pseudo-random data, so the nearest neighbour to a stored
-    /// vector is unambiguously itself.
-    fn test_data(n: usize, dim: usize) -> Mat<f32> {
-        Mat::from_fn(n, dim, |i, j| {
-            let mut x = (i as u64).wrapping_mul(SEED_MIX)
-                ^ (j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-                ^ 0x1234_5678_9ABC_DEF0;
-            x ^= x >> 33;
-            x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-            x ^= x >> 33;
-            (x as f32 / u64::MAX as f32) * 2.0 - 1.0
-        })
-    }
-
-    fn row(data: &Mat<f32>, i: usize) -> Vec<f32> {
-        (0..data.ncols()).map(|j| data[(i, j)]).collect()
-    }
-
     fn params() -> Option<KMeansTrainingParams> {
         Some(KMeansTrainingParams::new(10, None, None))
-    }
-
-    fn exact_knn(data: &Mat<f32>, query: &[f32], k: usize, metric: Dist) -> Vec<usize> {
-        let n = data.nrows();
-        let dim = data.ncols();
-        let qn: f32 = query.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let mut scored: Vec<(f32, usize)> = (0..n)
-            .map(|i| {
-                let v: Vec<f32> = (0..dim).map(|j| data[(i, j)]).collect();
-                let dist = match metric {
-                    Dist::Cosine => {
-                        let dot: f32 = v.iter().zip(query).map(|(a, b)| a * b).sum();
-                        let vn: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-                        1.0 - dot / (qn * vn)
-                    }
-                    Dist::SquaredEuclidean => {
-                        v.iter().zip(query).map(|(a, b)| (a - b) * (a - b)).sum()
-                    }
-                    Dist::Manhattan => unreachable!(),
-                };
-                (dist, i)
-            })
-            .collect();
-        scored.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        scored.truncate(k);
-        scored.into_iter().map(|(_, i)| i).collect()
     }
 
     #[test]
@@ -1163,7 +910,7 @@ mod tests {
 
         let mut hits = 0usize;
         for t in 0..n {
-            let exact: HashSet<usize> = exact_knn(&data, &row(&data, t), k, Dist::Cosine)
+            let exact: HashSet<usize> = brute_force(&data, &row(&data, t), k, Dist::Cosine)
                 .into_iter()
                 .collect();
             let (got, _) = index
@@ -1336,7 +1083,7 @@ mod tests {
             for w in batch_dist[i].windows(2) {
                 assert!(w[0] <= w[1]);
             }
-            let exact: HashSet<usize> = exact_knn(&data, &row(&queries, i), k, Dist::Cosine)
+            let exact: HashSet<usize> = brute_force(&data, &row(&queries, i), k, Dist::Cosine)
                 .into_iter()
                 .collect();
             let hits = batch_idx[i].iter().filter(|x| exact.contains(x)).count();
@@ -1400,5 +1147,28 @@ mod tests {
                 query_dim: 32
             })
         ));
+    }
+
+    #[test]
+    fn test_ivf_tq_rejects_too_long_query() {
+        for bits in [3, 4] {
+            let index = IvfTurboQuant::build(
+                test_data(200, 32).as_ref(),
+                Dist::SquaredEuclidean,
+                Some(8),
+                params(),
+                bits,
+                42,
+                Verbosity::Quiet,
+            )
+            .unwrap();
+            assert!(matches!(
+                index.query(&[0.5; 256], 5, None),
+                Err(AnnSearchErrors::DimensionMismatch {
+                    index_dim: 32,
+                    query_dim: 256
+                })
+            ));
+        }
     }
 }

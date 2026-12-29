@@ -47,7 +47,7 @@ cargo test --release --lib -p ann-search-quantised -- ivf_pq::tests::name_of_tes
 # CPU:       annoy, balltree, hnsw, ivf, kd_forest, kmknn, lsh, nndescent, nsg,
 #            pipnn, rnn_descent, soar, vamana
 # quantised: bf16, sq8, pq, opq, soar_pq, soar_opq, hnsw_quantised, zoom_sq,
-#            binary, rabitq, tq, store_encoding, rabitq_graphs, saq
+#            binary, rabitq, tq, rabitq_graphs, saq
 #            (`binary` is a bench-crate alias for `quantised`)
 # gpu:       gpu, cagra, nsg_gpu, clustered_nndescent (plus the
 #            knn_comparison_gpu example)
@@ -180,8 +180,8 @@ NSG is the exception: it builds from an existing kNN graph, so alongside `build_
 
 ### Parallelism & SIMD
 
-- Queries fan out over samples using two shared helpers in `lib.rs`: `query_parallel` and `query_parallel_with_flags` (the latter tracks LSH miss rate). Both drive `rayon::into_par_iter` and take the printed index name for the shared `QueryProgress`. New algorithms should reuse these rather than rolling their own par-iters.
-- Distance calculations in `utils/dist.rs` dispatch on a `OnceLock`-cached `SimdLevel`, probed once per process. The 128-bit arm and the whole aarch64 path use the `wide` crate (`f32x4`/`f64x2`); the 256- and 512-bit arms are hand-written `std::arch` intrinsics behind `#[target_feature(enable = "avx2,fma")]` / `"avx512f"`. **This split is not a style choice.** `wide` picks its vector width from `#[cfg(target_feature = "avx")]`, a compile-time cfg, so on a crate built for the x86-64 baseline its `f32x8` is a pair of `f32x4` and every operation is two SSE ops. A `wide`-based kernel therefore cannot be runtime-dispatched: it silently emits SSE2 no matter which arm selects it, and no test can see the difference because the answers are identical. New wide-vector kernels go in `std::arch`.
+- Queries fan out over samples using the shared helpers in core's `query.rs`: `query_parallel`, `query_parallel_init` (per-thread scratch) and `query_parallel_with_flags` (tracks LSH miss rate). All drive `rayon::into_par_iter` and take the printed index name for the shared `QueryProgress`. New algorithms should reuse these rather than rolling their own par-iters.
+- Distance calculations in `ann-search-simd` (re-exported as `utils::dist`) dispatch on a `OnceLock`-cached `SimdLevel`, probed once per process. The 128-bit arm and the whole aarch64 path use the `wide` crate (`f32x4`/`f64x2`); the 256- and 512-bit arms are hand-written `std::arch` intrinsics behind `#[target_feature(enable = "avx2,fma")]` / `"avx512f"`. **This split is not a style choice.** `wide` picks its vector width from `#[cfg(target_feature = "avx")]`, a compile-time cfg, so on a crate built for the x86-64 baseline its `f32x8` is a pair of `f32x4` and every operation is two SSE ops. A `wide`-based kernel therefore cannot be runtime-dispatched: it silently emits SSE2 no matter which arm selects it, and no test can see the difference because the answers are identical. New wide-vector kernels go in `std::arch`.
 - `#[inline(always)]` and `#[target_feature]` cannot coexist (E0658), so the dispatched kernels are real calls. A helper carrying an identical `enable = "..."` string still inlines into them; one with fewer features does too. One with more does not, and rustc warns.
 - Set `ANN_SEARCH_SIMD` to `scalar`, `sse`, `avx2` or `avx512` to force a level. It only ever downgrades, since naming a level the CPU lacks would run an illegal instruction. `cargo run --example bench_dist_kernels --release` prices the kernels at whichever level is forced; `.github/workflows/simd-check.yml` runs it at three levels on demand, and gates every SIMD PR on the x86_64 build actually emitting `ymm`, `zmm` and `vfmadd`.
 - Prefetching helper `utils::prefetch_read` inlines `_mm_prefetch` on x86_64 and `prfm pldl1keep` inline-asm on aarch64. Anywhere you're chasing an indirection in a hot loop, keep the prefetch pattern.

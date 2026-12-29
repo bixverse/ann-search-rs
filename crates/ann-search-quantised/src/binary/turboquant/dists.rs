@@ -222,25 +222,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::test_data;
     use ann_search_core::utils::SEED_MIX;
     use approx::assert_abs_diff_eq;
     use faer::Mat;
-
-    /// Decorrelated pseudo-random data via a splitmix64-style hash per
-    /// (row, col). Unlike a structured sinusoid, this won't produce
-    /// accidental near-parallel rows, so nearest-neighbour tests are
-    /// unambiguous.
-    fn test_data(n: usize, dim: usize) -> Mat<f32> {
-        Mat::from_fn(n, dim, |i, j| {
-            let mut x = (i as u64).wrapping_mul(SEED_MIX)
-                ^ (j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-                ^ 0x1234_5678_9ABC_DEF0;
-            x ^= x >> 33;
-            x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-            x ^= x >> 33;
-            (x as f32 / u64::MAX as f32) * 2.0 - 1.0
-        })
-    }
 
     fn build(n: usize, dim: usize, bits: usize, metric: Dist) -> TurboQuantQuantiser<f32> {
         TurboQuantQuantiser::new(test_data(n, dim).as_ref(), &metric, bits, 42).unwrap()

@@ -345,21 +345,6 @@ pub(crate) fn column_variance<T: AnnSearchFloat>(data: &[T], n: usize, dim: usiz
         .collect()
 }
 
-/// Normalise rows to unit length in place; near-zero rows are left alone.
-///
-/// ### Params
-///
-/// * `rows` - Row-major rows
-/// * `dim` - Row length
-pub(crate) fn normalise_rows<T: AnnSearchFloat>(rows: &mut [T], dim: usize) {
-    rows.par_chunks_mut(dim).for_each(|q| {
-        let norm = compute_l2_norm(q);
-        if norm > T::epsilon() {
-            q.iter_mut().for_each(|x| *x /= norm);
-        }
-    });
-}
-
 ///////////
 // Tests //
 ///////////

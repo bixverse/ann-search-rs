@@ -237,14 +237,14 @@ pub enum AnnSearchErrors {
     },
 
     /// Turbo quant error for invalid number of bits
-    #[error("Turbu quantisation only allows bits of 2, 3 or 4. Chosen n of bits {n_bits}")]
+    #[error("Turbo quantisation only allows bits of 2, 3 or 4. Chosen n of bits {n_bits}")]
     TQInvalidBits {
         /// Number of chosen bits
         n_bits: usize,
     },
 
     /// Turbo quant error for invalid dimensionality
-    #[error("Turbu quantisation needs a minimum dimensionality of 2. Data set dimensionality is {dims}.")]
+    #[error("Turbo quantisation needs a minimum dimensionality of 2. Data set dimensionality is {dims}.")]
     TQInvalidDim {
         /// Dimensionality of the data
         dims: usize,

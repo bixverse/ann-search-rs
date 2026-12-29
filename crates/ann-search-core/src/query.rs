@@ -4,8 +4,8 @@
 use rayon::prelude::*;
 
 use crate::prelude::*;
+use crate::utils::pack_knn_results;
 use crate::utils::verbosity::QueryProgress;
-use crate::utils::{fix_neg_dist, pack_knn_results};
 
 ////////////
 // Helper //
@@ -143,27 +143,11 @@ where
         .collect::<Result<Vec<_>, AnnSearchErrors>>()?;
     progress.finish();
 
-    let mut random: usize = 0;
-    let mut indices: Vec<Vec<usize>> = Vec::with_capacity(results.len());
-    let mut distances: Vec<Vec<T>> = Vec::with_capacity(results.len());
-
-    for (idx, dist, rnd) in results {
-        if rnd {
-            random += 1;
-        }
-        indices.push(idx);
-        distances.push(dist);
-    }
-
+    let random = results.iter().filter(|(_, _, flagged)| *flagged).count();
     if (random as f32) / (n_samples as f32) >= 0.01 {
         println!("[WARNING] More than 1% of samples were not represented in the buckets. Please verify the underlying data.");
     }
 
-    if return_dist {
-        let mut distances = Some(distances);
-        fix_neg_dist(&mut distances);
-        Ok((indices, distances))
-    } else {
-        Ok((indices, None))
-    }
+    let rows = results.into_iter().map(|(i, d, _)| (i, d)).collect();
+    Ok(pack_knn_results(rows, return_dist))
 }

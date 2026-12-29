@@ -209,29 +209,16 @@ where
 
         let nlist = nlist.unwrap_or((n as f32).sqrt() as usize).max(1);
 
-        let n_train = (256 * nlist).min(250_000).min(n).max(1);
-        let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
-
-        let start = Instant::now();
-        let centroids = train_centroids(
-            &training_data,
+        let (centroids, _) = train_ivf_centroids(
+            &vectors_flat,
             dim,
-            n_train,
+            n,
             nlist,
             &Dist::SquaredEuclidean,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        drop(training_data);
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
 
         let dummy_data_norms = vec![T::one(); n];
         let dummy_centroid_norms = vec![T::one(); nlist];
@@ -813,14 +800,7 @@ where
         query_row: RowRef<T>,
         k: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k)
+        self.query(&row_to_cow(query_row), k)
     }
 
     /// Query the index with a batch of vectors
@@ -948,22 +928,8 @@ where
         let results = self.search_batched(&self.vectors_flat, self.n, k, &progress);
         progress.finish();
 
-        let mut final_indices = vec![Vec::new(); self.n];
-        let mut final_dists = if return_dist {
-            Some(vec![Vec::new(); self.n])
-        } else {
-            None
-        };
-
-        for (i, (indices, dists)) in results.into_iter().enumerate() {
-            let orig_id = self.original_ids[i] as usize;
-            final_indices[orig_id] = indices;
-            if let Some(ref mut fd) = final_dists {
-                fd[orig_id] = dists;
-            }
-        }
-
-        Ok((final_indices, final_dists))
+        let results = rows_to_input_order(results, &self.original_ids);
+        Ok(pack_knn_results(results, return_dist))
     }
 }
 

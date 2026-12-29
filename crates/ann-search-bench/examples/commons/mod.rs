@@ -2,12 +2,19 @@
 #![allow(dead_code)]
 #![allow(unused_imports)]
 
-use ann_search_rs::prelude::{matrix_to_flat, parse_ann_dist, Dist, SimdDistance};
+pub mod drivers;
+pub mod knn_graph;
+
+use ann_search_rs::prelude::{matrix_to_flat, parse_ann_dist, Dist, SimdDistance, SoarRule};
+use ann_search_rs::{
+    build_exhaustive_index, query_exhaustive_index, query_exhaustive_self, Verbosity,
+};
 use clap::Parser;
-use faer::Mat;
+use faer::{Mat, MatRef};
 use num_traits::{Float, ToPrimitive};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
+use std::time::Instant;
 use thousands::*;
 
 pub use ann_search_rs::synthetic::{
@@ -456,4 +463,369 @@ pub fn print_results_size(config: &str, results: &[BenchmarkResultSize]) {
         );
     }
     println!("{:->149}\n", "");
+}
+
+/////////////
+// Harness //
+/////////////
+
+/// Neighbours and optional distances, one row per query
+pub type Knn = (Vec<Vec<usize>>, Option<Vec<Vec<f32>>>);
+
+/// Exact neighbours and their distances, one row per query
+type Truth = (Vec<Vec<usize>>, Vec<Vec<f32>>);
+
+/// Run `f` once and time it.
+///
+/// ### Params
+///
+/// * `f` - The work to time
+///
+/// ### Returns
+///
+/// `(result, milliseconds)`
+pub fn timed<R>(f: impl FnOnce() -> R) -> (R, f64) {
+    let start = Instant::now();
+    let out = f();
+    (out, start.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// Bytes to megabytes.
+///
+/// ### Params
+///
+/// * `bytes` - Size in bytes
+///
+/// ### Returns
+///
+/// Size in MB
+pub fn to_mb(bytes: usize) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+/// The default `nlist` sweep.
+///
+/// ### Params
+///
+/// * `cli` - The parsed arguments
+///
+/// ### Returns
+///
+/// `sqrt(n / 2)`, `sqrt(n)` and `sqrt(2n)`
+pub fn nlist_values(cli: &Cli) -> [usize; 3] {
+    [0.5, 1.0, 2.0].map(|m| (cli.n_samples as f32 * m).sqrt() as usize)
+}
+
+/// The default `nprobe` sweep for one `nlist`.
+///
+/// ### Params
+///
+/// * `nlist` - Number of cells
+///
+/// ### Returns
+///
+/// `sqrt(nlist)`, `sqrt(2 * nlist)` and 5% of `nlist`, see [`valid_nprobes`]
+pub fn nprobe_values(nlist: usize) -> Vec<usize> {
+    let nl = nlist as f32;
+    valid_nprobes(
+        vec![
+            nl.sqrt() as usize,
+            (nl * 2.0).sqrt() as usize,
+            (0.05 * nl) as usize,
+        ],
+        nlist,
+    )
+}
+
+/// Sort `nprobe` candidates and drop repeats and values outside `1..=nlist`.
+///
+/// ### Params
+///
+/// * `candidates` - Values to try
+/// * `nlist` - Number of cells
+///
+/// ### Returns
+///
+/// The usable values, ascending
+pub fn valid_nprobes(mut candidates: Vec<usize>, nlist: usize) -> Vec<usize> {
+    candidates.retain(|&p| p > 0 && p <= nlist);
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates
+}
+
+/// Short tag for a SOAR rule, for the results table.
+///
+/// ### Params
+///
+/// * `rule` - The secondary-assignment rule
+///
+/// ### Returns
+///
+/// The tag
+pub fn rule_tag(rule: &SoarRule) -> String {
+    match rule {
+        SoarRule::Nearest => "near".to_string(),
+        SoarRule::Shifted { mu } => format!("shift{}", mu),
+        SoarRule::Orthogonal { lambda } => format!("orth{}", lambda),
+    }
+}
+
+/// Print the banner and generate the data.
+///
+/// ### Params
+///
+/// * `cli` - The parsed arguments
+///
+/// ### Returns
+///
+/// The dataset, samples x features
+pub fn banner_and_data(cli: &Cli) -> Mat<f32> {
+    println!("-----------------------------");
+    println!(
+        "Generating synthetic data: {} samples, {} dimensions, {} clusters, {} dist.",
+        cli.n_samples.separate_with_underscores(),
+        cli.dim,
+        cli.n_clusters,
+        cli.distance
+    );
+    println!("-----------------------------");
+    generate_data(cli).0
+}
+
+/// How a gridsearch sets up its queries and ground truth.
+pub struct GridOptions {
+    /// Number of held-out queries
+    pub n_query: usize,
+    /// Put in front of the two exhaustive row labels
+    pub label_prefix: &'static str,
+    /// Also compute the exhaustive self-query, which is `O(n^2 * dim)`
+    pub self_truth: bool,
+    /// List the exhaustive rows in the table
+    pub baseline_rows: bool,
+}
+
+impl Default for GridOptions {
+    fn default() -> Self {
+        Self {
+            n_query: DEFAULT_N_QUERY,
+            label_prefix: "",
+            self_truth: true,
+            baseline_rows: true,
+        }
+    }
+}
+
+/// Data, ground truth and results of one gridsearch.
+///
+/// Rows are scored against an exhaustive search over the same data. An index
+/// that returns no distances has them recomputed exactly, see
+/// [`exact_distances`].
+pub struct Gridsearch {
+    /// The indexed vectors
+    pub data: Mat<f32>,
+    /// Held-out queries
+    pub queries: Mat<f32>,
+    /// Table rows collected so far
+    results: Vec<BenchmarkResultSize>,
+    /// Exhaustive rows at the start of `results`, kept across tables
+    n_baseline: usize,
+    /// Ground truth of `queries`
+    truth: Truth,
+    /// Ground truth of `data` against itself, if asked for
+    truth_self: Option<Truth>,
+    /// The parsed arguments
+    cli: Cli,
+}
+
+impl Gridsearch {
+    /// Generate the data and run the exhaustive baseline.
+    ///
+    /// ### Params
+    ///
+    /// * `cli` - The parsed arguments
+    ///
+    /// ### Returns
+    ///
+    /// The harness, holding the two exhaustive rows
+    pub fn new(cli: &Cli) -> Self {
+        Self::with_options(cli, GridOptions::default())
+    }
+
+    /// As [`Self::new`], with a different setup.
+    ///
+    /// ### Params
+    ///
+    /// * `cli` - The parsed arguments
+    /// * `options` - Queries, labels and self-query ground truth
+    ///
+    /// ### Returns
+    ///
+    /// The harness, holding the exhaustive rows
+    pub fn with_options(cli: &Cli, options: GridOptions) -> Self {
+        let data = banner_and_data(cli);
+        let queries = subsample_with_noise(&data, options.n_query, cli.seed + 1);
+        let mut grid = Self {
+            data,
+            queries,
+            results: Vec::new(),
+            n_baseline: 0,
+            truth: (Vec::new(), Vec::new()),
+            truth_self: None,
+            cli: cli.clone(),
+        };
+
+        println!("Running the exhaustive baseline...");
+        let (idx, build_ms) =
+            timed(|| build_exhaustive_index(grid.data.as_ref(), &cli.distance, Verbosity::Quiet));
+        let size_mb = to_mb(idx.memory_usage_bytes());
+
+        let ((ids, dists), query_ms) = timed(|| {
+            query_exhaustive_index(grid.queries.as_ref(), &idx, cli.k, true, Verbosity::Quiet)
+                .unwrap()
+        });
+        grid.truth = (ids, dists.unwrap());
+        grid.push_exact(options.label_prefix, "query", build_ms, query_ms, size_mb);
+
+        if options.self_truth {
+            let ((ids, dists), self_ms) =
+                timed(|| query_exhaustive_self(&idx, cli.k, true, Verbosity::Quiet).unwrap());
+            grid.truth_self = Some((ids, dists.unwrap()));
+            grid.push_exact(options.label_prefix, "self", build_ms, self_ms, size_mb);
+        }
+        if !options.baseline_rows {
+            grid.results.clear();
+        }
+        grid.n_baseline = grid.results.len();
+        println!("-----------------------------");
+        grid
+    }
+
+    /// Add an exhaustive row, which is exact by definition.
+    ///
+    /// ### Params
+    ///
+    /// * `prefix` - Label prefix
+    /// * `kind` - `query` or `self`
+    /// * `build_ms` - Build time in ms
+    /// * `query_ms` - Query time in ms
+    /// * `size_mb` - Index size in MB
+    fn push_exact(&mut self, prefix: &str, kind: &str, build_ms: f64, query_ms: f64, size_mb: f64) {
+        self.results.push(BenchmarkResultSize {
+            method: format!("{prefix}Exhaustive ({kind})"),
+            build_time_ms: build_ms,
+            query_time_ms: query_ms,
+            total_time_ms: build_ms + query_ms,
+            recall_at_k: 1.0,
+            mean_dist_rat: 1.0,
+            median_dist_rat: 1.0,
+            index_size_mb: size_mb,
+        });
+    }
+
+    /// Time and score one run over the held-out queries.
+    ///
+    /// ### Params
+    ///
+    /// * `method` - Row label
+    /// * `build_ms` - Build time of the index in ms
+    /// * `size_mb` - Index size in MB
+    /// * `run` - The search, given the queries. Only this is timed
+    pub fn query(
+        &mut self,
+        method: impl Into<String>,
+        build_ms: f64,
+        size_mb: f64,
+        run: impl FnOnce(MatRef<f32>) -> Knn,
+    ) {
+        let method = method.into();
+        println!("Running {method}...");
+        let (found, query_ms) = timed(|| run(self.queries.as_ref()));
+        let row = self.score(method, build_ms, query_ms, size_mb, found, false);
+        self.results.push(row);
+    }
+
+    /// Time and score one run over the indexed vectors themselves.
+    ///
+    /// ### Params
+    ///
+    /// * `method` - Row label
+    /// * `build_ms` - Build time of the index in ms
+    /// * `size_mb` - Index size in MB
+    /// * `run` - The self-query. Only this is timed
+    pub fn self_query(
+        &mut self,
+        method: impl Into<String>,
+        build_ms: f64,
+        size_mb: f64,
+        run: impl FnOnce() -> Knn,
+    ) {
+        let method = method.into();
+        println!("Running {method}...");
+        let (found, query_ms) = timed(run);
+        let row = self.score(method, build_ms, query_ms, size_mb, found, true);
+        self.results.push(row);
+    }
+
+    /// Score one result set against the exhaustive ground truth.
+    ///
+    /// ### Params
+    ///
+    /// * `method` - Row label
+    /// * `build_ms` - Build time in ms
+    /// * `query_ms` - Query time in ms
+    /// * `size_mb` - Index size in MB
+    /// * `found` - What the index returned
+    /// * `is_self` - Whether `found` comes from a self-query
+    ///
+    /// ### Returns
+    ///
+    /// The table row
+    fn score(
+        &self,
+        method: String,
+        build_ms: f64,
+        query_ms: f64,
+        size_mb: f64,
+        found: Knn,
+        is_self: bool,
+    ) -> BenchmarkResultSize {
+        let ((true_ids, true_dists), queries) = if is_self {
+            let truth = self.truth_self.as_ref();
+            (truth.expect("self_truth is off"), &self.data)
+        } else {
+            (&self.truth, &self.queries)
+        };
+        let (ids, dists) = found;
+        let dists =
+            dists.unwrap_or_else(|| exact_distances(&self.data, queries, &ids, &self.cli.distance));
+        let k = self.cli.k;
+        BenchmarkResultSize {
+            method,
+            build_time_ms: build_ms,
+            query_time_ms: query_ms,
+            total_time_ms: build_ms + query_ms,
+            recall_at_k: calculate_recall(true_ids, &ids, k),
+            mean_dist_rat: calculate_mean_distance_ratio(true_dists, &dists, k),
+            median_dist_rat: calculate_median_distance_ratio(true_dists, &dists, k),
+            index_size_mb: size_mb,
+        }
+    }
+
+    /// Print the table under the default title.
+    pub fn finish(mut self) {
+        let title = format!("{}k samples, {}D", self.cli.n_samples / 1000, self.cli.dim);
+        self.print(&title);
+    }
+
+    /// Print the table and drop its rows, keeping the exhaustive ones for the
+    /// next table.
+    ///
+    /// ### Params
+    ///
+    /// * `title` - Benchmark title
+    pub fn print(&mut self, title: &str) {
+        print_results_size(title, &self.results);
+        self.results.truncate(self.n_baseline);
+    }
 }

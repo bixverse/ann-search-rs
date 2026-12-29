@@ -4,10 +4,8 @@ use ann_search_rs::gpu::nndescent_gpu::NNDescentGpuKnnParams;
 use ann_search_rs::prelude::{KnnGraph, NNDescentKnnParams, KNN_GRAPH_EMPTY};
 use ann_search_rs::*;
 use clap::Parser;
+use commons::knn_graph::*;
 use commons::*;
-use faer::Mat;
-use std::time::Instant;
-use thousands::*;
 
 ////////////
 // Consts //
@@ -25,25 +23,11 @@ const MAX_ITERS: usize = 20;
 /// Convergence threshold on the fraction of edges updated per iteration.
 const DELTA: f32 = 0.0005;
 
-/// Fill ratio below which the graph is treated as broken rather than merely
-/// sparse.
-const FILL_WARN_THRESHOLD: f64 = 0.99;
-
 /////////////
 // Helpers //
 /////////////
 
-/// Validate the graph before its timing is allowed to mean anything.
-///
-/// Every launch in this crate is `launch_unchecked`. A dispatch that busts a
-/// device limit does no work, returns zeros and reports **no error**: the panic
-/// lands on a cubecl background thread. A build that silently did nothing
-/// therefore looks like a spectacular speed-up, so the fill count is checked
-/// before the row is recorded.
-///
-/// This prints above the first `=====` ruler, which is where
-/// `examples/fill_benchmarks.sh` starts capturing, so it stays out of the
-/// generated docs and in front of whoever is running the example.
+/// Check that the graph is populated, see [`check_fill`].
 ///
 /// ### Params
 ///
@@ -55,25 +39,7 @@ fn check_graph(label: &str, graph: &KnnGraph<f32>) {
         .iter()
         .filter(|&&pid| pid != KNN_GRAPH_EMPTY)
         .count();
-    let expected = graph.indices.len();
-    let ratio = filled as f64 / expected as f64;
-
-    println!(
-        "  checksum: {} / {} entries filled ({:.2}%)",
-        filled.separate_with_underscores(),
-        expected.separate_with_underscores(),
-        ratio * 100.0,
-    );
-
-    if ratio < FILL_WARN_THRESHOLD {
-        println!(
-            "  [WARNING] {}: only {:.2}% of the graph is populated. A kernel that busts a \
-             device limit does no work and reports no error, so treat the timing below as \
-             meaningless until this is near 100%.",
-            label,
-            ratio * 100.0
-        );
-    }
+    check_fill(label, filled, graph.indices.len());
 }
 
 /// Unpack a flat kNN graph into the nested rows the scoring helpers take.
@@ -106,7 +72,7 @@ fn unpack(graph: &KnnGraph<f32>) -> (Vec<Vec<usize>>, Vec<Vec<f32>>) {
 fn graph_mb(graph: &KnnGraph<f32>) -> f64 {
     let bytes = graph.indices.len() * std::mem::size_of::<u32>()
         + graph.distances.as_ref().map_or(0, |d| d.len()) * std::mem::size_of::<f32>();
-    bytes as f64 / (1024.0 * 1024.0)
+    to_mb(bytes)
 }
 
 /// Score a kNN graph against the ground truth into a result row.
@@ -154,39 +120,27 @@ fn score(
 fn main() {
     let cli = Cli::parse();
 
-    println!("-----------------------------");
-    println!(
-        "Generating synthetic data: {} samples, {} dimensions, {} clusters, {} dist.",
-        cli.n_samples.separate_with_underscores(),
-        cli.dim,
-        cli.n_clusters,
-        cli.distance
-    );
-    println!("-----------------------------");
-
-    let (data, _): (Mat<f32>, _) = generate_data(&cli);
+    let data = banner_and_data(&cli);
     let mut results = Vec::new();
 
     let device: cubecl::wgpu::WgpuDevice = Default::default();
 
     // Ground truth: GPU exhaustive self-query
     println!("Building GPU exhaustive index...");
-    let start = Instant::now();
-    let gpu_exhaustive_idx = build_exhaustive_index_gpu::<f32>(
-        data.as_ref(),
-        &cli.distance,
-        device.clone().into(),
-        Verbosity::Quiet,
-    )
-    .unwrap();
-    let ex_build = start.elapsed().as_secs_f64() * 1000.0;
+    let (gpu_exhaustive_idx, ex_build) = timed(|| {
+        build_exhaustive_index_gpu::<f32>(
+            data.as_ref(),
+            &cli.distance,
+            device.clone().into(),
+            Verbosity::Quiet,
+        )
+        .unwrap()
+    });
 
     println!("Self-querying GPU exhaustive (ground truth)...");
-    let start = Instant::now();
-    let (true_neighbors, true_distances) =
-        query_exhaustive_index_gpu_self(&gpu_exhaustive_idx, cli.k, true, Verbosity::Quiet)
-            .unwrap();
-    let ex_query = start.elapsed().as_secs_f64() * 1000.0;
+    let ((true_neighbors, true_distances), ex_query) = timed(|| {
+        query_exhaustive_index_gpu_self(&gpu_exhaustive_idx, cli.k, true, Verbosity::Quiet).unwrap()
+    });
     let true_distances = true_distances.unwrap();
 
     results.push(BenchmarkResultSize {
@@ -197,7 +151,7 @@ fn main() {
         recall_at_k: 1.0,
         mean_dist_rat: 1.0,
         median_dist_rat: 1.0,
-        index_size_mb: gpu_exhaustive_idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0),
+        index_size_mb: to_mb(gpu_exhaustive_idx.memory_usage_bytes()),
     });
 
     println!("-----------------------------");
@@ -214,16 +168,16 @@ fn main() {
         include_self: true,
         ..Default::default()
     };
-    let start = Instant::now();
-    let cpu_graph = build_knn_graph_nndescent(
-        data.as_ref(),
-        &cli.distance,
-        Some(params),
-        cli.seed as usize,
-        Verbosity::Quiet,
-    )
-    .unwrap();
-    let cpu_build = start.elapsed().as_secs_f64() * 1000.0;
+    let (cpu_graph, cpu_build) = timed(|| {
+        build_knn_graph_nndescent(
+            data.as_ref(),
+            &cli.distance,
+            Some(params),
+            cli.seed as usize,
+            Verbosity::Quiet,
+        )
+        .unwrap()
+    });
 
     check_graph(&label, &cpu_graph);
     results.push(score(
@@ -262,18 +216,18 @@ fn main() {
                 true,
                 true,
             );
-            let start = Instant::now();
-            let graph = build_knn_graph_nndescent_gpu::<f32>(
-                data.as_ref(),
-                &cli.distance,
-                Some(params),
-                None,
-                cli.seed as usize,
-                Verbosity::Quiet,
-                device.clone().into(),
-            )
-            .unwrap();
-            let gpu_build = start.elapsed().as_secs_f64() * 1000.0;
+            let (graph, gpu_build) = timed(|| {
+                build_knn_graph_nndescent_gpu::<f32>(
+                    data.as_ref(),
+                    &cli.distance,
+                    Some(params),
+                    None,
+                    cli.seed as usize,
+                    Verbosity::Quiet,
+                    device.clone().into(),
+                )
+                .unwrap()
+            });
 
             check_graph(&label, &graph);
             results.push(score(

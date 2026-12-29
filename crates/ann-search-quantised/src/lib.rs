@@ -24,7 +24,10 @@ pub mod quantisers;
 pub mod soar_opq;
 pub mod soar_pq;
 pub mod sq8u_codec;
+#[cfg(test)]
+mod test_utils;
 pub mod uniform_quant;
+mod utils;
 pub mod zoom_sq_codec;
 
 pub mod api;

@@ -7,10 +7,13 @@
 //! quantised to u8.
 
 use std::cmp::Ordering;
+use std::ops::Deref;
 
+use crate::binary::turboquant::dists::prepare_scalar_scoring;
 use crate::binary::turboquant::pack::BLOCK;
 #[cfg(target_arch = "x86_64")]
 use crate::binary::turboquant::pack::PERM0_INV;
+use crate::binary::turboquant::quantiser::TurboQuantQuantiser;
 use crate::prelude::*;
 
 ////////////
@@ -93,58 +96,27 @@ pub fn build_query_lut(
     for g in 0..n_byte_groups {
         let dim_start = g * codes_per_byte;
 
-        // high-nibble sub-table (stored at [0, 16)): covers the first
-        // `codes_per_nibble` dims of this group.
-        let mut lo_min = f32::MAX;
-        let mut lo_max = f32::MIN;
-        for nibble_val in 0u16..16 {
-            let mut s = 0.0f32;
-            for c in 0..codes_per_nibble {
-                let shift = (codes_per_nibble - 1 - c) * bits;
-                let code = (nibble_val >> shift) & code_mask;
-                s += q_rot_f32[dim_start + c] * levels_f32[code as usize];
+        // High-nibble sub-table at [0, 16) covers the first `codes_per_nibble`
+        // dims of the group, low-nibble at [16, 32) the second.
+        for half in 0..2 {
+            let mut min = f32::MAX;
+            let mut max = f32::MIN;
+            for nibble_val in 0u16..16 {
+                let mut s = 0.0f32;
+                for c in 0..codes_per_nibble {
+                    let shift = (codes_per_nibble - 1 - c) * bits;
+                    let code = (nibble_val >> shift) & code_mask;
+                    s += q_rot_f32[dim_start + half * codes_per_nibble + c]
+                        * levels_f32[code as usize];
+                }
+                float_vals[g * 32 + half * 16 + nibble_val as usize] = s;
+                min = min.min(s);
+                max = max.max(s);
             }
-            float_vals[g * 32 + nibble_val as usize] = s;
-            if s < lo_min {
-                lo_min = s;
-            }
-            if s > lo_max {
-                lo_max = s;
-            }
+            mins[g * 2 + half] = min;
+            max_span = max_span.max(max - min);
         }
-
-        // Low-nibble sub-table (stored at [16, 32)): covers the second
-        // `codes_per_nibble` dims of this group.
-        let mut hi_min = f32::MAX;
-        let mut hi_max = f32::MIN;
-        for nibble_val in 0u16..16 {
-            let mut s = 0.0f32;
-            for c in 0..codes_per_nibble {
-                let shift = (codes_per_nibble - 1 - c) * bits;
-                let code = (nibble_val >> shift) & code_mask;
-                s += q_rot_f32[dim_start + codes_per_nibble + c] * levels_f32[code as usize];
-            }
-            float_vals[g * 32 + 16 + nibble_val as usize] = s;
-            if s < hi_min {
-                hi_min = s;
-            }
-            if s > hi_max {
-                hi_max = s;
-            }
-        }
-
-        mins[g * 2] = lo_min;
-        mins[g * 2 + 1] = hi_min;
-        bias += lo_min + hi_min;
-
-        let lo_span = lo_max - lo_min;
-        let hi_span = hi_max - hi_min;
-        if lo_span > max_span {
-            max_span = lo_span;
-        }
-        if hi_span > max_span {
-            max_span = hi_span;
-        }
+        bias += mins[g * 2] + mins[g * 2 + 1];
     }
 
     // x86 accumulates u8 lookups into u16 lanes, so cap per-entry value to keep
@@ -183,6 +155,52 @@ pub fn build_query_lut(
         bias,
         n_byte_groups,
     })
+}
+
+/// Encode up to four queries and build their LUTs
+///
+/// ### Params
+///
+/// * `quantiser` - Encoder and storage of the index
+/// * `queries` - One to four queries
+///
+/// ### Returns
+///
+/// One LUT per query and the query norms, zero in the unused slots
+pub(crate) fn encode_four<T, Q>(
+    quantiser: &TurboQuantQuantiser<T>,
+    queries: &[Q],
+) -> Result<(Vec<QueryLut>, [f32; 4]), AnnSearchErrors>
+where
+    T: AnnSearchFloat,
+    Q: Deref<Target = [T]>,
+{
+    let (bits, dim) = (quantiser.storage.bits, quantiser.storage.dim);
+    let mut norms = [0.0f32; 4];
+    let luts = queries
+        .iter()
+        .zip(&mut norms)
+        .map(|(query, norm)| {
+            let eq = quantiser.encode_query(query)?;
+            let (q_rot_f32, levels_f32) = prepare_scalar_scoring(&eq, &quantiser.encoder);
+            *norm = eq.query_norm.to_f32().unwrap();
+            build_query_lut(&q_rot_f32, &levels_f32, bits, dim)
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((luts, norms))
+}
+
+/// Fill the kernel's four LUT slots, repeating the last query
+///
+/// ### Params
+///
+/// * `luts` - One to four LUTs
+///
+/// ### Returns
+///
+/// Four LUT references
+pub(crate) fn pad_luts(luts: &[QueryLut]) -> [&QueryLut; 4] {
+    std::array::from_fn(|i| &luts[i.min(luts.len() - 1)])
 }
 
 /// Scalar reference: apply a [`QueryLut`] to one vector's bit-plane codes.
@@ -338,7 +356,7 @@ pub fn score_block_scalar(
 /// code layout, so it serves both 2-bit and 4-bit. Byte-groups are processed in
 /// batches of up to `FLUSH_EVERY` and accumulated in u16 lanes before flushing
 /// to f32 to avoid overflow; the decode bias is seeded once at the start.
-/// Norm application and padding-lane masking are the caller's responsibility —
+/// Norm application and padding-lane masking are the caller's responsibility:
 /// every lane (including padding) receives a defined score.
 ///
 /// ### Params
@@ -350,7 +368,7 @@ pub fn score_block_scalar(
 ///
 /// ### Returns
 ///
-/// `()` — writes `bias + scale * acc` per lane into `out`.
+/// Nothing; writes `bias + scale * acc` per lane into `out`.
 ///
 /// ### Safety
 ///
@@ -466,7 +484,7 @@ pub(crate) unsafe fn score_block_neon(
 ///
 /// ### Returns
 ///
-/// `()` — writes `bias + scale * acc` per lane into `out` in natural lane order.
+/// Nothing; writes `bias + scale * acc` per lane into `out` in natural lane order.
 ///
 /// ### Safety
 ///
@@ -668,7 +686,7 @@ impl TopK {
     ///
     /// ### Returns
     ///
-    /// `()` — updates `self` in place.
+    /// Nothing; updates `self` in place.
     #[inline]
     pub fn push(&mut self, key: f32, idx: u32) {
         if self.size < self.k {
@@ -692,7 +710,7 @@ impl TopK {
     ///
     /// ### Returns
     ///
-    /// `()` — updates `self.min` and `self.min_idx` in place.
+    /// Nothing; updates `self.min` and `self.min_idx` in place.
     #[inline]
     fn recompute_min(&mut self) {
         self.min = self.keys[0];
@@ -774,7 +792,7 @@ impl TopK {
 /// [`score_block_scalar`], converts raw inner products to ranking keys via
 /// [`ip_to_key`], and keeps the top-k. The SIMD kernels must reproduce its
 /// `(indices, distances)` for each query (up to fmadd rounding in the score).
-/// 2-bit / 4-bit only — 3-bit has no LUT.
+/// 2-bit / 4-bit only: 3-bit has no LUT.
 ///
 /// ### Params
 ///
@@ -833,7 +851,7 @@ pub fn score_query_topk_scalar(
 /// (AVX2 + FMA).
 ///
 /// Loads each block's codes once and scores all `batch_nq` queries against
-/// them, amortising the code load and nibble split across queries — the core
+/// them, amortising the code load and nibble split across queries: the core
 /// fusion win. Heaps are updated inline; once a heap is full, a block whose
 /// every lane falls at or below the heap minimum is skipped entirely via an
 /// in-register compare (the FAISS fast-scan prune). Results are bit-identical
@@ -863,7 +881,7 @@ pub fn score_query_topk_scalar(
 ///
 /// ### Returns
 ///
-/// `()` — results accumulated into `heaps`.
+/// Nothing; results accumulated into `heaps`.
 ///
 /// ### Safety
 ///
@@ -960,7 +978,7 @@ pub(crate) unsafe fn score_into_heaps_avx2(
 ///
 /// ### Returns
 ///
-/// `()` — qualifying candidates pushed into `heap`.
+/// Nothing; qualifying candidates pushed into `heap`.
 ///
 /// ### Safety
 ///
@@ -1154,7 +1172,7 @@ unsafe fn epilogue_one_query_avx2(
 ///
 /// ### Returns
 ///
-/// `()` — results accumulated into `heaps`.
+/// Nothing; results accumulated into `heaps`.
 ///
 /// ### Safety
 ///
@@ -1324,7 +1342,7 @@ pub(crate) unsafe fn score_into_heaps_avx512bw(
 ///
 /// ### Returns
 ///
-/// `()` — results accumulated into `heaps`.
+/// Nothing; results accumulated into `heaps`.
 ///
 /// ### Safety
 ///
@@ -1390,7 +1408,7 @@ pub(crate) unsafe fn score_into_heaps_neon(
 ///
 /// ### Returns
 ///
-/// `()` — results accumulated into `heaps`.
+/// Nothing; results accumulated into `heaps`.
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub(crate) fn score_into_heaps_scalar(
@@ -1455,7 +1473,7 @@ pub(crate) fn score_into_heaps_scalar(
 ///
 /// ### Returns
 ///
-/// `()` — results accumulated into `heaps`.
+/// Nothing; results accumulated into `heaps`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score_into_heaps(
     luts: &[&QueryLut; 4],
@@ -1626,7 +1644,7 @@ pub(crate) fn topk_blocked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ann_search_core::utils::SEED_MIX;
+    use crate::test_utils::test_data;
 
     use crate::binary::turboquant::dists::{
         prepare_scalar_scoring, reconstruct_distance, score_ip_scalar,
@@ -1634,18 +1652,6 @@ mod tests {
     use crate::binary::turboquant::pack::{repack, BlockedLayout, BLOCK};
     use crate::binary::turboquant::quantiser::TurboQuantQuantiser;
     use faer::Mat;
-
-    fn test_data(n: usize, dim: usize) -> Mat<f32> {
-        Mat::from_fn(n, dim, |i, j| {
-            let mut x = (i as u64).wrapping_mul(SEED_MIX)
-                ^ (j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-                ^ 0x1234_5678_9ABC_DEF0;
-            x ^= x >> 33;
-            x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-            x ^= x >> 33;
-            (x as f32 / u64::MAX as f32) * 2.0 - 1.0
-        })
-    }
 
     fn build(n: usize, dim: usize, bits: usize) -> TurboQuantQuantiser<f32> {
         TurboQuantQuantiser::new(test_data(n, dim).as_ref(), &Dist::Cosine, bits, 42).unwrap()

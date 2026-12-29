@@ -7,8 +7,8 @@ use faer::{Accum, Mat, MatRef, Par, RowRef};
 use rayon::prelude::*;
 
 use crate::prelude::*;
-use ann_search_core::utils::pack_knn_results;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
+use ann_search_core::utils::{cosine_row_norms, pack_knn_results, row_to_cow};
 
 ////////////////////////
 // Constants & tuning //
@@ -166,17 +166,7 @@ where
         let log = BuildLog::new("Exhaustive index", verbosity);
         let (vectors_flat, n, dim) = data.into_row_major();
 
-        let norms = if metric == Dist::Cosine {
-            (0..n)
-                .map(|i| {
-                    let start = i * dim;
-                    let end = start + dim;
-                    T::calculate_l2_norm(&vectors_flat[start..end])
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let norms = cosine_row_norms(&vectors_flat, dim, metric);
 
         log.finish();
 
@@ -272,14 +262,7 @@ where
         query_row: RowRef<T>,
         k: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k)
+        self.query(&row_to_cow(query_row), k)
     }
 
     /// Generate kNN graph from vectors stored in the index

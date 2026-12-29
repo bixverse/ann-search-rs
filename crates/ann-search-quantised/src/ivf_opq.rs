@@ -5,14 +5,16 @@
 use faer::RowRef;
 use rayon::prelude::*;
 use std::ops::AddAssign;
-use thousands::*;
 
-use crate::prelude::*;
 use crate::pq_search::*;
+use crate::prelude::*;
 use crate::quantisers::*;
+use crate::utils::{into_residuals, resolve_nprobe};
+use ann_search_core::utils::k_means_utils::train_ivf_centroids;
 use ann_search_core::utils::k_means_utils::*;
 use ann_search_core::utils::pack_knn_results;
 use ann_search_core::utils::permute_rows_in_place;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 use std::time::Instant;
 
@@ -50,7 +52,7 @@ pub struct IvfOpqIndex<T> {
     codebook: OptimisedProductQuantiser<T>,
     /// Number of k-means clusters
     nlist: usize,
-    /// /// Original indices
+    /// Original indices
     original_ids: Vec<u32>,
     /// Precomputed per-cell residual-table terms, see [`cell_terms`]. Empty
     /// when over [`PRECOMP_TABLE_MAX_BYTES`]. Derived, so not serialised and
@@ -213,30 +215,16 @@ where
                 .for_each(|chunk| normalise_vector(chunk));
         }
 
-        // 1. Subsample training data
-        let n_train = (256 * nlist).min(250_000).min(n).max(1);
-        let (training_data, _) = sample_vectors(&vectors_flat, dim, n, n_train, seed);
-
-        // 2. train IVF centroids
-        let start = Instant::now();
-        let mut centroids = train_centroids(
-            &training_data,
+        let (mut centroids, training_data) = train_ivf_centroids(
+            &vectors_flat,
             dim,
-            n_train,
+            n,
             nlist,
             &metric,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
 
         // normalise centroids for cosine
         if metric == Dist::Cosine {
@@ -245,34 +233,10 @@ where
                 .for_each(|chunk| normalise_vector(chunk));
         }
 
-        // 3. compute residuals for training data
-        let training_norms = vec![T::one(); n_train];
         let centroid_norms = vec![T::one(); nlist];
-        let training_assignments = assign_all_parallel(
-            &training_data,
-            &training_norms,
-            dim,
-            n_train,
-            &centroids,
-            &centroid_norms,
-            nlist,
-            &metric,
-        );
+        let training_residuals = into_residuals(training_data, dim, &centroids, nlist, &metric);
 
-        // For normalised vectors (cosine), ||q-v||² = 2(1 - <q,v>) so Euclidean distance
-        // on residuals correctly approximates cosine distance
-        // residuals in place: the sample is not needed once they exist
-        let mut training_residuals = training_data;
-        training_residuals
-            .par_chunks_mut(dim)
-            .zip(training_assignments.par_iter())
-            .for_each(|(row, &cluster_id)| {
-                let centroid =
-                    &centroids[cluster_id as usize * dim..(cluster_id as usize + 1) * dim];
-                row.iter_mut().zip(centroid).for_each(|(x, &c)| *x -= c);
-            });
-
-        // 4. train OPQ on residuals
+        // train OPQ on residuals
         let start = Instant::now();
         let codebook = OptimisedProductQuantiser::train(
             &training_residuals,
@@ -293,7 +257,7 @@ where
             );
         }
 
-        // 5. assign all vectors to IVF clusters
+        // assign all vectors to IVF clusters
         let data_norms = vec![T::one(); n];
         let assignments = assign_all_parallel(
             &vectors_flat,
@@ -306,7 +270,7 @@ where
             &metric,
         );
 
-        // 6. encode all vectors with product quantiser
+        // encode all vectors with product quantiser
         if verbosity.detailed_verbosity() {
             println!(" Encoding residuals ...");
         }
@@ -395,21 +359,6 @@ where
     /// Buffers sized for this index
     fn scratch(&self) -> AdcScratch<T> {
         AdcScratch::new(self.dim, self.codebook.m(), self.codebook.n_centroids())
-    }
-
-    /// Resolve the probe count
-    ///
-    /// ### Params
-    ///
-    /// * `nprobe` - Requested cells, `sqrt(nlist)` when `None`
-    ///
-    /// ### Returns
-    ///
-    /// Cells to probe, at most `nlist`
-    fn resolve_nprobe(&self, nprobe: Option<usize>) -> usize {
-        nprobe
-            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
-            .min(self.nlist)
     }
 
     /// Map a query into codebook space
@@ -504,7 +453,7 @@ where
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
         self.check_dim(query_vec.len())?;
-        let nprobe = self.resolve_nprobe(nprobe);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k = k.min(self.n);
 
         let mut s = self.scratch();
@@ -544,7 +493,7 @@ where
         self.check_dim(query_dim)?;
         let dim = self.dim;
         let nq = queries.len() / dim;
-        let nprobe = self.resolve_nprobe(nprobe);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k = k.min(self.n);
         let progress = QueryProgress::new("IVF-OPQ index", nq, false, verbosity);
 
@@ -599,14 +548,7 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, nprobe);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, nprobe)
+        self.query(&row_to_cow(query_row), k, nprobe)
     }
 
     /// Generate kNN graph from vectors stored in the index
@@ -635,7 +577,7 @@ where
         verbosity: Verbosity,
     ) -> KnnOptionResult<T> {
         let (m, dim) = (self.codebook.m(), self.dim);
-        let nprobe = self.resolve_nprobe(nprobe);
+        let nprobe = resolve_nprobe(nprobe, self.nlist);
         let k = k.min(self.n);
         let progress = QueryProgress::new("IVF-OPQ index", self.n, true, verbosity);
 
@@ -740,10 +682,6 @@ where
     }
 }
 
-///////////
-// Tests //
-///////////
-
 /////////////
 // IndexIo //
 /////////////
@@ -771,29 +709,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{create_simple_dataset, get_default_k_means};
     use faer::Mat;
-
-    fn create_simple_dataset() -> Mat<f32> {
-        let mut data = Vec::new();
-        // Create 6 vectors of 32 dimensions
-        // First 3 near origin
-        for i in 0..3 {
-            for j in 0..32 {
-                data.push(i as f32 * 0.1 + j as f32 * 0.01);
-            }
-        }
-        // Next 3 far from origin
-        for i in 0..3 {
-            for j in 0..32 {
-                data.push(10.0 + i as f32 * 0.1 + j as f32 * 0.01);
-            }
-        }
-        Mat::from_fn(6, 32, |i, j| data[i * 32 + j])
-    }
-
-    fn get_default_k_means() -> Option<KMeansTrainingParams> {
-        Some(KMeansTrainingParams::new(10, None, None))
-    }
 
     #[test]
     fn test_build_euclidean() {

@@ -3,7 +3,7 @@
 //! algorithm for fast querying.
 
 use faer::RowRef;
-use rand::{rng, rngs::SmallRng, seq::SliceRandom, Rng, SeedableRng};
+use rand::{rngs::SmallRng, seq::SliceRandom, Rng, SeedableRng};
 use rayon::prelude::*;
 use std::cell::{RefCell, UnsafeCell};
 use std::cmp::{Ordering, Reverse};
@@ -513,7 +513,8 @@ where
     ///   symmetric behaviour.
     /// * `alpha_pass1` - Pruning alpha for pass 1
     /// * `alpha_pass2` - Pruning alpha for pass 2
-    /// * `seed` - Random seed
+    /// * `seed` - Random seed. Threads update the graph concurrently, so a
+    ///   build only repeats exactly on one thread
     /// * `verbosity` - Prints start and end at `Normal`
     ///
     /// ### Returns
@@ -546,17 +547,7 @@ where
         build_graph.initialise_random(seed as u64);
 
         // pre-calculate norms for Cosine
-        let norms = if metric == Dist::Cosine {
-            (0..n)
-                .map(|i| {
-                    let start = i * dim;
-                    let end = start + dim;
-                    T::calculate_l2_norm(&vectors_flat[start..end])
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let norms = cosine_row_norms(&vectors_flat, dim, metric);
 
         let mut index = Self {
             vectors_flat,
@@ -576,11 +567,12 @@ where
             (alpha_pass2, l_build),
         ];
 
+        let mut rng = SmallRng::seed_from_u64(seed as u64 ^ SEED_MIX);
         for (pass, (alpha, l_build)) in passes.into_iter().enumerate() {
             let start = Instant::now();
             // random permutation of nodes for unbiased parallel updates
             let mut permutation: Vec<u32> = (0..n as u32).collect();
-            permutation.shuffle(&mut rng());
+            permutation.shuffle(&mut rng);
 
             permutation.par_iter().for_each(|&p| {
                 let p = p as usize;
@@ -691,10 +683,7 @@ where
     /// * `new_to_old` - Input row of each permuted row
     fn restore_order(&mut self, graph: Vec<u32>, new_to_old: &[u32]) {
         let (n, r) = (self.n, self.r);
-        let mut old_to_new = vec![0u32; n];
-        for (new, &old) in new_to_old.iter().enumerate() {
-            old_to_new[old as usize] = new as u32;
-        }
+        let old_to_new = invert_permutation(new_to_old);
         permute_rows_in_place(&mut self.vectors_flat, self.dim, &old_to_new);
         if !self.norms.is_empty() {
             permute_rows_in_place(&mut self.norms, 1, &old_to_new);
@@ -1125,14 +1114,7 @@ where
         k: usize,
         ef_search: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, ef_search);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, ef_search)
+        self.query(&row_to_cow(query_row), k, ef_search)
     }
 
     /// Generate kNN graph from vectors stored in the index
@@ -1141,7 +1123,7 @@ where
     ///
     /// * `k` - Number of neighbours to return
     /// * `ef_search` - Optional Beam width (higher = better recall, slower).
-    ///   If not provided, it will default to `100`.
+    ///   If not provided, it will default to `75`.
     /// * `return_dist` - Shall the distances be returned
     /// * `verbosity` - Prints start, progress and end at `Normal`
     ///
@@ -1508,6 +1490,34 @@ mod tests {
         let (i1, _) = idx1.query(&query, 3, None).unwrap();
         let (i2, _) = idx2.query(&query, 3, None).unwrap();
         assert_eq!(i1, i2);
+    }
+
+    #[test]
+    fn test_same_seed_same_graph_on_one_thread() {
+        let mut rng = SmallRng::seed_from_u64(1);
+        let data: Vec<f32> = (0..500 * 8).map(|_| rng.random()).collect();
+        let build = |seed| {
+            VamanaIndex::<f32>::build(
+                (&data[..], 500, 8),
+                Dist::SquaredEuclidean,
+                8,
+                20,
+                None,
+                1.0,
+                1.2,
+                seed,
+                Verbosity::Quiet,
+            )
+            .graph
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            assert_eq!(build(42), build(42));
+            assert_ne!(build(42), build(43));
+        });
     }
 
     #[test]

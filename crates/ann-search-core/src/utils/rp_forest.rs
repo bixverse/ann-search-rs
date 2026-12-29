@@ -118,10 +118,7 @@ where
     T: AnnSearchFloat,
 {
     let sentinel = SENTINEL_PID as u32;
-    let mut old_to_new = vec![0u32; new_to_old.len()];
-    for (new, &old) in new_to_old.iter().enumerate() {
-        old_to_new[old as usize] = new as u32;
-    }
+    let old_to_new = crate::utils::invert_permutation(new_to_old);
     let mut out = vec![(sentinel, <T as num_traits::Float>::max_value()); graph.len()];
     out.par_chunks_mut(k)
         .zip(old_to_new.par_iter())

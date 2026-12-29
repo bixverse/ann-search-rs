@@ -7,8 +7,7 @@
 //! into four independent `udot.4s` chains without any help. Hand-written
 //! intrinsics are *worse*: the stable NEON surface has no `vdotq_u32`
 //! (`stdarch_neon_dotprod` is unstable, rust#117224), so intrinsics fall back
-//! to `umull` plus widening pairwise adds. Measured at dim 128, the intrinsic
-//! version lost to this loop.
+//! to `umull` plus widening pairwise adds.
 //!
 //! Two things break the autovectorisation, so do not "tidy" them away:
 //!
@@ -24,8 +23,7 @@
 //! `||a - b||^2 = ||a||^2 + ||b||^2 - 2 a.b` lets the inner loop be a dot
 //! product rather than a squared difference, and a squared difference cannot
 //! use `udot` at all. The rearrangement is normally a cancellation footgun;
-//! here every term is an exact integer, so it is free. Measured ~1.5x faster
-//! than the squared-difference form in and out of cache.
+//! here every term is an exact integer, so it is free.
 
 /// Integer dot product of two code vectors.
 ///

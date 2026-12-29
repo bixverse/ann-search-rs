@@ -28,6 +28,13 @@ use crate::utils::Dist;
 // Consts //
 ////////////
 
+/// Training rows per centroid for k-means. The usual FAISS rule: enough to
+/// place a centroid, more only costs build time.
+const TRAIN_PER_CENTROID: usize = 256;
+
+/// Upper limit on the k-means training sample.
+pub const MAX_TRAIN: usize = 250_000;
+
 /// Default shift for [`SoarRule::Shifted`] under squared Euclidean.
 ///
 /// The derived shift is `eps * gamma`, with `eps` the local kNN radius and
@@ -80,13 +87,9 @@ where
     ///
     /// The distance to the different clusters
     fn get_centroids_dist(&self, query_vec: &[T], query_norm: T, nprobe: usize) -> Vec<(T, usize)> {
-        let mut cluster_dists: Vec<(T, usize)> = Vec::with_capacity(self.nlist());
+        let mut cluster_dists = Vec::new();
         self.scan_centroids(query_vec, query_norm, false, &mut cluster_dists);
-
-        if nprobe < self.nlist() {
-            cluster_dists.select_nth_unstable_by(nprobe, |a, b| a.0.partial_cmp(&b.0).unwrap());
-        }
-
+        partition_nearest(&mut cluster_dists, nprobe);
         cluster_dists
     }
 
@@ -184,16 +187,22 @@ where
     ///
     /// The distance to the different clusters
     fn get_centroids_prenorm(&self, query_vec: &[T], nprobe: usize) -> Vec<(T, usize)> {
-        // find top nprobe centroids
-        let mut cluster_dists: Vec<(T, usize)> = Vec::with_capacity(self.nlist());
+        let mut cluster_dists = Vec::new();
         self.scan_centroids(query_vec, T::one(), true, &mut cluster_dists);
-
-        let nprobe = nprobe.min(self.nlist());
-        if nprobe < self.nlist() {
-            cluster_dists.select_nth_unstable_by(nprobe, |a, b| a.0.partial_cmp(&b.0).unwrap());
-        }
-
+        partition_nearest(&mut cluster_dists, nprobe);
         cluster_dists
+    }
+}
+
+/// Move the `nprobe` nearest cells to the front, in no particular order.
+///
+/// ### Params
+///
+/// * `cluster_dists` - `(distance, cell)` per centroid
+/// * `nprobe` - Cells to bring forward; a no-op when it covers all of them
+fn partition_nearest<T: Float>(cluster_dists: &mut [(T, usize)], nprobe: usize) {
+    if nprobe < cluster_dists.len() {
+        cluster_dists.select_nth_unstable_by(nprobe, |a, b| a.0.partial_cmp(&b.0).unwrap());
     }
 }
 
@@ -498,6 +507,46 @@ impl Default for KMeansTrainingParams {
 /////////////
 // Helpers //
 /////////////
+
+/// Row norms in the form the GEMM assignment expects.
+///
+/// ### Params
+///
+/// * `rows` - Row-major rows
+/// * `dim` - Row length
+/// * `metric` - Distance metric
+///
+/// ### Returns
+///
+/// `||x||^2` per row for Euclidean, `||x||` for cosine
+fn metric_norms<T>(rows: &[T], dim: usize, metric: &Dist) -> Vec<T>
+where
+    T: Float + Send + Sync + SimdDistance,
+{
+    let norm = match metric {
+        Dist::SquaredEuclidean => |v: &[T]| T::dot_simd(v, v),
+        Dist::Cosine => T::calculate_l2_norm,
+        Dist::Manhattan => unreachable!(),
+    };
+    rows.par_chunks_exact(dim).map(norm).collect()
+}
+
+/// Reciprocal that yields zero instead of infinity on a zero input
+///
+/// ### Params
+///
+/// * `x` - Value to invert
+///
+/// ### Returns
+/// `1 / x`, or zero when `x` is not strictly positive.
+#[inline(always)]
+fn safe_recip<T: Float>(x: T) -> T {
+    if x > T::zero() {
+        x.recip()
+    } else {
+        T::zero()
+    }
+}
 
 /// Find minimum distance from vector to any centroid
 ///
@@ -1084,14 +1133,7 @@ fn gemm_assign_full<T>(
         Dist::SquaredEuclidean => centroid_norms.iter().map(|&cn| (two, -cn)).unzip(),
         Dist::Cosine => centroid_norms
             .iter()
-            .map(|&cn| {
-                let inv = if cn > T::zero() {
-                    T::one() / cn
-                } else {
-                    T::zero()
-                };
-                (inv, T::zero())
-            })
+            .map(|&cn| (safe_recip(cn), T::zero()))
             .unzip(),
         Dist::Manhattan => unreachable!(),
     };
@@ -1131,12 +1173,7 @@ fn gemm_assign_full<T>(
                             lower_block[i] = (norm_block[i] - second).max(T::zero()).sqrt();
                         }
                         Dist::Cosine => {
-                            let xn = norm_block[i];
-                            let inv_xn = if xn > T::zero() {
-                                T::one() / xn
-                            } else {
-                                T::zero()
-                            };
+                            let inv_xn = safe_recip(norm_block[i]);
                             upper_block[i] = T::one() - best * inv_xn;
                             lower_block[i] = T::one() - second * inv_xn;
                         }
@@ -1416,7 +1453,7 @@ fn gemm_min_dist_update<T>(
                             Dist::Cosine => {
                                 let cn = &cand_norms[c0..c0 + kb];
                                 for c in 0..kb {
-                                    let d = T::one() - col[c] / (xn * cn[c]);
+                                    let d = cosine_from_dot(col[c], xn * cn[c]);
                                     if d < best {
                                         best = d;
                                     }
@@ -1431,7 +1468,7 @@ fn gemm_min_dist_update<T>(
         );
 }
 
-/// Reassign a subset of "dirty" points whose bounds are no longer tight.
+/// Reassign a subset of "dirty" points whose bounds are not tight, Euclidean only.
 ///
 /// For small dirty sets (< GEMM_DIRTY_THRESHOLD), computes distances
 /// directly via SIMD dot products to avoid gather/scatter overhead.
@@ -1441,14 +1478,11 @@ fn gemm_min_dist_update<T>(
 /// ### Params
 ///
 /// * `data` - All vectors, flattened row-major
-/// * `data_norms_sq` - Per-vector norms: `||x||^2` for Euclidean, `||x||` for
-///   Cosine
+/// * `data_norms_sq` - `||x||^2` per vector
 /// * `dim` - Embedding dimension
 /// * `centroids` - All centroids, flattened row-major
-/// * `centroid_norms` - Per-centroid norms: `||c||^2` for Euclidean, `||c||`
-///   for Cosine
+/// * `centroid_norms` - `||c||^2` per centroid
 /// * `k` - Number of centroids
-/// * `metric` - Distance metric
 /// * `dirty` - Indices of vectors requiring reassignment
 /// * `assignments` - In/out: nearest centroid index per vector
 /// * `upper_bounds` - In/out: distance to nearest centroid per vector
@@ -1468,7 +1502,6 @@ fn gemm_reassign_dirty<T>(
     centroids: &[T],
     centroid_norms: &[T],
     k: usize,
-    metric: &Dist,
     dirty: &[usize],
     assignments: &mut [u32],
     upper_bounds: &mut [T],
@@ -1492,57 +1525,21 @@ fn gemm_reassign_dirty<T>(
             let mut best_score = T::neg_infinity();
             let mut second_score = T::neg_infinity();
 
-            match metric {
-                Dist::SquaredEuclidean => {
-                    for c in 0..k {
-                        let cent = &centroids[c * dim..(c + 1) * dim];
-                        let dot = T::dot_simd(vec, cent);
-                        let score = two * dot - centroid_norms[c];
-                        if score > best_score {
-                            second_score = best_score;
-                            best_score = score;
-                            best_c = c;
-                        } else if score > second_score {
-                            second_score = score;
-                        }
-                    }
-                    assignments[i] = best_c as u32;
-                    upper_bounds[i] = (data_norms_sq[i] - best_score).max(T::zero()).sqrt();
-                    lower_bounds[i] = (data_norms_sq[i] - second_score).max(T::zero()).sqrt();
-                }
-                Dist::Cosine => {
-                    for c in 0..k {
-                        let cent = &centroids[c * dim..(c + 1) * dim];
-                        let dot = T::dot_simd(vec, cent);
-                        let cn = centroid_norms[c];
-                        let inv_cn = if cn > T::zero() {
-                            T::one() / cn
-                        } else {
-                            T::zero()
-                        };
-                        let score = dot * inv_cn;
-                        if score > best_score {
-                            second_score = best_score;
-                            best_score = score;
-                            best_c = c;
-                        } else if score > second_score {
-                            second_score = score;
-                        }
-                    }
-                    let xn = data_norms_sq[i];
-                    let inv_xn = if xn > T::zero() {
-                        T::one() / xn
-                    } else {
-                        T::zero()
-                    };
-                    assignments[i] = best_c as u32;
-                    upper_bounds[i] = T::one() - best_score * inv_xn;
-                    lower_bounds[i] = T::one() - second_score * inv_xn;
-                }
-                Dist::Manhattan => {
-                    unreachable!()
+            for c in 0..k {
+                let cent = &centroids[c * dim..(c + 1) * dim];
+                let dot = T::dot_simd(vec, cent);
+                let score = two * dot - centroid_norms[c];
+                if score > best_score {
+                    second_score = best_score;
+                    best_score = score;
+                    best_c = c;
+                } else if score > second_score {
+                    second_score = score;
                 }
             }
+            assignments[i] = best_c as u32;
+            upper_bounds[i] = (data_norms_sq[i] - best_score).max(T::zero()).sqrt();
+            lower_bounds[i] = (data_norms_sq[i] - second_score).max(T::zero()).sqrt();
         }
         return;
     }
@@ -1563,7 +1560,7 @@ fn gemm_reassign_dirty<T>(
         centroids,
         centroid_norms,
         k,
-        metric,
+        &Dist::SquaredEuclidean,
         Some(&prior),
         &mut tmp_assign[..nd],
         &mut tmp_upper[..nd],
@@ -1693,6 +1690,10 @@ where
 /// * `metric` - Distance metric
 /// * `balanced` - Run [`adjust_centers`] before recomputing the norms
 /// * `seed` - Seeds the donor walk when `balanced` is set
+///
+/// ### Returns
+///
+/// Number of centroids the balancing reseeded
 #[allow(clippy::too_many_arguments)]
 fn update_centroids<T>(
     data: &[T],
@@ -1705,7 +1706,8 @@ fn update_centroids<T>(
     metric: &Dist,
     balanced: bool,
     seed: usize,
-) where
+) -> usize
+where
     T: Float + Send + Sync + SimdDistance,
 {
     let num_threads = rayon::current_num_threads();
@@ -1752,20 +1754,14 @@ fn update_centroids<T>(
 
     // Balancing has to land between the means and the norms: it moves
     // centroids, so norms computed before it would be stale.
-    if balanced {
-        adjust_centers(centroids, dim, k, data, n, assignments, &counts, seed);
-    }
+    let adjusted = if balanced {
+        adjust_centers(centroids, dim, k, data, n, assignments, &counts, seed)
+    } else {
+        0
+    };
 
-    for c in 0..k {
-        let cent = &centroids[c * dim..(c + 1) * dim];
-        centroid_norms[c] = match metric {
-            Dist::SquaredEuclidean => T::dot_simd(cent, cent), // ||c||^2
-            Dist::Cosine => T::calculate_l2_norm(cent),        // ||c||
-            Dist::Manhattan => {
-                unreachable!()
-            }
-        };
-    }
+    centroid_norms.copy_from_slice(&metric_norms(centroids, dim, metric));
+    adjusted
 }
 
 /// Compute per-centroid drift after an update step
@@ -2068,7 +2064,6 @@ fn hamerly_lloyd<T>(
             centroids,
             centroid_norms_sq,
             k,
-            &Dist::SquaredEuclidean,
             &dirty,
             &mut assignments,
             &mut upper,
@@ -2199,14 +2194,7 @@ fn gemm_lloyd<T>(
 /// Parallel Lloyd's k-means iterations
 ///
 /// Iteratively assigns vectors to nearest centroids and recomputes
-/// centroid positions. Uses Rayon for parallel assignment and
-/// fold-reduce for centroid updates.
-///
-/// The only Lloyd path that inlines its own centroid update rather than
-/// calling [`update_centroids`], so the balancing hook is repeated in the body
-/// rather than inherited. It also tests convergence *before* the update, which
-/// is why the test additionally requires that the previous iteration reseeded
-/// nothing.
+/// centroid positions.
 ///
 /// ### Params
 ///
@@ -2242,14 +2230,8 @@ fn parallel_lloyd<T>(
     T: Float + Send + Sync + SimdDistance + ComplexField,
 {
     let mut prev_assignments: Vec<u32> = vec![u32::MAX; n];
-    let num_threads = rayon::current_num_threads();
-    let chunk_size = (n + num_threads - 1) / num_threads.max(1);
-    // Reseeds performed by the previous iteration. This path tests convergence
-    // before the centroid update, so a starved cluster that only gets rescued
-    // in the update half would otherwise never be rescued at all: assignments
-    // settle, the loop breaks, and the balancing never runs. Staying in until
-    // balancing has nothing left to do closes that. Pinned at zero whenever
-    // `balanced` is off, so the unbalanced path keeps its exact old behaviour.
+    // Convergence is tested before the update, so without this a cluster still
+    // being reseeded when the assignments settle would be left starved.
     let mut last_adjusted = 0usize;
 
     for iter in 0..max_iters {
@@ -2279,70 +2261,18 @@ fn parallel_lloyd<T>(
             break;
         }
 
-        let (new_sums, counts) = assignments
-            .par_chunks(chunk_size)
-            .enumerate()
-            .map(|(chunk_idx, assignment_chunk)| {
-                let mut local_sums = vec![T::zero(); k * dim];
-                let mut local_counts = vec![0usize; k];
-
-                let start_idx = chunk_idx * chunk_size;
-                let data_chunk = &data[start_idx * dim..(start_idx + assignment_chunk.len()) * dim];
-
-                for (i, &cluster) in assignment_chunk.iter().enumerate() {
-                    local_counts[cluster as usize] += 1;
-                    let vec = &data_chunk[i * dim..(i + 1) * dim];
-                    let cluster_offset = cluster as usize * dim;
-
-                    T::add_assign_simd(&mut local_sums[cluster_offset..cluster_offset + dim], vec);
-                }
-                (local_sums, local_counts)
-            })
-            .reduce(
-                || (vec![T::zero(); k * dim], vec![0usize; k]),
-                |(mut sums1, mut counts1), (sums2, counts2)| {
-                    T::add_assign_simd(&mut sums1, &sums2);
-                    for i in 0..counts1.len() {
-                        counts1[i] += counts2[i];
-                    }
-                    (sums1, counts1)
-                },
-            );
-
-        // Update centroids and compute STANDARD norms
-        for c in 0..k {
-            if counts[c] > 0 {
-                let count_t = T::from(counts[c]).unwrap();
-                let cluster_offset = c * dim;
-
-                for d in 0..dim {
-                    centroids[cluster_offset + d] = new_sums[cluster_offset + d] / count_t;
-                }
-            }
-        }
-
-        // This path inlines its own update rather than calling
-        // `update_centroids`, so the balancing hook is repeated here. It must
-        // land before the norms for the same reason: it moves centroids.
-        if balanced {
-            last_adjusted = adjust_centers(
-                centroids,
-                dim,
-                k,
-                data,
-                n,
-                &assignments,
-                &counts,
-                seed.wrapping_add(iter),
-            );
-        }
-
-        if matches!(metric, Dist::Cosine) {
-            for c in 0..k {
-                let cent = &centroids[c * dim..(c + 1) * dim];
-                centroid_norms[c] = T::calculate_l2_norm(cent);
-            }
-        }
+        last_adjusted = update_centroids(
+            data,
+            dim,
+            n,
+            &assignments,
+            centroids,
+            centroid_norms,
+            k,
+            metric,
+            balanced,
+            seed.wrapping_add(iter),
+        );
 
         std::mem::swap(&mut prev_assignments, &mut assignments);
 
@@ -2708,34 +2638,8 @@ fn gemm_assign<T>(
 where
     T: Float + Send + Sync + SimdDistance + ComplexField,
 {
-    let data_norms: Vec<T> = match metric {
-        Dist::SquaredEuclidean => (0..n)
-            .map(|i| {
-                let v = &data[i * dim..(i + 1) * dim];
-                T::dot_simd(v, v)
-            })
-            .collect(),
-        Dist::Cosine => (0..n)
-            .map(|i| T::calculate_l2_norm(&data[i * dim..(i + 1) * dim]))
-            .collect(),
-        Dist::Manhattan => {
-            unreachable!("Manhatten is not reachable for GEMM.")
-        }
-    };
-    let centroid_norms: Vec<T> = match metric {
-        Dist::SquaredEuclidean => (0..k)
-            .map(|c| {
-                let cent = &centroids[c * dim..(c + 1) * dim];
-                T::dot_simd(cent, cent)
-            })
-            .collect(),
-        Dist::Cosine => (0..k)
-            .map(|c| T::calculate_l2_norm(&centroids[c * dim..(c + 1) * dim]))
-            .collect(),
-        Dist::Manhattan => {
-            unreachable!("Manhatten is not reachable for GEMM.")
-        }
-    };
+    let data_norms = metric_norms(&data[..n * dim], dim, metric);
+    let centroid_norms = metric_norms(&centroids[..k * dim], dim, metric);
 
     let mut assignments = vec![0u32; n];
     let mut upper = vec![T::zero(); n];
@@ -2763,7 +2667,6 @@ where
 /// ### Params
 ///
 /// * `data` - Vectors to assign (flattened)
-/// * `_data_norms` - Norms of the vectors (unused)
 /// * `dim` - Embedding dimensions
 /// * `n` - Number of vectors
 /// * `centroids` - Current centroids
@@ -2777,7 +2680,6 @@ where
 #[allow(clippy::too_many_arguments)]
 fn direct_assign<T>(
     data: &[T],
-    _data_norms: &[T],
     dim: usize,
     n: usize,
     centroids: &[T],
@@ -2791,22 +2693,8 @@ where
     let two = T::one() + T::one();
 
     let shortcut_norms: Vec<T> = match metric {
-        Dist::SquaredEuclidean => (0..k)
-            .map(|c| {
-                let cent = &centroids[c * dim..(c + 1) * dim];
-                T::dot_simd(cent, cent)
-            })
-            .collect(),
-        Dist::Cosine => (0..k)
-            .map(|c| {
-                let norm = centroid_norms[c];
-                if norm > T::zero() {
-                    T::one() / norm
-                } else {
-                    T::zero()
-                }
-            })
-            .collect(),
+        Dist::SquaredEuclidean => metric_norms(centroids, dim, metric),
+        Dist::Cosine => (0..k).map(|c| safe_recip(centroid_norms[c])).collect(),
         Dist::Manhattan => {
             unreachable!("Manhatten is not reachable for direct assign.")
         }
@@ -2858,7 +2746,7 @@ where
 /// ### Params
 ///
 /// * `data` - Vectors to assign (flattened)
-/// * `data_norms` - Norms of the vector
+/// * `_data_norms` - Unused; norms are computed as needed
 /// * `dim` - Embedding dimensions
 /// * `n` - Number of vectors
 /// * `centroids` - Current centroids
@@ -2872,7 +2760,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub fn assign_all_parallel<T>(
     data: &[T],
-    data_norms: &[T],
+    _data_norms: &[T],
     dim: usize,
     n: usize,
     centroids: &[T],
@@ -2886,16 +2774,7 @@ where
     if dim >= GEMM_DIM_THRESHOLD {
         gemm_assign(data, dim, n, centroids, k, metric)
     } else {
-        direct_assign(
-            data,
-            data_norms,
-            dim,
-            n,
-            centroids,
-            centroid_norms,
-            k,
-            metric,
-        )
+        direct_assign(data, dim, n, centroids, centroid_norms, k, metric)
     }
 }
 
@@ -3084,23 +2963,6 @@ pub enum SoarRule {
         /// Weight on the parallel component of the candidate residual.
         lambda: f64,
     },
-}
-
-/// Reciprocal that yields zero instead of infinity on a zero input
-///
-/// ### Params
-///
-/// * `x` - Value to invert
-///
-/// ### Returns
-/// `1 / x`, or zero when `x` is not strictly positive.
-#[inline(always)]
-fn safe_recip<T: Float>(x: T) -> T {
-    if x > T::zero() {
-        x.recip()
-    } else {
-        T::zero()
-    }
 }
 
 /// Nearest centroid to a point, skipping one cluster
@@ -3498,22 +3360,7 @@ where
         return Ok(centroids);
     }
 
-    let data_norms: Vec<T> = match metric {
-        Dist::SquaredEuclidean => (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let v = &data[i * dim..(i + 1) * dim];
-                T::dot_simd(v, v)
-            })
-            .collect(),
-        Dist::Cosine => (0..n)
-            .into_par_iter()
-            .map(|i| T::calculate_l2_norm(&data[i * dim..(i + 1) * dim]))
-            .collect(),
-        Dist::Manhattan => {
-            unreachable!("Manhattan distance not reachable for train_centroids().")
-        }
-    };
+    let data_norms = metric_norms(&data[..n * dim], dim, metric);
 
     let start = Instant::now();
     if verbosity.normal_verbosity() {
@@ -3538,20 +3385,7 @@ where
         );
     }
 
-    let mut centroid_norms: Vec<T> = match metric {
-        Dist::SquaredEuclidean => (0..n_centroids)
-            .map(|i| {
-                let c = &centroids[i * dim..(i + 1) * dim];
-                T::dot_simd(c, c)
-            })
-            .collect(),
-        Dist::Cosine => (0..n_centroids)
-            .map(|i| T::calculate_l2_norm(&centroids[i * dim..(i + 1) * dim]))
-            .collect(),
-        Dist::Manhattan => {
-            unreachable!("Manhattan distance not reachable for train_centroids().")
-        }
-    };
+    let mut centroid_norms = metric_norms(&centroids, dim, metric);
 
     let lloyd_path = resolve_path(params.path, dim, metric);
 
@@ -3652,26 +3486,7 @@ where
 ///
 /// Tuple of (all_indices, offsets) for CSR access
 pub fn build_csr_layout(assignments: Vec<u32>, n: usize, nlist: usize) -> (Vec<u32>, Vec<u32>) {
-    let mut offsets = vec![0u32; nlist + 1];
-    for &cluster in &assignments {
-        offsets[cluster as usize + 1] += 1;
-    }
-
-    // Prefix sum to find starting positions
-    for i in 1..=nlist {
-        offsets[i] += offsets[i - 1];
-    }
-
-    let mut all_indices = vec![0u32; n];
-    let mut current_pos = offsets.clone();
-
-    for (vec_idx, &cluster) in assignments.iter().enumerate() {
-        let pos = current_pos[cluster as usize];
-        all_indices[pos as usize] = vec_idx as u32;
-        current_pos[cluster as usize] += 1;
-    }
-
-    (all_indices, offsets)
+    invert_assignments_csr(&assignments, n, 1, nlist)
 }
 
 /// Pick IVF cells to probe such that we reach at least `k` reachable vectors.
@@ -3817,6 +3632,100 @@ pub fn print_cluster_summary(assignments: &[u32], nlist: usize) {
     println!("     Max:    {}", max);
     println!("     Mean:   {}", mean);
     println!("     Imbalance ratio: {:.2}", max as f64 / mean as f64);
+}
+
+/// Sample training rows and run k-means on them.
+///
+/// ### Params
+///
+/// * `rows` - Row-major rows, `n * dim`
+/// * `dim` - Row length
+/// * `n` - Number of rows
+/// * `nlist` - Number of centroids
+/// * `metric` - Metric to cluster under
+/// * `k_means_params` - K-means parameters, defaults when `None`
+/// * `seed` - Random seed
+/// * `verbosity` - Prints one timed stage line at `Detailed`
+///
+/// ### Returns
+///
+/// `(centroids, training rows)`, both row-major
+#[allow(clippy::too_many_arguments)]
+pub fn train_ivf_centroids<T>(
+    rows: &[T],
+    dim: usize,
+    n: usize,
+    nlist: usize,
+    metric: &Dist,
+    k_means_params: Option<KMeansTrainingParams>,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<(Vec<T>, Vec<T>), AnnSearchErrors>
+where
+    T: AnnSearchFloat,
+{
+    let n_train = (TRAIN_PER_CENTROID * nlist).min(MAX_TRAIN).min(n).max(1);
+    let (training, _) = sample_vectors(rows, dim, n, n_train, seed);
+    let centroids = train_centroids_logged(
+        &training,
+        dim,
+        nlist,
+        metric,
+        k_means_params,
+        seed,
+        verbosity,
+    )?;
+    Ok((centroids, training))
+}
+
+/// Run k-means and print the timed stage line of the parent build.
+///
+/// ### Params
+///
+/// * `training` - Row-major training rows
+/// * `dim` - Row length
+/// * `nlist` - Number of centroids
+/// * `metric` - Metric to cluster under
+/// * `k_means_params` - K-means parameters, defaults when `None`
+/// * `seed` - Random seed
+/// * `verbosity` - Prints the stage line at `Detailed`
+///
+/// ### Returns
+///
+/// Row-major centroids, `nlist * dim`
+pub fn train_centroids_logged<T>(
+    training: &[T],
+    dim: usize,
+    nlist: usize,
+    metric: &Dist,
+    k_means_params: Option<KMeansTrainingParams>,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<Vec<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat,
+{
+    let n_train = training.len() / dim;
+    let start = Instant::now();
+    let centroids = train_centroids(
+        training,
+        dim,
+        n_train,
+        nlist,
+        metric,
+        k_means_params,
+        seed,
+        Verbosity::Quiet,
+    )?;
+    if verbosity.detailed_verbosity() {
+        println!(
+            " Trained k-means ({} centroids, {} samples) in {:.2?}",
+            nlist.separate_with_underscores(),
+            n_train.separate_with_underscores(),
+            start.elapsed()
+        );
+    }
+    Ok(centroids)
 }
 
 ///////////
@@ -4739,6 +4648,28 @@ mod tests {
             got.sort_by(|a, b| a.partial_cmp(b).unwrap());
             got.dedup();
             assert_eq!(got.len(), 3, "seed {seed}: duplicate seed drawn");
+        }
+    }
+
+    #[test]
+    fn test_kmeans_parallel_cosine_survives_zero_row() {
+        // Dims on both sides of the GEMM threshold take different paths.
+        for dim in [8usize, 32] {
+            let (n, k) = (2000usize, 10usize);
+            let mut rng = StdRng::seed_from_u64(1);
+            let mut data: Vec<f32> = (0..n * dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+            data[700 * dim..701 * dim].fill(0.0);
+
+            let init = KMeansInit::KMeansParallel;
+            let centroids = init_centroids(&data, dim, n, k, &Dist::Cosine, init, 42);
+            let zeros = centroids
+                .chunks_exact(dim)
+                .filter(|c| c.iter().all(|&v| v == 0.0))
+                .count();
+            assert!(
+                zeros <= 1,
+                "dim {dim}: {zeros} of {k} seeds are the zero row"
+            );
         }
     }
 }

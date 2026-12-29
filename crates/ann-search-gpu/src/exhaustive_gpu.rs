@@ -7,8 +7,8 @@ use num_traits::Float;
 use std::sync::OnceLock;
 
 use crate::dist_gpu::*;
-use crate::normalise_rows;
 use crate::prelude::*;
+use crate::{device_rows, pad_rows};
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 
 ////////////////////////
@@ -84,14 +84,9 @@ where
 
         let (vectors_flat, n, dim) = data.into_row_major();
 
-        let line = LINE_SIZE;
-        let dim_padded = dim.next_multiple_of(line);
+        let dim_padded = dim.next_multiple_of(LINE_SIZE);
 
-        let vectors_padded = if dim_padded != dim {
-            pad_vectors(&vectors_flat, n, dim, dim_padded)
-        } else {
-            vectors_flat
-        };
+        let vectors_padded = pad_rows(vectors_flat, n, dim, dim_padded).into_owned();
 
         log.finish();
 
@@ -111,7 +106,7 @@ where
     /// ### Params
     ///
     /// * `client` - Compute client for this index's device
-    /// * `rows` - The stored rows already through [`Self::metric_rows`], if
+    /// * `rows` - The stored rows already through [`Self::stored_rows`], if
     ///   the caller holds them; saves a second normalised copy under Cosine
     ///
     /// ### Returns
@@ -127,7 +122,7 @@ where
         }
         let rows = match rows {
             Some(r) => std::borrow::Cow::Borrowed(r),
-            None => self.metric_rows(&self.vectors_flat),
+            None => self.stored_rows(),
         };
         let vectors = GpuTensor::<T>::from_slice(&rows, vec![self.n, self.dim_padded], client)?;
         // A concurrent first query may have won the race; either upload is
@@ -136,24 +131,19 @@ where
         Ok(self.db_gpu.get().expect("set just above"))
     }
 
-    /// Padded rows as the kernels want them: unit-normalised under Cosine,
-    /// unchanged otherwise.
-    ///
-    /// ### Params
-    ///
-    /// * `rows` - Row-major vectors padded to `dim_padded`
+    /// The stored rows, unit-normalised under Cosine.
     ///
     /// ### Returns
     ///
-    /// The rows, borrowed when nothing changes.
-    fn metric_rows<'a>(&self, rows: &'a [T]) -> std::borrow::Cow<'a, [T]> {
-        if self.metric == Dist::Cosine {
-            let mut owned = rows.to_vec();
-            normalise_rows(&mut owned, self.dim_padded);
-            std::borrow::Cow::Owned(owned)
-        } else {
-            std::borrow::Cow::Borrowed(rows)
-        }
+    /// The rows, borrowed when nothing changes
+    fn stored_rows(&self) -> std::borrow::Cow<'_, [T]> {
+        device_rows(
+            &self.vectors_flat,
+            self.n,
+            self.dim_padded,
+            self.dim_padded,
+            self.metric,
+        )
     }
 
     /// Query the exhaustive index
@@ -179,14 +169,8 @@ where
         let progress = QueryProgress::new("Exhaustive-GPU index", n_query, false, verbosity);
 
         let dim_padded = self.dim_padded;
-        let mut vectors_query_padded = if dim_padded != self.dim {
-            pad_vectors(&vectors_query, n_query, dim_query, dim_padded)
-        } else {
-            vectors_query
-        };
-        if self.metric == Dist::Cosine {
-            normalise_rows(&mut vectors_query_padded, dim_padded);
-        }
+        let vectors_query_padded =
+            device_rows(vectors_query, n_query, dim_query, dim_padded, self.metric);
 
         let query_data = BatchData::new(&vectors_query_padded, n_query);
         let client = self.device.client();
@@ -229,7 +213,7 @@ where
         verbosity: Verbosity,
     ) -> KnnOptionResult<T> {
         let progress = QueryProgress::new("Exhaustive-GPU index", self.n, true, verbosity);
-        let queries = self.metric_rows(&self.vectors_flat);
+        let queries = self.stored_rows();
         let query_data = BatchData::new(&queries, self.n);
         let client = self.device.client();
         let db_gpu = self.resident_db(&client, Some(&queries))?;
@@ -246,11 +230,7 @@ where
         )?;
         progress.finish();
 
-        if return_dist {
-            Ok((indices, Some(distances)))
-        } else {
-            Ok((indices, None))
-        }
+        Ok((indices, return_dist.then_some(distances)))
     }
 
     /// Returns the size of the index in bytes
@@ -321,9 +301,7 @@ mod tests {
 
     /// Regression test: a dim that is not a multiple of `LINE_SIZE`.
     ///
-    /// `DimensionValidation::dim` used to report `dim_padded`, so every query
-    /// against an index with an unpadded dim was rejected with a bogus
-    /// `DimensionMismatch` before it ever reached the GPU.
+    /// The dimension check must compare against the raw dim, not the padded one.
     #[test]
     fn test_exhaustive_index_query_unpadded_dim() {
         let Some(device) = try_device() else {

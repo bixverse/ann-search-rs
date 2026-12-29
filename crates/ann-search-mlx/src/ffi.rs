@@ -1137,29 +1137,7 @@ impl MetalKernel {
     ///
     /// The kernel handle
     pub fn new(name: &str, inputs: &[&str], outputs: &[&str], source: &str) -> Self {
-        let cstr = |s: &str| CString::new(s).expect("kernel strings carry no NUL");
-        let in_c: Vec<CString> = inputs.iter().map(|s| cstr(s)).collect();
-        let out_c: Vec<CString> = outputs.iter().map(|s| cstr(s)).collect();
-        let in_p: Vec<*const c_char> = in_c.iter().map(|s| s.as_ptr()).collect();
-        let out_p: Vec<*const c_char> = out_c.iter().map(|s| s.as_ptr()).collect();
-        let (name, source, header) = (cstr(name), cstr(source), cstr(""));
-        // SAFETY: mlx-c copies every string; the vectors are freed after.
-        unsafe {
-            let in_v = mlx_vector_string_new_data(in_p.as_ptr(), in_p.len());
-            let out_v = mlx_vector_string_new_data(out_p.as_ptr(), out_p.len());
-            let raw = mlx_fast_metal_kernel_new(
-                name.as_ptr(),
-                in_v,
-                out_v,
-                source.as_ptr(),
-                header.as_ptr(),
-                true,
-                false,
-            );
-            mlx_vector_string_free(in_v);
-            mlx_vector_string_free(out_v);
-            Self { raw }
-        }
+        Self::with_header(name, inputs, outputs, "", source, false)
     }
 
     /// Queue the kernel on a stream (lazy, like any MLX op).
@@ -1185,56 +1163,7 @@ impl MetalKernel {
         template_ints: &[(&str, i32)],
         s: &Stream,
     ) -> Result<Vec<Array>, AnnSearchErrors> {
-        let (_padded, raw_in) = device_inputs(inputs, s)?;
-        let names: Vec<CString> = template_ints
-            .iter()
-            .map(|(n, _)| CString::new(*n).expect("template names carry no NUL"))
-            .collect();
-        // SAFETY: every handle created here is freed before returning; the
-        // outputs move into owned `Array`s.
-        unsafe {
-            let config = mlx_fast_metal_kernel_config_new();
-            let in_v = mlx_vector_array_new_data(raw_in.as_ptr(), raw_in.len());
-            let mut out_v = mlx_vector_array_new();
-            let mut code = 0;
-            for o in outputs {
-                code |= mlx_fast_metal_kernel_config_add_output_arg(
-                    config,
-                    o.shape.as_ptr(),
-                    o.shape.len(),
-                    o.dtype,
-                );
-            }
-            code |= mlx_fast_metal_kernel_config_set_grid(config, grid[0], grid[1], grid[2]);
-            code |= mlx_fast_metal_kernel_config_set_thread_group(
-                config,
-                threadgroup[0],
-                threadgroup[1],
-                threadgroup[2],
-            );
-            for (name, (_, v)) in names.iter().zip(template_ints) {
-                code |=
-                    mlx_fast_metal_kernel_config_add_template_arg_int(config, name.as_ptr(), *v);
-            }
-            if code == 0 {
-                code = mlx_fast_metal_kernel_apply(&mut out_v, self.raw, in_v, config, s.raw);
-            }
-            let mut res = Vec::with_capacity(outputs.len());
-            if code == 0 {
-                for i in 0..outputs.len() {
-                    let mut a = Array {
-                        raw: mlx_array_new(),
-                    };
-                    code |= mlx_vector_array_get(&mut a.raw, out_v, i);
-                    res.push(a);
-                }
-            }
-            mlx_vector_array_free(in_v);
-            mlx_vector_array_free(out_v);
-            mlx_fast_metal_kernel_config_free(config);
-            check(code, "mlx_fast_metal_kernel_apply")?;
-            Ok(res)
-        }
+        self.launch(inputs, outputs, grid, threadgroup, template_ints, None, s)
     }
 }
 
@@ -1327,17 +1256,55 @@ impl MetalKernel {
         template_ints: &[(&str, i32)],
         s: &Stream,
     ) -> Result<Vec<Array>, AnnSearchErrors> {
+        self.launch(
+            inputs,
+            outputs,
+            grid,
+            threadgroup,
+            template_ints,
+            Some(0.0),
+            s,
+        )
+    }
+
+    /// The launch behind [`MetalKernel::apply`] and
+    /// [`MetalKernel::apply_zeroed`].
+    ///
+    /// ### Params
+    ///
+    /// * `init` - Value every output is filled with first, `None` to leave them
+    ///   uninitialised
+    ///
+    /// The others as in [`MetalKernel::apply`].
+    ///
+    /// ### Returns
+    ///
+    /// The output arrays, in the registered order
+    #[allow(clippy::too_many_arguments)]
+    fn launch(
+        &self,
+        inputs: &[&Array],
+        outputs: &[OutputSpec],
+        grid: [i32; 3],
+        threadgroup: [i32; 3],
+        template_ints: &[(&str, i32)],
+        init: Option<f32>,
+        s: &Stream,
+    ) -> Result<Vec<Array>, AnnSearchErrors> {
         let (_padded, raw_in) = device_inputs(inputs, s)?;
         let names: Vec<CString> = template_ints
             .iter()
             .map(|(n, _)| CString::new(*n).expect("template names carry no NUL"))
             .collect();
-        // SAFETY: as for `apply`.
+        // SAFETY: every handle created here is freed before returning; the
+        // outputs move into owned `Array`s.
         unsafe {
             let config = mlx_fast_metal_kernel_config_new();
             let in_v = mlx_vector_array_new_data(raw_in.as_ptr(), raw_in.len());
             let mut out_v = mlx_vector_array_new();
-            let mut code = mlx_fast_metal_kernel_config_set_init_value(config, 0.0);
+            let mut code = init.map_or(0, |v| {
+                mlx_fast_metal_kernel_config_set_init_value(config, v)
+            });
             for o in outputs {
                 code |= mlx_fast_metal_kernel_config_add_output_arg(
                     config,

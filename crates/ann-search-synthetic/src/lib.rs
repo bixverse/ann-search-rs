@@ -1,11 +1,7 @@
 //! Synthetic datasets with realistic structure.
 //!
-//! These are the generators behind the numbers in `docs/benchmarks_*.md`. They
-//! used to live in `examples/commons/`, where nothing outside the repository
-//! could reach them, so a published benchmark table was not reproducible by
-//! anyone else. They are here so the gridsearch examples, downstream Rust
-//! crates and the Python bindings all draw from one implementation and one
-//! seed.
+//! These are the generators behind the numbers in `docs/benchmarks_*.md`, shared
+//! by the gridsearch examples, downstream Rust crates and the Python bindings.
 //!
 //! Uniform Gaussian noise is a poor benchmark for nearest-neighbour search:
 //! past a few dozen dimensions every point sits at roughly the same distance
@@ -121,41 +117,28 @@ pub fn parse_data(s: &str) -> Option<SyntheticData> {
     }
 }
 
-/// Generate synthetic single-cell-like data with cluster structure
+/// Plan the bridges between clusters and the cluster of every other sample.
 ///
-/// Creates data with multiple Gaussian clusters to simulate clusters, cell
-/// types in the data
+/// Each cluster is bridged to its nearest neighbour. Without the bridges the
+/// clusters are mutually unreachable, and a graph index whose descent commits to
+/// the wrong one has no path back.
 ///
 /// ### Params
 ///
-/// * `n_samples` - Number of samples (samples)
-/// * `dim` - Embedding dimensionality
-/// * `n_clusters` - Number of distinct clusters
-/// * `seed` - Random seed for reproducibility
+/// * `centres` - Cluster centres
+/// * `n_samples` - Total samples, bridge points included
+/// * `rng` - Random number generator
 ///
 /// ### Returns
 ///
-/// Matrix of shape (n_samples, dim)
-pub fn generate_clustered_data<T>(
+/// `(edges, assignments)`: the bridged cluster pairs, and a shuffled cluster id
+/// per sample that is not a bridge point
+fn plan_bridged_clusters(
+    centres: &[Vec<f64>],
     n_samples: usize,
-    dim: usize,
-    n_clusters: usize,
-    seed: u64,
-) -> (Mat<T>, Vec<usize>)
-where
-    T: Float + FromPrimitive + ComplexField,
-{
-    let mut rng = StdRng::seed_from_u64(seed);
-    let mut data = Mat::<T>::zeros(n_samples, dim);
-
-    let mut centres: Vec<Vec<f64>> = Vec::with_capacity(n_clusters);
-    let mut cluster_stds = Vec::with_capacity(n_clusters);
-    for _ in 0..n_clusters {
-        centres.push((0..dim).map(|_| rng.random_range(-7.5..7.5)).collect());
-        cluster_stds.push(rng.random_range(0.5..2.5));
-    }
-
-    // bridge edges: connect each cluster to its nearest neighbour, dedup
+    rng: &mut StdRng,
+) -> (Vec<(usize, usize)>, Vec<usize>) {
+    let n_clusters = centres.len();
     let mut edges: Vec<(usize, usize)> = Vec::new();
     if n_clusters >= 2 {
         for a in 0..n_clusters {
@@ -199,8 +182,48 @@ where
     while assignments.len() < n_blob {
         assignments.push(rng.random_range(0..n_clusters));
     }
-    assignments.shuffle(&mut rng);
+    assignments.shuffle(rng);
     assignments.truncate(n_blob);
+
+    (edges, assignments)
+}
+
+/// Generate synthetic single-cell-like data with cluster structure
+///
+/// Creates data with multiple Gaussian clusters to simulate clusters, cell
+/// types in the data
+///
+/// ### Params
+///
+/// * `n_samples` - Number of samples (samples)
+/// * `dim` - Embedding dimensionality
+/// * `n_clusters` - Number of distinct clusters
+/// * `seed` - Random seed for reproducibility
+///
+/// ### Returns
+///
+/// Matrix of shape (n_samples, dim)
+pub fn generate_clustered_data<T>(
+    n_samples: usize,
+    dim: usize,
+    n_clusters: usize,
+    seed: u64,
+) -> (Mat<T>, Vec<usize>)
+where
+    T: Float + FromPrimitive + ComplexField,
+{
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut data = Mat::<T>::zeros(n_samples, dim);
+
+    let mut centres: Vec<Vec<f64>> = Vec::with_capacity(n_clusters);
+    let mut cluster_stds = Vec::with_capacity(n_clusters);
+    for _ in 0..n_clusters {
+        centres.push((0..dim).map(|_| rng.random_range(-7.5..7.5)).collect());
+        cluster_stds.push(rng.random_range(0.5..2.5));
+    }
+
+    let (edges, assignments) = plan_bridged_clusters(&centres, n_samples, &mut rng);
+    let n_bridge = n_samples - assignments.len();
 
     let mut labels = Vec::with_capacity(n_samples);
     let mut row = 0;
@@ -368,56 +391,8 @@ where
     let sg = correlation_strength.clamp(0.0, 1.0).sqrt();
     let sl = (1.0 - correlation_strength.clamp(0.0, 1.0)).sqrt();
 
-    // Bridge edges: connect each cluster to its nearest neighbour, dedup.
-    // Without these the blobs are mutually unreachable, and a graph index
-    // whose greedy descent commits to the wrong blob has no path back. The
-    // other generators all carry connectivity of some kind, so this one had no
-    // business being the exception.
-    let mut edges: Vec<(usize, usize)> = Vec::new();
-    if n_clusters >= 2 {
-        for a in 0..n_clusters {
-            let mut best = usize::MAX;
-            let mut best_d = f64::INFINITY;
-            for b in 0..n_clusters {
-                if a == b {
-                    continue;
-                }
-                let d: f64 = centres[a]
-                    .iter()
-                    .zip(&centres[b])
-                    .map(|(x, y)| (x - y).powi(2))
-                    .sum();
-                if d < best_d {
-                    best_d = d;
-                    best = b;
-                }
-            }
-            let edge = (a.min(best), a.max(best));
-            if !edges.contains(&edge) {
-                edges.push(edge);
-            }
-        }
-    }
-
-    let n_bridge = if edges.is_empty() {
-        0
-    } else {
-        (n_samples as f64 * DEFAULT_BRIDGE_FRACTION) as usize
-    };
-    let n_blob = n_samples - n_bridge;
-
-    // variable cluster sizes over the blob budget
-    let mut assignments = Vec::new();
-    for cluster_idx in 0..n_clusters {
-        let weight = rng.random_range(0.5..2.5);
-        let n_in_cluster = ((n_blob as f64 * weight) / (n_clusters as f64 * 1.25)) as usize;
-        assignments.extend(vec![cluster_idx; n_in_cluster]);
-    }
-    while assignments.len() < n_blob {
-        assignments.push(rng.random_range(0..n_clusters));
-    }
-    assignments.shuffle(&mut rng);
-    assignments.truncate(n_blob);
+    let (edges, mut assignments) = plan_bridged_clusters(&centres, n_samples, &mut rng);
+    let n_blob = assignments.len();
 
     // sample = centre + isotropic floor + shared global component + cluster-local component
     for (i, &cluster_idx) in assignments.iter().enumerate() {

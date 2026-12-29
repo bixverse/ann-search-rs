@@ -2,7 +2,7 @@
 
 use ann_search_core::query::*;
 use ann_search_core::utils::nndescent_utils::ApplySortedUpdates;
-use ann_search_core::utils::{check_n_samples, pack_knn_results};
+use ann_search_core::utils::{check_n_samples, metric_or_default, pack_knn_results};
 
 use crate::prelude::*;
 use crate::{
@@ -18,9 +18,7 @@ use crate::{
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `dist_metric` - Distance metric: "euclidean", "cosine" or "manhattan"
 /// * `verbosity` - See [`Verbosity`]
 ///
@@ -35,10 +33,7 @@ pub fn build_exhaustive_index<T>(
 where
     T: AnnSearchFloat,
 {
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     ExhaustiveIndex::new(mat, metric, verbosity)
 }
@@ -47,9 +42,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - The exhaustive index
 /// * `k` - Number of neighbours to return
 /// * `return_dist` - Shall the distances be returned
@@ -108,9 +101,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
 ///   not supported.
 /// * `nlist` - Optional number of clusters. Defaults to sqrt(n).
@@ -136,10 +127,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     KmknnIndex::build(mat, metric, nlist, k_means_params, seed, verbosity)
 }
 
@@ -147,9 +135,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - The kMkNN index
 /// * `k` - Number of neighbours to return
 /// * `return_dist` - Shall the distances be returned
@@ -206,9 +192,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
 ///   not supported.
 /// * `n_trees` - Number of trees to use to build the index
@@ -230,10 +214,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     AnnoyIndex::new(mat, n_trees, metric, seed, verbosity)
 }
@@ -242,9 +223,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `k` - Number of neighbours to return
 /// * `index` - The AnnoyIndex to query.
 /// * `search_budget` - Search budget per tree
@@ -318,9 +297,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
 ///   not supported.
 /// * `seed` - Random seed for reproducibility
@@ -340,10 +317,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     BallTreeIndex::new(mat, metric, seed, verbosity)
 }
 
@@ -351,9 +325,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `k` - Number of neighbours to return
 /// * `index` - The BallTreeIndex to query
 /// * `search_budget` - Search budget (number of items to examine)
@@ -419,9 +391,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `m` - Number of bidirectional connections per layer.
 /// * `ef_construction` - Size of candidate list during construction.
 /// * `dist_metric` - Distance metric: "euclidean", "cosine" or "manhatten".
@@ -445,10 +415,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     Ok(HnswIndex::build(
         mat,
@@ -464,9 +431,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - Reference to the built HNSW index
 /// * `k` - Number of neighbours to return
 /// * `ef_search` - Size of candidate list during search (higher = better
@@ -542,9 +507,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `nlist` - Number of clusters to create
 /// * `k_means_params` - Optional k-means trainings parameters, see
 ///   [KMeansTrainingParams]. If not provided, will default to sensible
@@ -570,10 +533,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     IvfIndex::build(mat, metric, nlist, k_means_params, seed, verbosity)
 }
@@ -582,9 +542,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - Reference to the built IVF index
 /// * `k` - Number of neighbours to return
 /// * `nprobe` - Number of clusters to search (defaults to √nlist, capped
@@ -625,9 +583,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - Reference to the built IVF index
 /// * `k` - Number of neighbours to return
 /// * `nprobe` - Number of clusters to search (defaults to √nlist, capped
@@ -671,9 +627,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `nlist` - Number of clusters to create. Defaults to `sqrt(n)`. Spilling
 ///   pays off in the fine-cell regime, so larger values are worth trying here
 ///   in a way they are not for [`build_ivf_index`].
@@ -709,10 +663,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     SoarIndex::build(mat, metric, nlist, rule, k_means_params, seed, verbosity)
 }
@@ -721,9 +672,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - Reference to the built SOAR index
 /// * `k` - Number of neighbours to return
 /// * `nprobe` - Number of clusters to search. Higher values improve recall at
@@ -802,9 +751,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `dist_metric` - Distance metric: "euclidean", "cosine" or "manhattan".
 /// * `n_trees` - Number of trees to use to build the index
 /// * `seed` - Random seed for reproducibility
@@ -825,10 +772,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     Ok(KdTreeIndex::new(mat, n_trees, metric, seed, verbosity))
 }
@@ -837,9 +781,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - The KdTreeIndex to query
 /// * `k` - Number of neighbours to return
 /// * `search_budget` - Search budget (total items to examine)
@@ -905,9 +847,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhatten" is
 ///   not supported.
 /// * `num_tables` - Number of hash tables to use (with multi-probe, 4 to 8 is
@@ -940,10 +880,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     LSHIndex::new(
         mat,
@@ -962,9 +899,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - The LSH index
 /// * `k` - Number of neighbours to return
 /// * `max_candidates` - Optional cap on the number of unique candidates scored
@@ -1040,9 +975,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `dist_metric` - Distance metric: "euclidean", "cosine" or "manhatten".
 /// * `delta` - Early stop criterium for the algorithm.
 /// * `diversify_prob` - Bernoulli probability of pruning a redundant edge
@@ -1085,10 +1018,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_NND)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     NNDescent::new(
         mat,
@@ -1108,9 +1038,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - Reference to the built NNDescent index
 /// * `k` - Number of neighbours to return
 /// * `epsilon` - Search bound relaxation: the walk stops once no candidate
@@ -1237,9 +1165,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `dist_metric` - Distance metric: "euclidean", "cosine" or "manhattan".
 /// * `params` - Optional [`NNDescentKnnParams`]; `None` uses the defaults
 /// * `seed` - Random seed for reproducibility
@@ -1262,10 +1188,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_NND)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     Ok(NNDescent::knn_graph(
         mat.into_row_major(),
@@ -1284,9 +1207,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `r` - Maximum out-degree (edges per node).
 /// * `l_build` - Beam width during construction.
 /// * `l_build_pass1` - Beam width for the first pass, capped at `l_build`.
@@ -1320,10 +1241,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_U32)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     Ok(VamanaIndex::build(
         mat,
@@ -1342,12 +1260,10 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - Reference to the built index.
 /// * `k` - Number of neighbours to return.
-/// * `ef_search` - Optional beam width override. Defaults to 100 inside the
+/// * `ef_search` - Optional beam width override. Defaults to 75 inside the
 ///   index if `None`.
 /// * `return_dist` - Whether to return distances.
 /// * `verbosity` - See [`Verbosity`]
@@ -1415,9 +1331,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `params` - Build parameters; `None` for the defaults
 /// * `dist_metric` - "euclidean" or "cosine"
 /// * `seed` - Random seed
@@ -1438,10 +1352,7 @@ where
     T: AnnSearchFloat + ThreadLocalSearchState,
 {
     let mat = mat.into_row_major();
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
     PipnnIndex::build(mat, metric, &params.unwrap_or_default(), seed, verbosity)
 }
 
@@ -1518,9 +1429,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `r` - Maximum out-degree of the NSG graph
 /// * `l_build` - Beam width for the per-node candidate search on the input
 ///   kNN graph
@@ -1552,10 +1461,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_NND)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     let params = NsgBuildParams::new(r, l_build, c, knn_k);
     NsgIndex::build(mat, metric, params, seed, verbosity)
@@ -1601,9 +1507,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - Reference to the built index
 /// * `k` - Number of neighbours to return
 /// * `ef_search` - Optional beam width override. Defaults to `100` if `None`
@@ -1671,9 +1575,7 @@ where
 ///
 /// ### Params
 ///
-/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
-///   ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `mat` - Input data as samples x features, see [`AnnMatrix`]
 /// * `s` - Initial out-degree of the random seed graph
 /// * `r` - Maximum per-node adjacency
 /// * `t1` - Outer rounds
@@ -1706,10 +1608,7 @@ where
 {
     let mat = mat.into_row_major();
     check_n_samples(mat.1, MAX_SAMPLES_NND)?;
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
+    let metric = metric_or_default(dist_metric);
 
     let params = RnnDescentBuildParams::new(s, r, t1, t2);
     RnnDescentIndex::build(mat, metric, params, n_trees, seed, verbosity)
@@ -1719,9 +1618,7 @@ where
 ///
 /// ### Params
 ///
-/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
-///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
-///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `query_mat` - Query data as samples x features, see [`AnnMatrix`]
 /// * `index` - Reference to the built index
 /// * `k` - Number of neighbours to return
 /// * `ef_search` - Optional beam width override (defaults to `100`)

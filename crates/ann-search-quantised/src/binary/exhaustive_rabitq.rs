@@ -9,13 +9,15 @@ use rayon::prelude::*;
 use std::path::Path;
 
 use crate::binary::dist_binary::*;
+use crate::binary::rabitq::fastscan::SignScanQuery;
 use crate::binary::rabitq::rotator::RotatorKind;
 use crate::binary::rabitq::*;
 use crate::binary::vec_store::*;
 use crate::prelude::*;
 use ann_search_core::utils::k_means_utils::CentroidDistance;
-use ann_search_core::utils::pack_knn_results;
+use ann_search_core::utils::row_to_cow;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
+use ann_search_core::utils::{pack_knn_results, validate_dim};
 
 /// Exhaustive RaBitQ index with multi-centroid support
 ///
@@ -223,7 +225,7 @@ where
     ///
     /// * `query_vec` - Query vector
     /// * `k` - Number of neighbours to return
-    /// * `n_probe` - Number of clusters to search. If None, searches 25% of the
+    /// * `n_probe` - Number of clusters to search. If None, searches 20% of the
     ///   centroids.
     ///
     /// ### Returns
@@ -236,14 +238,35 @@ where
         k: usize,
         n_probe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
+        let k = k.min(self.n);
+        let (query, probed) = self.prepare(query_vec, n_probe)?;
+        Ok(rabitq_estimates(self, &query, &probed, k))
+    }
+
+    /// Encode a query and pick the clusters to scan
+    ///
+    /// ### Params
+    ///
+    /// * `query_vec` - Query vector
+    /// * `n_probe` - Number of clusters to search. If None, searches 20% of the
+    ///   centroids.
+    ///
+    /// ### Returns
+    ///
+    /// `(prepared query, clusters nearest first)`
+    #[inline]
+    fn prepare(
+        &self,
+        query_vec: &[T],
+        n_probe: Option<usize>,
+    ) -> Result<(SignScanQuery<T>, Vec<usize>), AnnSearchErrors> {
+        validate_dim(query_vec.len(), self.quantiser.encoder.dim)?;
         let n_probe = n_probe
             .unwrap_or((self.quantiser.n_clusters() as f32 * 0.2) as usize)
             .max(1);
-        let k = k.min(self.n);
 
         let query_normalised = self.quantiser.encoder.normalise_query(query_vec);
-
-        let probed: Vec<usize> = self
+        let probed = self
             .quantiser
             .get_centroids_prenorm(&query_normalised, n_probe)
             .into_iter()
@@ -255,19 +278,7 @@ where
             .quantiser
             .encoder
             .encode_query(&query_normalised, self.storage().ex_bits)?;
-
-        // The heap ranks on *squared* distance: the square root is monotone, so
-        // it only needs applying to the k survivors.
-        Ok(self
-            .rabitq_scan(
-                &query,
-                &probed,
-                k,
-                Refine::without_store(self.storage().ex_bits),
-            )
-            .into_iter()
-            .map(|(d, i)| (i, d.0.sqrt()))
-            .unzip())
+        Ok((query, probed))
     }
 
     /// Query using a row reference
@@ -288,13 +299,7 @@ where
         k: usize,
         n_probe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, n_probe);
-        }
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, n_probe)
+        self.query(&row_to_cow(query_row), k, n_probe)
     }
 
     /// Query with reranking using exact distances
@@ -303,7 +308,7 @@ where
     ///
     /// * `query_vec` - Query vector
     /// * `k` - Number of neighbours to return
-    /// * `n_probe` - Number of clusters to search. If None, searches 25% of the
+    /// * `n_probe` - Number of clusters to search. If None, searches 20% of the
     ///   centroids.
     /// * `rerank_factor` - `Some(f)` ranks the `f * k` best estimates exactly.
     ///   `None` lets the estimate's error bound pick which candidates need an
@@ -331,40 +336,7 @@ where
 
         let (candidates, _) = self.query(query_vec, k * rerank_factor, n_probe)?;
 
-        let query_norm = match self.quantiser.encoder.metric {
-            Dist::Cosine => compute_l2_norm(query_vec),
-            Dist::SquaredEuclidean => T::one(),
-            Dist::Manhattan => unreachable!(),
-        };
-
-        let mut scored: Vec<_> = candidates
-            .iter()
-            .map(|&idx| {
-                let dist = match self.quantiser.encoder.metric {
-                    Dist::Cosine => {
-                        vector_store.cosine_distance_to_query(idx, query_vec, query_norm)
-                    }
-                    Dist::SquaredEuclidean => {
-                        vector_store.euclidean_distance_to_query(idx, query_vec)
-                    }
-                    Dist::Manhattan => unreachable!(),
-                };
-                (dist, idx)
-            })
-            .collect();
-
-        scored.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        scored.truncate(k);
-
-        let mut indices: Vec<usize> = Vec::with_capacity(k);
-        let mut dists: Vec<T> = Vec::with_capacity(k);
-
-        for (dist, idx) in scored {
-            indices.push(idx);
-            dists.push(dist);
-        }
-
-        Ok((indices, dists))
+        Ok(vector_store.rerank(self.quantiser.encoder.metric, query_vec, candidates, k))
     }
 
     /// Query with exact distances where the estimate's bound requires them
@@ -394,44 +366,16 @@ where
             .vector_store
             .as_ref()
             .ok_or(AnnSearchErrors::VectorStoreNotAvailable)?;
-
-        let n_probe = n_probe
-            .unwrap_or((self.quantiser.n_clusters() as f32 * 0.2) as usize)
-            .max(1);
         let k = k.min(self.n);
-
-        let query_normalised = self.quantiser.encoder.normalise_query(query_vec);
-        let probed: Vec<usize> = self
-            .quantiser
-            .get_centroids_prenorm(&query_normalised, n_probe)
-            .into_iter()
-            .take(n_probe)
-            .map(|(_, c_idx)| c_idx)
-            .collect();
-        let query = self
-            .quantiser
-            .encoder
-            .encode_query(&query_normalised, self.storage().ex_bits)?;
-
-        // The estimate lives in the normalised space for cosine, where the
-        // squared distance is twice the cosine distance.
-        let metric = self.quantiser.encoder.metric;
-        let query_norm = compute_l2_norm(query_vec);
-        let two = T::one() + T::one();
-        let exact = |idx: usize| match metric {
-            Dist::Cosine => two * vector_store.cosine_distance_to_query(idx, query_vec, query_norm),
-            Dist::SquaredEuclidean => vector_store.euclidean_distance_to_query(idx, query_vec),
-            Dist::Manhattan => unreachable!(),
-        };
-
-        Ok(self
-            .rabitq_scan(&query, &probed, k, Refine::Exact(exact))
-            .into_iter()
-            .map(|(d, i)| match metric {
-                Dist::Cosine => (i, d.0 / two),
-                _ => (i, d.0),
-            })
-            .unzip())
+        let (query, probed) = self.prepare(query_vec, n_probe)?;
+        Ok(rabitq_exact(
+            self,
+            vector_store,
+            query_vec,
+            &query,
+            &probed,
+            k,
+        ))
     }
 
     /// Query row with reranking using exact distances
@@ -442,7 +386,7 @@ where
     ///
     /// * `query_vec` - Query vector
     /// * `k` - Number of neighbours to return
-    /// * `n_probe` - Number of clusters to search. If None, searches 25% of the
+    /// * `n_probe` - Number of clusters to search. If None, searches 20% of the
     ///   centroids.
     /// * `rerank_factor` - `Some(f)` ranks the `f * k` best estimates exactly.
     ///   `None` lets the estimate's error bound pick which candidates need an
@@ -460,14 +404,7 @@ where
         n_probe: Option<usize>,
         rerank_factor: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query_reranking(slice, k, n_probe, rerank_factor);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query_reranking(&query_vec, k, n_probe, rerank_factor)
+        self.query_reranking(&row_to_cow(query_row), k, n_probe, rerank_factor)
     }
 
     /// Generate kNN graph
@@ -520,10 +457,6 @@ where
     }
 }
 
-///////////
-// Tests //
-///////////
-
 /////////////
 // IndexIo //
 /////////////
@@ -563,19 +496,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{brute_force, create_test_data};
     use ann_search_core::utils::SEED_MIX;
     use faer::Mat;
     use tempfile::TempDir;
-
-    fn create_test_data<T: Float + FromPrimitive + ComplexField>(n: usize, dim: usize) -> Mat<T> {
-        let mut data = Mat::zeros(n, dim);
-        for i in 0..n {
-            for j in 0..dim {
-                data[(i, j)] = T::from_f64((i * dim + j) as f64 * 0.1).unwrap();
-            }
-        }
-        data
-    }
 
     /// Clustered Gaussian-ish data at a dimensionality where the encoder picks
     /// the Hadamard rotation, so the padded code path is actually exercised.
@@ -593,19 +517,6 @@ mod tests {
             .collect();
 
         Mat::from_fn(n, dim, |i, j| centres[i % n_clusters][j] + next())
-    }
-
-    fn brute_force(data: &Mat<f32>, query: &[f32], k: usize) -> Vec<usize> {
-        let mut scored: Vec<(f32, usize)> = (0..data.nrows())
-            .map(|i| {
-                let d = (0..data.ncols())
-                    .map(|j| (data[(i, j)] - query[j]).powi(2))
-                    .sum::<f32>();
-                (d, i)
-            })
-            .collect();
-        scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        scored.into_iter().take(k).map(|(_, i)| i).collect()
     }
 
     #[test]
@@ -631,7 +542,7 @@ mod tests {
         let n_queries = 40;
         for q in 0..n_queries {
             let query: Vec<f32> = (0..dim).map(|j| data[(q * 7 % n, j)]).collect();
-            let truth = brute_force(&data, &query, k);
+            let truth = brute_force(&data, &query, k, Dist::SquaredEuclidean);
             let (got, _) = index.query(&query, k, Some(40)).unwrap();
             hits += got.iter().filter(|i| truth.contains(i)).count();
         }
@@ -968,5 +879,26 @@ mod tests {
                 20 * k
             );
         }
+    }
+
+    #[test]
+    fn test_exhaustive_rabitq_rejects_too_long_query() {
+        let data = create_test_data::<f32>(100, 32);
+        let index = ExhaustiveIndexRaBitQ::new(
+            data.as_ref(),
+            &Dist::SquaredEuclidean,
+            Some(10),
+            0,
+            42,
+            Verbosity::Quiet,
+        )
+        .unwrap();
+        assert!(matches!(
+            index.query(&[0.5; 256], 5, None),
+            Err(AnnSearchErrors::DimensionMismatch {
+                index_dim: 32,
+                query_dim: 256
+            })
+        ));
     }
 }

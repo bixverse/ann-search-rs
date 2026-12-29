@@ -31,25 +31,19 @@ use crate::binary::rabitq::ex_bits::{encode_ex_bits, ex_inner_product, excode_by
 use crate::binary::rabitq::fastscan::build_sign_sums;
 use crate::binary::rabitq::rotator::RotatorKind;
 use crate::binary::rabitq::RaBitQEncoder;
-use crate::prelude::*;
 use crate::hnsw_quantised::build::GraphBuildParams;
-use crate::hnsw_quantised::codec::GraphCodec;
+use crate::hnsw_quantised::codec::{finalise_sq_dist, GraphCodec};
 use crate::hnsw_quantised::index::HnswQuantisedIndex;
+use crate::prelude::*;
+use crate::utils::{normalise_rows, normalised_query};
 use ann_search_core::utils::graph_utils::ThreadLocalSearchState;
-use ann_search_core::utils::k_means_utils::{assign_all_parallel, sample_vectors, train_centroids};
+use ann_search_core::utils::k_means_utils::{assign_all_parallel, train_ivf_centroids};
+use ann_search_core::utils::validate_dim;
 use ann_search_core::utils::verbosity::BuildLog;
-use std::time::Instant;
-use thousands::*;
 
 ////////////
 // Consts //
 ////////////
-
-/// Training vectors drawn per centroid, matching [`crate::binary::ivf_rabitq`].
-const TRAIN_PER_CENTROID: usize = 256;
-
-/// Upper bound on the k-means training set.
-const MAX_TRAIN: usize = 250_000;
 
 /// Factors held per vertex: `f_add`, `f_rescale`, `f_error`.
 const FACTORS_PER_VERTEX: usize = 3;
@@ -181,27 +175,16 @@ where
         // Clustering runs in the space the walk searches, which for cosine is
         // the already-normalised one, so the metric here is always squared
         // Euclidean.
-        let n_train = (TRAIN_PER_CENTROID * nlist).min(MAX_TRAIN).min(n).max(1);
-        let (training_data, _) = sample_vectors(vectors_flat, dim, n, n_train, seed);
-        let start = Instant::now();
-        let centroids = train_centroids(
-            &training_data,
+        let (centroids, _) = train_ivf_centroids(
+            vectors_flat,
             dim,
-            n_train,
+            n,
             nlist,
             &Dist::SquaredEuclidean,
             k_means_params,
             seed,
-            Verbosity::Quiet,
+            verbosity,
         )?;
-        if verbosity.detailed_verbosity() {
-            println!(
-                " Trained k-means ({} centroids, {} samples) in {:.2?}",
-                nlist.separate_with_underscores(),
-                n_train.separate_with_underscores(),
-                start.elapsed()
-            );
-        }
 
         let vector_norms: Vec<T> = vectors_flat
             .par_chunks(dim)
@@ -303,6 +286,35 @@ where
         })
     }
 
+    /// Inner product of a rotated query with one vertex's signs.
+    ///
+    /// ### Params
+    ///
+    /// * `node` - Vertex index
+    /// * `sign_lut` - The query's nibble table, see [`build_sign_sums`]
+    ///
+    /// ### Returns
+    ///
+    /// `<q, sign>`
+    #[inline]
+    fn sign_product(&self, node: usize, sign_lut: &[T]) -> T {
+        let n_bytes = self.encoder.n_bytes;
+        let sign = &self.sign_codes[node * n_bytes..(node + 1) * n_bytes];
+
+        // Two accumulators so the adds do not form one serial chain.
+        let (mut sign_lo, mut sign_hi) = (T::zero(), T::zero());
+        for (row, &byte) in sign_lut
+            .as_chunks::<{ 2 * NIBBLE_VALUES }>()
+            .0
+            .iter()
+            .zip(sign)
+        {
+            sign_lo += row[(byte & 0x0f) as usize];
+            sign_hi += row[NIBBLE_VALUES + (byte >> NIBBLE) as usize];
+        }
+        sign_lo + sign_hi
+    }
+
     /// Signed and magnitude inner products of one vertex against a query.
     ///
     /// Reads the packed codes in place; allocating a level buffer per vertex
@@ -319,21 +331,7 @@ where
     /// `<q, sign>` and `<q, magnitude>`
     #[inline]
     fn inner_products(&self, node: usize, query: &[T], sign_lut: &[T]) -> (T, T) {
-        let n_bytes = self.encoder.n_bytes;
-        let sign = &self.sign_codes[node * n_bytes..(node + 1) * n_bytes];
-
-        // Two accumulators so the adds do not form one serial chain.
-        let (mut sign_lo, mut sign_hi) = (T::zero(), T::zero());
-        for (row, &byte) in sign_lut
-            .as_chunks::<{ 2 * NIBBLE_VALUES }>()
-            .0
-            .iter()
-            .zip(sign)
-        {
-            sign_lo += row[(byte & 0x0f) as usize];
-            sign_hi += row[NIBBLE_VALUES + (byte >> NIBBLE) as usize];
-        }
-        let ip_sign = sign_lo + sign_hi;
+        let ip_sign = self.sign_product(node, sign_lut);
 
         let w = self.ex_bits;
         if w == 0 {
@@ -390,20 +388,7 @@ where
     /// `(estimate, lower bound)`
     #[inline]
     fn estimate_bin(&self, node: usize, query: &RaBitQCodecQuery<T>) -> (T, T) {
-        let n_bytes = self.encoder.n_bytes;
-        let sign = &self.sign_codes[node * n_bytes..(node + 1) * n_bytes];
-        let (mut sign_lo, mut sign_hi) = (T::zero(), T::zero());
-        for (row, &byte) in query
-            .sign_lut
-            .as_chunks::<{ 2 * NIBBLE_VALUES }>()
-            .0
-            .iter()
-            .zip(sign)
-        {
-            sign_lo += row[(byte & 0x0f) as usize];
-            sign_hi += row[NIBBLE_VALUES + (byte >> NIBBLE) as usize];
-        }
-        let ip_sign = sign_lo + sign_hi;
+        let ip_sign = self.sign_product(node, &query.sign_lut);
 
         let factors = if self.ex_bits == 0 {
             &self.factors
@@ -558,24 +543,8 @@ where
     }
 
     fn encode_query(&self, query: &[T]) -> Result<Self::Query, AnnSearchErrors> {
-        if query.len() != self.dim {
-            return Err(AnnSearchErrors::DimensionMismatch {
-                index_dim: self.dim,
-                query_dim: query.len(),
-            });
-        }
-
-        let normalised: Vec<T> = if self.metric == Dist::Cosine {
-            let norm = compute_l2_norm(query);
-            if norm > T::epsilon() {
-                query.iter().map(|&x| x / norm).collect()
-            } else {
-                query.to_vec()
-            }
-        } else {
-            query.to_vec()
-        };
-
+        validate_dim(query.len(), self.dim)?;
+        let normalised = normalised_query(query, self.metric);
         let rotated = self.encoder.apply_rotation(&normalised);
         let sum = rotated.iter().fold(T::zero(), |a, &b| a + b);
 
@@ -620,15 +589,7 @@ where
 
     #[inline]
     fn finalise(&self, score: T) -> T {
-        // The estimate is a squared Euclidean distance, which on unit vectors
-        // is twice the cosine distance. A code can estimate slightly negative
-        // for a vertex sitting on the query; clamping keeps a reported distance
-        // from going below zero.
-        let clamped = if score < T::zero() { T::zero() } else { score };
-        match self.metric {
-            Dist::Cosine => clamped / (T::one() + T::one()),
-            _ => clamped,
-        }
+        finalise_sq_dist(self.metric, score)
     }
 }
 
@@ -685,12 +646,7 @@ where
         // Cosine runs as squared Euclidean on unit vectors, which is the frame
         // the codes are taken in; the conversion back happens in `finalise`.
         if metric == Dist::Cosine {
-            flat.par_chunks_mut(dim).for_each(|row| {
-                let norm = compute_l2_norm(row);
-                if norm > T::epsilon() {
-                    row.iter_mut().for_each(|x| *x /= norm);
-                }
-            });
+            normalise_rows(&mut flat, dim);
         }
 
         let codec = RaBitQCodec::encode(
@@ -752,29 +708,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ann_search_core::utils::SEED_MIX;
+    use crate::test_utils::{brute_force, clustered};
+
     use faer::Mat;
-
-    /// Deterministic pseudo-random floats in `[-0.5, 0.5)`.
-    fn rng(seed: u64) -> impl FnMut() -> f32 {
-        let mut state = seed.wrapping_mul(SEED_MIX) | 1;
-        move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 11) as f32 / (1u64 << 53) as f32 - 0.5
-        }
-    }
-
-    /// Clusters whose spread is wider than their separation, so the graph does
-    /// not split into one component per cluster.
-    fn clustered(n: usize, dim: usize, n_clusters: usize, seed: u64) -> Mat<f32> {
-        let mut next = rng(seed);
-        let centres: Vec<Vec<f32>> = (0..n_clusters)
-            .map(|_| (0..dim).map(|_| next() * 0.3).collect())
-            .collect();
-        Mat::from_fn(n, dim, |i, j| centres[i % n_clusters][j] + next())
-    }
 
     fn build(data: &Mat<f32>, metric: Dist, ex_bits: usize) -> HnswRaBitQIndex<f32> {
         HnswRaBitQIndex::build_rabitq(
@@ -789,26 +725,6 @@ mod tests {
             Verbosity::Quiet,
         )
         .unwrap()
-    }
-
-    fn brute_force(data: &Mat<f32>, query: &[f32], k: usize, metric: Dist) -> Vec<usize> {
-        let mut scored: Vec<(f32, usize)> = (0..data.nrows())
-            .map(|i| {
-                let row: Vec<f32> = (0..data.ncols()).map(|j| data[(i, j)]).collect();
-                let d = match metric {
-                    Dist::Cosine => {
-                        let dot: f32 = row.iter().zip(query).map(|(a, b)| a * b).sum();
-                        let na = row.iter().map(|x| x * x).sum::<f32>().sqrt();
-                        let nb = query.iter().map(|x| x * x).sum::<f32>().sqrt();
-                        1.0 - dot / (na * nb)
-                    }
-                    _ => row.iter().zip(query).map(|(a, b)| (a - b) * (a - b)).sum(),
-                };
-                (d, i)
-            })
-            .collect();
-        scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        scored.into_iter().take(k).map(|(_, i)| i).collect()
     }
 
     fn recall(

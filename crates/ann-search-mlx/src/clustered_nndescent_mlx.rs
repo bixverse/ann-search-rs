@@ -20,10 +20,10 @@ use crate::nndescent_mlx::{
 };
 use crate::prelude::*;
 use ann_search_core::utils::k_means_utils::sample_vectors;
-use ann_search_cpu::knn_partition::*;
 use ann_search_core::utils::rp_forest::default_forest_trees;
 use ann_search_core::utils::verbosity::BuildLog;
-use ann_search_core::utils::SEED_MIX_32;
+use ann_search_core::utils::{cosine_row_norms, SEED_MIX_32};
+use ann_search_cpu::knn_partition::*;
 
 ////////////
 // Params //
@@ -288,14 +288,7 @@ pub fn build_clustered_knn_graph_mlx(
     let use_cosine = metric == Dist::Cosine;
     let stream = Stream::default_gpu();
 
-    let norms: Vec<f32> = if use_cosine {
-        vectors_flat
-            .par_chunks_exact(dim)
-            .map(f32::calculate_l2_norm)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let norms = cosine_row_norms(&vectors_flat, dim, metric);
 
     if detailed {
         println!(

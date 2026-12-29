@@ -20,6 +20,7 @@ use crate::annoy::*;
 use crate::kd_forest::*;
 use crate::prelude::*;
 use ann_search_core::utils::nndescent_utils::*;
+use ann_search_core::utils::rp_forest::unpermute_knn_rows;
 use ann_search_core::utils::tree_utils::BacktrackEntry;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 use ann_search_core::utils::*;
@@ -29,12 +30,6 @@ use ann_search_core::utils::*;
 ///////////////////
 
 thread_local! {
-    static SORTED_F32: RefCell<SortedBuffer<(OrderedFloat<f32>, u32, bool)>> =
-        RefCell::new(SortedBuffer::new());
-    static SORTED_F64: RefCell<SortedBuffer<(OrderedFloat<f64>, u32, bool)>> =
-        RefCell::new(SortedBuffer::new());
-    static PID_SET: RefCell<FixedBitSet> = const { RefCell::new(FixedBitSet::new()) };
-
     /// Scratch buffers reused across all `build_candidates` per-node closures
     /// on this thread, keyed as `(new_temp, old_temp)`.
     static CAND_SCRATCH: RefCell<CandScratch> =
@@ -352,7 +347,7 @@ fn resolve_build_params(
     n_trees: Option<usize>,
 ) -> (usize, usize, usize, usize) {
     // scanpy's (UMAP's) default. The leaf-join seeding keeps gaining from
-    // trees well past where the old per-point query saturated.
+    // trees well past the usual count.
     let n_trees =
         n_trees.unwrap_or_else(|| (5 + ((n as f64).sqrt() / 20.0).round() as usize).min(64));
     let max_iter = max_iter.unwrap_or_else(|| (((n as f64).log2().round()) as usize).max(5));
@@ -1226,17 +1221,7 @@ where
         // both the descent's gathers and the query walk read.
         let original_ids = permute_to_leaf_order(&mut vectors_flat, dim, metric, seed, verbosity);
 
-        let norms = if metric == Dist::Cosine {
-            (0..n)
-                .map(|i| {
-                    let start = i * dim;
-                    let end = start + dim;
-                    T::calculate_l2_norm(&vectors_flat[start..end])
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let norms = cosine_row_norms(&vectors_flat, dim, metric);
 
         let (k, max_iter, max_candidates, n_trees) =
             resolve_build_params(n, k, max_iter, max_candidates, n_trees);
@@ -1290,7 +1275,7 @@ where
             graph.iter().map(|&(pid, _)| pid).collect()
         };
 
-        let graph = graph_to_original_order(&graph, k, &original_ids);
+        let graph = unpermute_knn_rows(&graph, k, &original_ids);
         let min_edge_dist = min_edge_dist(&graph);
         log.finish();
 
@@ -1617,13 +1602,7 @@ where
         // other in memory first. Undone before returning.
         let new_to_old = permute_to_leaf_order(&mut vectors_flat, dim, metric, seed, verbosity);
 
-        let norms = if metric == Dist::Cosine {
-            (0..n)
-                .map(|i| T::calculate_l2_norm(&vectors_flat[i * dim..(i + 1) * dim]))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let norms = cosine_row_norms(&vectors_flat, dim, metric);
         let (k, max_iter, max_candidates, n_trees) = resolve_build_params(
             n,
             Some(params.k),
@@ -1667,10 +1646,7 @@ where
         );
         builder.converged = converged;
 
-        let mut old_to_new = vec![0u32; n];
-        for (new_id, &old_id) in new_to_old.iter().enumerate() {
-            old_to_new[old_id as usize] = new_id as u32;
-        }
+        let old_to_new = invert_permutation(&new_to_old);
         permute_rows_in_place(&mut builder.vectors_flat, dim, &old_to_new);
         if !builder.norms.is_empty() {
             permute_rows_in_place(&mut builder.norms, 1, &old_to_new);
@@ -2594,14 +2570,7 @@ where
         k: usize,
         epsilon: Option<T>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, epsilon);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, epsilon)
+        self.query(&row_to_cow(query_row), k, epsilon)
     }
 
     /// Hand back the kNN graph exactly as NN-Descent built it.
@@ -2674,11 +2643,8 @@ where
             .collect::<Result<Vec<_>, AnnSearchErrors>>()?;
         progress.finish();
 
-        let mut ordered = vec![(Vec::new(), Vec::new()); self.n];
-        for (row, res) in results.into_iter().enumerate() {
-            ordered[self.original_ids[row] as usize] = res;
-        }
-        Ok(pack_knn_results(ordered, return_dist))
+        let results = rows_to_input_order(results, &self.original_ids);
+        Ok(pack_knn_results(results, return_dist))
     }
 
     /// Returns the size of the index in bytes
@@ -2839,40 +2805,6 @@ fn min_edge_dist<T: AnnSearchFloat>(graph: &[(u32, T)]) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Move a leaf-order kNN graph into input row order and ids.
-///
-/// ### Params
-///
-/// * `graph` - Flat `(id, distance)` graph of row stride `k`, sentinel-padded
-/// * `k` - Row stride
-/// * `new_to_old` - Input position of each leaf-order row
-///
-/// ### Returns
-///
-/// The same graph with rows and ids in input order.
-fn graph_to_original_order<T: AnnSearchFloat>(
-    graph: &[(u32, T)],
-    k: usize,
-    new_to_old: &[u32],
-) -> Vec<(u32, T)> {
-    let mut old_to_new = vec![0u32; new_to_old.len()];
-    for (new_id, &old_id) in new_to_old.iter().enumerate() {
-        old_to_new[old_id as usize] = new_id as u32;
-    }
-    let mut out = vec![(SENTINEL_PID as u32, T::max_value()); graph.len()];
-    out.par_chunks_mut(k)
-        .zip(old_to_new.par_iter())
-        .for_each(|(row, &new_id)| {
-            let src = &graph[new_id as usize * k..(new_id as usize + 1) * k];
-            for (slot, &(pid, d)) in row.iter_mut().zip(src) {
-                if pid as usize != SENTINEL_PID {
-                    *slot = (new_to_old[pid as usize], d);
-                }
-            }
-        });
-    out
-}
-
 /// Generates the `NNDescentQuery` impl for a concrete float type.
 macro_rules! impl_nndescent_query {
     ($float:ty, $cand_tls:ident, $res_tls:ident, $forest_tls:ident) => {
@@ -2991,14 +2923,10 @@ macro_rules! impl_nndescent_query {
                                     if curr_dist >= bound {
                                         break;
                                     }
-                                    // Every unvisited neighbour is scored, so
-                                    // gathering them first and scoring four at
-                                    // a time changes no result. Prefetching
-                                    // every gathered row (and the next node's
-                                    // adjacency) puts all their loads in flight
-                                    // at once. Rows past 16 lines only get the
-                                    // first 8: the hardware prefetcher streams
-                                    // the rest, and whole long rows were slower.
+                                    // Gather first, then score four at a time with
+                                    // every row's load already in flight. Rows past 16
+                                    // lines only get the first 8, the hardware
+                                    // prefetcher streams the rest.
                                     if let Some(Reverse((_, next))) = candidates.peek() {
                                         prefetch_read(self.query_graph[*next * self.k..].as_ptr());
                                     }

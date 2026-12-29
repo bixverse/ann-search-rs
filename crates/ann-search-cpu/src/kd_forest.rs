@@ -522,17 +522,6 @@ where
         pq.clear();
     }
 
-    /// Rewrite every leaf id through `old_to_new`.
-    ///
-    /// ### Params
-    ///
-    /// * `old_to_new` - New id for each old id
-    fn remap(&mut self, old_to_new: &[u32]) {
-        self.leaf_indices
-            .par_iter_mut()
-            .for_each(|id| *id = old_to_new[*id as usize]);
-    }
-
     /// Returns the size of the forest in bytes
     ///
     /// ### Returns
@@ -699,23 +688,13 @@ where
         if self.n_trees == 0 || self.n == 0 {
             return Vec::new();
         }
-
-        // Tree 0's permutation is its leaves in DFS order and covers every
-        // item exactly once.
-        let new_to_old: Vec<u32> = self.trees.leaf_indices[..self.n].to_vec();
-        let mut old_to_new = vec![0u32; self.n];
-        for (new_id, &old_id) in new_to_old.iter().enumerate() {
-            old_to_new[old_id as usize] = new_id as u32;
-        }
-
-        permute_rows_in_place(&mut self.vectors_flat, self.dim, &new_to_old);
-        if !self.norms.is_empty() {
-            permute_rows_in_place(&mut self.norms, 1, &new_to_old);
-        }
-
-        self.trees.remap(&old_to_new);
-
-        new_to_old
+        reorder_to_partition(
+            &mut self.vectors_flat,
+            &mut self.norms,
+            self.dim,
+            self.n,
+            &mut self.trees.leaf_indices,
+        )
     }
 
     /// Returns the size of the index in bytes
@@ -877,14 +856,7 @@ where
         k: usize,
         search_k: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, search_k);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, search_k)
+        self.query(&row_to_cow(query_row), k, search_k)
     }
 
     /// Generate kNN graph from vectors stored in the index
@@ -914,39 +886,22 @@ where
     ) -> KnnOptionResult<T> {
         let progress = QueryProgress::new("KdForest index", self.n, true, verbosity);
 
-        let unordered_results: Vec<(usize, Vec<usize>, Vec<T>)> = (0..self.n)
+        let results: Vec<(Vec<usize>, Vec<T>)> = (0..self.n)
             .into_par_iter()
             .map(|i| {
                 let start = i * self.dim;
                 let end = start + self.dim;
                 let vec = &self.vectors_flat[start..end];
 
-                let orig_id = self.original_ids[i] as usize;
-
                 progress.tick();
 
-                let (indices, dists) = self.query(vec, k, search_k)?;
-                Ok((orig_id, indices, dists))
+                self.query(vec, k, search_k)
             })
             .collect::<Result<Vec<_>, AnnSearchErrors>>()?;
         progress.finish();
 
-        let mut final_indices = vec![Vec::new(); self.n];
-        let mut final_dists = if return_dist {
-            Some(vec![Vec::new(); self.n])
-        } else {
-            None
-        };
-
-        for (orig_id, indices, dists) in unordered_results {
-            final_indices[orig_id] = indices;
-            if let Some(ref mut fd) = final_dists {
-                fd[orig_id] = dists;
-            }
-        }
-
-        fix_neg_dist(&mut final_dists);
-        Ok((final_indices, final_dists))
+        let results = rows_to_input_order(results, &self.original_ids);
+        Ok(pack_knn_results(results, return_dist))
     }
 }
 

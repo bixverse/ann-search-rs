@@ -26,18 +26,18 @@ use std::borrow::Cow;
 use std::time::Instant;
 use thousands::*;
 
-use ann_search_cpu::nndescent::permute_to_leaf_order;
-use ann_search_cpu::vamana::compute_medoid;
 use crate::ffi::*;
 use crate::forest_mlx::forest_init_mlx;
 use crate::prelude::*;
 use ann_search_core::utils::nndescent_utils::unpack_knn_graph;
-use ann_search_core::utils::permute_rows_in_place;
 use ann_search_core::utils::rp_forest::{
     compact_knn_rows, default_forest_trees, unpermute_knn_rows, ForestRouter,
 };
 use ann_search_core::utils::verbosity::BuildLog;
 use ann_search_core::utils::SEED_MIX_32;
+use ann_search_core::utils::{cosine_row_norms, invert_permutation, permute_rows_in_place};
+use ann_search_cpu::nndescent::permute_to_leaf_order;
+use ann_search_cpu::vamana::compute_medoid;
 
 ////////////
 // Consts //
@@ -49,6 +49,10 @@ pub const MLX_MAX_PROPOSALS: usize = 128;
 /// Most new, and separately most old, candidates the local join keeps per node
 /// per iteration. Same cap as the wgpu path.
 pub const MLX_NND_MAX_CANDIDATES: usize = 60;
+
+/// Lanes per vector register. Device rows are zero-padded to a multiple, so
+/// the kernels only ever load whole `float4`s.
+pub(crate) const ROW_ALIGN: usize = 4;
 
 /// Default maximum number of NN-Descent iterations
 pub(crate) const DEFAULT_MAX_ITERS: usize = 15;
@@ -856,27 +860,26 @@ pub(crate) fn outs<const N: usize>(v: Vec<Array>) -> [Array; N] {
         .unwrap_or_else(|_| unreachable!("kernel output count is fixed"))
 }
 
-/// Pad row-major vectors to a multiple of 4 columns with zeros.
+/// Zero-pad every row to a multiple of [`ROW_ALIGN`].
 ///
 /// ### Params
 ///
 /// * `data` - Row-major vectors
-/// * `n` - Rows
 /// * `dim` - Row length
 ///
 /// ### Returns
 ///
-/// `(padded, dim_padded)`; `data` itself when `dim` is already aligned
-fn pad_rows(data: &[f32], n: usize, dim: usize) -> (Cow<'_, [f32]>, usize) {
-    let dim_padded = dim.next_multiple_of(4);
-    if dim_padded == dim {
-        return (Cow::Borrowed(data), dim);
+/// The padded rows, borrowed where nothing is missing
+pub(crate) fn pad_rows(data: &[f32], dim: usize) -> Cow<'_, [f32]> {
+    let row = dim.next_multiple_of(ROW_ALIGN);
+    if row == dim {
+        return data.into();
     }
-    let mut out = vec![0.0f32; n * dim_padded];
-    out.par_chunks_exact_mut(dim_padded)
+    let mut out = vec![0.0; data.len() / dim * row];
+    out.par_chunks_exact_mut(row)
         .zip(data.par_chunks_exact(dim))
-        .for_each(|(o, i)| o[..dim].copy_from_slice(i));
-    (Cow::Owned(out), dim_padded)
+        .for_each(|(o, d)| o[..dim].copy_from_slice(d));
+    out.into()
 }
 
 /////////////////
@@ -1256,7 +1259,8 @@ pub fn nndescent_core_mlx(
     let detailed = verbosity.detailed_verbosity();
     install_error_handler();
     let build_k = cfg.build_k;
-    let (vectors_padded, dim_padded) = pad_rows(vectors_flat, n, dim);
+    let dim_padded = dim.next_multiple_of(ROW_ALIGN);
+    let vectors_padded = pad_rows(vectors_flat, dim);
 
     let plan = plan_local_join_mlx(dim_padded, build_k, cfg.use_cosine, MLX_TG_BYTES)?;
     check_tg_fit(merge_tg_bytes(build_k), dim_padded)?;
@@ -1457,14 +1461,7 @@ pub fn build_knn_graph_mlx(
     let build_k = build_k.unwrap_or((1.5 * k as f32) as usize).max(k);
     let use_cosine = metric == Dist::Cosine;
 
-    let norms: Vec<f32> = if use_cosine {
-        vectors_flat
-            .par_chunks_exact(dim)
-            .map(f32::calculate_l2_norm)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let norms = cosine_row_norms(&vectors_flat, dim, metric);
 
     if verbosity.detailed_verbosity() {
         println!(
@@ -1498,10 +1495,7 @@ pub fn build_knn_graph_mlx(
     };
 
     let out = nndescent_core_mlx(&vectors_flat, &permuted_norms, n, dim, &cfg, verbosity)?;
-    let mut old_to_new = vec![0u32; n];
-    for (new_id, &old_id) in new_to_old.iter().enumerate() {
-        old_to_new[old_id as usize] = new_id as u32;
-    }
+    let old_to_new = invert_permutation(&new_to_old);
     permute_rows_in_place(&mut vectors_flat, dim, &old_to_new);
     let knn_graph = unpermute_knn_rows(
         &compact_knn_rows(&out.graph_idx, &out.graph_dist, n, k, build_k),

@@ -745,6 +745,42 @@ where
         };
         cosine_from_dot(dot, query_norm * self.norms()[idx])
     }
+
+    /// Rank candidates by their exact distance to a query.
+    ///
+    /// ### Params
+    ///
+    /// * `metric` - Cosine or squared Euclidean
+    /// * `query` - Query vector as given by the caller, length `dim`
+    /// * `candidates` - Rows to score, in original data order
+    /// * `k` - Number of rows to keep
+    ///
+    /// ### Returns
+    ///
+    /// `(indices, distances)`, nearest first
+    pub(crate) fn rerank(
+        &self,
+        metric: Dist,
+        query: &[T],
+        candidates: impl IntoIterator<Item = usize>,
+        k: usize,
+    ) -> (Vec<usize>, Vec<T>) {
+        let query_norm = T::calculate_l2_norm(query);
+        let mut scored: Vec<(T, usize)> = candidates
+            .into_iter()
+            .map(|idx| {
+                let dist = match metric {
+                    Dist::Cosine => self.cosine_distance_to_query(idx, query, query_norm),
+                    Dist::SquaredEuclidean => self.euclidean_distance_to_query(idx, query),
+                    Dist::Manhattan => unreachable!("rejected at construction"),
+                };
+                (dist, idx)
+            })
+            .collect();
+        scored.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(k);
+        scored.into_iter().map(|(dist, idx)| (idx, dist)).unzip()
+    }
 }
 
 ///////////

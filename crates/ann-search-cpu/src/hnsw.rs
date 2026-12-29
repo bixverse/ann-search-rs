@@ -219,17 +219,7 @@ where
         let log = BuildLog::new("HNSW index", verbosity);
         let (vectors_flat, n, dim) = data.into_row_major();
 
-        let norms = if *metric == Dist::Cosine {
-            (0..n)
-                .map(|i| {
-                    let start = i * dim;
-                    let end = start + dim;
-                    T::calculate_l2_norm(&vectors_flat[start..end])
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let norms = cosine_row_norms(&vectors_flat, dim, *metric);
 
         let ml = 1.0 / (m as f64).ln();
         let mut rng = SmallRng::seed_from_u64(seed as u64);
@@ -567,7 +557,7 @@ where
                 break;
             }
 
-            // SAFETY: benign race — stale/torn reads are acceptable during
+            // SAFETY: benign race: stale/torn reads are acceptable during
             // construction search, same rationale as Vamana.
             let neighbours = unsafe { graph.get_neighbours_slice(current_id, target_layer) };
 
@@ -918,14 +908,7 @@ where
         k: usize,
         ef_search: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        if query_row.col_stride() == 1 {
-            let slice =
-                unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, ef_search);
-        }
-
-        let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, ef_search)
+        self.query(&row_to_cow(query_row), k, ef_search)
     }
 
     /// Generate kNN graph from vectors stored in the index

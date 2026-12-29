@@ -22,6 +22,7 @@ use crate::binary::saq::space::*;
 use crate::binary::saq::*;
 use crate::binary::vec_store::*;
 use crate::prelude::*;
+use crate::utils::normalise_rows;
 use ann_search_core::utils::pack_knn_results;
 use ann_search_core::utils::verbosity::{BuildLog, QueryProgress};
 
@@ -567,24 +568,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::decaying_data;
     use ann_search_cpu::exhaustive::ExhaustiveIndex;
-    use rand::rngs::StdRng;
-    use rand::{Rng, SeedableRng};
-    use rand_distr::StandardNormal;
-    use std::collections::HashSet;
 
-    /// Low-rank Gaussian data with a decaying spectrum, `n * dim`.
-    fn decaying_data(n: usize, dim: usize, seed: u64) -> Vec<f32> {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let mut out = Vec::with_capacity(n * dim);
-        for _ in 0..n {
-            for d in 0..dim {
-                let z: f64 = rng.sample(StandardNormal);
-                out.push((z / (1.0 + d as f64 / 8.0)) as f32);
-            }
-        }
-        out
-    }
+    use std::collections::HashSet;
 
     /// Mean recall@k against exact search.
     fn recall(
