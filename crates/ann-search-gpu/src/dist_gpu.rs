@@ -1286,15 +1286,17 @@ pub const IVF_TILE_FIELDS: usize = 5;
 /// neighbour. `counts` keeps counting past `cap`: a query whose count exceeds
 /// it lost candidates and must be rerun.
 ///
-/// Without `filter`, a candidate lands at its offset in the cell, so a query
-/// may own one cell only and its scanned rows must fit `cap`. `counts` is left
-/// alone.
+/// Without `filter`, every candidate lands at its task's offset plus its
+/// offset in the cell, so a query's scanned rows must fit `cap`. `counts` is
+/// left alone.
 ///
 /// ### Params
 ///
 /// * `query_vectors` - Query vectors `[n_queries, dim / N]` as `Vector<F, N>`
 /// * `db_vectors` - Reorganised DB vectors `[n_db, dim / N]` as `Vector<F, N>`
 /// * `task_q_idx` - Query index per task `[n_tasks]`, grouped by cluster
+/// * `task_offset` - Start of the task's cell in its query's candidate row
+///   `[n_tasks]`, unused with `filter`
 /// * `counts` - Atomic candidate count per query `[n_queries]`
 /// * `tiles` - Tile list `[n_tiles * IVF_TILE_FIELDS]`
 /// * `out_dists` - Candidate distances `[n_queries, cap]`
@@ -1322,6 +1324,7 @@ pub fn ivf_tiled_filtered<F: Float, N: Size>(
     query_vectors: &Tensor<Vector<F, N>>,
     db_vectors: &Tensor<Vector<F, N>>,
     task_q_idx: &Tensor<u32>,
+    task_offset: &Tensor<u32>,
     counts: &Tensor<Atomic<u32>>,
     tiles: &Tensor<u32>,
     out_dists: &mut Tensor<F>,
@@ -1462,8 +1465,10 @@ pub fn ivf_tiled_filtered<F: Float, N: Size>(
                             }
                         }
                     } else {
-                        out_dists[row + db_off + d_local] = dist;
-                        out_indices[row + db_off + d_local] = id;
+                        let pos =
+                            row + task_offset[task_start + q_local] as usize + db_off + d_local;
+                        out_dists[pos] = dist;
+                        out_indices[pos] = id;
                     }
                 }
             }

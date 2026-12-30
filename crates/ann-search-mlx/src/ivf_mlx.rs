@@ -10,22 +10,24 @@
 //! 2. The exhaustive index's row top-k kernel picks each query's probe pool.
 //! 3. The queries are ordered by their nearest cluster (MLX `argsort`), so
 //!    neighbouring SIMD groups scan the same clusters and share cache.
-//! 4. The scan, one of two (see [`IvfScanMlx`]):
+//! 4. The scan (see [`IvfScanMlx`]):
 //!    - Query-major (`IVF_SCAN_BODY`): one SIMD group per query walks its
 //!      probed clusters and keeps a SIMD-cooperative top k. No task list and no
 //!      candidate buffer, but members are re-read for every query probing
 //!      them.
-//!    - Cluster-major (`IVF_CLUSTER_FILTER_SOURCE`): the query-major scan
-//!      covers the nearest cluster and its K-th distance becomes the query's
-//!      threshold. The remaining probe lists are inverted on the device (sort
-//!      keys, MLX `argsort`, `scatter_add` counts, a one-thread prefix sum)
-//!      and each cluster is scanned by 32 queries per SIMD group, which
-//!      append only the members below their threshold. A last kernel merges
-//!      those into the seed.
+//!    - Cluster-major (`IVF_CLUSTER_TILED_BODY`): the probe lists are inverted
+//!      on the device (sort keys, MLX `argsort`, `scatter_add` counts, a
+//!      one-thread prefix sum), every member load is scored against 8 queries,
+//!      and a final kernel merges the per-(query, probe) top k.
+//!    - Filtered (`IVF_CLUSTER_FILTER_SOURCE`): the cluster-major scan covers
+//!      the nearest cluster and its K-th distance becomes the query's
+//!      threshold. The other probed clusters are scanned by 32 queries per
+//!      SIMD group, which append only the members below their threshold. A last
+//!      kernel merges those into the seed.
 //!
 //! The threshold bounds the final K-th distance, so the filter is exact. A
 //! query with more survivors than its candidate row holds runs again
-//! with a wider one. Both scans compute distances directly, so there is no
+//! with a wider one. All scans compute distances directly, so there is no
 //! cancellation.
 
 use rayon::prelude::*;
@@ -56,14 +58,33 @@ const IVF_MLX_QUERY_BATCH_SIZE: usize = 100_000;
 /// Query rows (SIMD groups) per threadgroup in the query-major scan kernel.
 const SCAN_ROWS_PER_GROUP: i32 = 8;
 
-/// Query tasks per cluster-major threadgroup, one per lane of a single SIMD
+/// Query tasks (SIMD groups) per threadgroup of the cluster-major scan. Each
+/// member load is reused by this many queries. More threads exceed the
+/// pipeline limit the register top-k leaves, which only fails at eval.
+const CLUSTER_SCAN_TASKS: usize = 8;
+
+/// Cap on the query dimensions the cluster-major scan stages per block; wider
+/// rows are split along the reduction axis. Keeps the threadgroup memory at
+/// 16 KiB for any `dim`.
+const CLUSTER_SCAN_MAX_DB: usize = 256;
+
+/// Upper bound in bytes on the per-(query, probe) partial top-k buffers
+/// (indices plus distances) of one cluster-major query tile.
+const CLUSTER_PARTIAL_TILE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Query tasks per filtered-scan threadgroup, one per lane of a single SIMD
 /// group. All lanes read the same member, so its loads are shared.
-const CLUSTER_SCAN_TASKS: usize = 32;
+const FILTER_SCAN_TASKS: usize = 32;
 
-/// Members scored together per step of the cluster-major scan.
-const CLUSTER_SCAN_UNROLL: usize = 8;
+/// Members scored together per step of the filtered scan.
+const FILTER_SCAN_UNROLL: usize = 8;
 
-/// Smallest candidate row of the cluster-major scan. Few queries outlive it,
+/// Query tasks per cluster times `k` (`n_query * nprobe / nlist * k`) from
+/// which [`IvfScanMlx::Auto`] filters. The plain scan keeps `k` candidates per
+/// probed cluster, the filter pays a seed scan and part-filled threadgroups.
+const FILTER_MIN_TASK_SLOTS: usize = 5_000;
+
+/// Smallest candidate row of the filtered scan. Few queries outlive it,
 /// and those run again.
 const FILTER_MIN_CAPACITY: usize = 512;
 
@@ -74,7 +95,7 @@ const TILES_IN_FLIGHT: usize = 2;
 /// Threads per threadgroup in the probe-key kernel (one per query).
 const PROBE_KEYS_THREADS: usize = 64;
 
-/// Upper bound in bytes on the cluster-major candidate buffers (indices plus
+/// Upper bound in bytes on the filtered scan's candidate buffers (indices plus
 /// distances) of one query tile.
 const CANDIDATE_TILE_BYTES: usize = 256 * 1024 * 1024;
 
@@ -127,16 +148,17 @@ const IVF_SCAN_BODY: &str = r#"
 /// Cluster-major step 1, one thread per query: apply the probe rule (nprobe
 /// clusters, more until K points are reachable) to the pool and emit one sort
 /// key per (query, pool slot): the cluster id, or the sentinel `NLIST` for a
-/// slot not probed or already covered by the seed scan. The seed takes one
-/// cluster, more until K points are reachable.
+/// slot not probed. `eff` is the number of slots probed. With `SKIP_SEED` the
+/// slots the seed scan covers (one cluster, more until K points are reachable)
+/// get the sentinel too.
 ///
-/// Template args: `K`, `P`, `NLIST`.
+/// Template args: `K`, `P`, `NLIST`, `SKIP_SEED`.
 const IVF_PROBE_KEYS_SOURCE: &str = r#"
     uint qi = thread_position_in_grid.x;
     const device uint* prow = probe + (ulong)qi * P;
     uint nprobe = params[0];
     uint reach = 0;
-    uint b = P;
+    uint b = SKIP_SEED ? P : 0;
     uint e = P;
     for (uint p = 0; p < (uint)P; p++) {
         if (p >= 1 && b == (uint)P && reach >= (uint)K) { b = p; }
@@ -147,6 +169,7 @@ const IVF_PROBE_KEYS_SOURCE: &str = r#"
     for (uint p = 0; p < (uint)P; p++) {
         keys[(ulong)qi * P + p] = (p >= b && p < e) ? prow[p] : (uint)NLIST;
     }
+    eff[qi] = e;
 "#;
 
 /// Cluster-major step 3, a single thread: exclusive prefix sums of the
@@ -170,7 +193,113 @@ const IVF_TASK_CSR_SOURCE: &str = r#"
     tile_off[NLIST] = g;
 "#;
 
-/// Cluster-major step 4, one thread per task and one SIMD group per tile of
+/// Metal snippet opening the cluster-major scan: map threadgroup `g` to its
+/// cluster `c` by binary search over `tile_off` (surplus threadgroups of the
+/// upper-bound grid exit at once), and the tile's first task `tbase`, its task
+/// count `nt` and the cluster's member range `[ms, me)`.
+const CLUSTER_TILE_LOOKUP: &str = r#"
+    uint lane = thread_position_in_threadgroup.x;
+    uint sg = thread_position_in_threadgroup.y;
+    uint tid = sg * 32 + lane;
+    uint g = threadgroup_position_in_grid.y;
+    if (g >= tile_off[NLIST]) return;
+    uint lo = 0;
+    uint hi = NLIST;
+    while (hi - lo > 1) {
+        uint mid = (lo + hi) / 2;
+        if (tile_off[mid] <= g) { lo = mid; } else { hi = mid; }
+    }
+    uint c = lo;
+    uint tbase = task_off[c] + (g - tile_off[c]) * QT;
+    uint nt = min((uint)QT, task_off[c + 1] - tbase);
+    uint ms = offsets[c];
+    uint me = offsets[c + 1];
+    bool active = sg < nt;
+    uint flat = active ? order[tbase + sg] : 0;
+    ulong orow = flat;
+"#;
+
+/// Register-tiled cluster-major scan, a [`TopKKernel`] body after
+/// [`CLUSTER_TILE_LOOKUP`]. The tile's `QT` query
+/// blocks are staged in threadgroup memory (`DB` dims at a time); each thread
+/// owns one member of a `32 * QT` chunk, reads it from device memory once and
+/// scores it against all `QT` queries with `QT` accumulators, so one member
+/// load feeds `QT` FMAs. Scores go through threadgroup
+/// memory so SIMD group `sg` can run the top-k insert for task `sg`.
+///
+/// Template args: `K`, `P`, `DIM` and `DB` (both multiples of 4, see
+/// [`ROW_ALIGN`]), `QT`, `NLIST`, `COSINE`.
+const IVF_CLUSTER_TILED_BODY: &str = r#"
+    const uint CHUNK = 32 * QT;
+    threadgroup float4 qs4[QT * (DB / 4)];
+    threadgroup float* qs = (threadgroup float*)qs4;
+    threadgroup float sc[QT * 32 * QT];
+    for (uint cs = ms; cs < me; cs += CHUNK) {
+        uint j = cs + tid;
+        bool jv = j < me;
+        const device float* x = db + (ulong)(jv ? j : ms) * DIM;
+        float acc[QT];
+        for (int i = 0; i < QT; i++) { acc[i] = 0.0f; }
+        for (uint blk = 0; blk < (uint)DIM; blk += DB) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = tid; e < (uint)(QT * DB); e += CHUNK) {
+                uint qq = e / DB;
+                uint col = blk + e % DB;
+                float v = 0.0f;
+                if (qq < nt && col < (uint)DIM) {
+                    v = q[(ulong)(order[tbase + qq] / P) * DIM + col];
+                }
+                qs[e] = v;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint dn = min((uint)DB, (uint)DIM - blk);
+            const device float4* x4 = (const device float4*)(x + blk);
+            for (uint d4 = 0; d4 < dn / 4; d4++) {
+                float4 xv = x4[d4];
+                for (int i = 0; i < QT; i++) {
+                    float4 qv = qs4[i * (DB / 4) + d4];
+                    if (COSINE) {
+                        acc[i] += dot(qv, xv);
+                    } else {
+                        float4 t = qv - xv;
+                        acc[i] += dot(t, t);
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < QT; i++) {
+            sc[i * CHUNK + tid] = jv ? (COSINE ? 1.0f - acc[i] : acc[i]) : INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            for (uint m = lane; m < CHUNK; m += 32) {
+                float v = sc[sg * CHUNK + m];
+                SG_OFFER(true, v, cs + m);
+            }
+        }
+    }
+    if (!active) return;
+"#;
+
+/// Cluster-major step 5, a [`TopKKernel`] body: one SIMD
+/// group per query merges the `eff * K` partial candidates of its probed
+/// slots.
+///
+/// Template args: `K`, `P`.
+const IVF_PARTIAL_MERGE_BODY: &str = r#"
+    uint lane = thread_position_in_grid.x;
+    uint qi = thread_position_in_grid.y;
+    ulong orow = qi;
+    ulong base = (ulong)qi * P * K;
+    uint n = eff[qi] * K;
+    for (uint i0 = 0; i0 < n; i0 += 32) {
+        uint i = i0 + lane;
+        bool ok = i < n;
+        SG_OFFER(ok, ok ? part_dist[base + i] : INFINITY, ok ? part_idx[base + i] : 0u);
+    }
+"#;
+
+/// Filtered scan step 4, one thread per task and one SIMD group per tile of
 /// `QT` tasks sharing a cluster. The threadgroup finds its cluster by binary
 /// search over `tile_off` (surplus threadgroups of the upper-bound grid exit at
 /// once). Each lane holds its query in registers, streams the whole cluster
@@ -233,7 +362,7 @@ const IVF_CLUSTER_FILTER_SOURCE: &str = r#"
     }
 "#;
 
-/// Cluster-major step 5, a [`TopKKernel`] body after [`SEEDED_TOPK_PREV`]: one
+/// Filtered scan step 5, a [`TopKKernel`] body after [`SEEDED_TOPK_PREV`]: one
 /// SIMD group per query merges its candidate row into the seed's top-k.
 ///
 /// Template args: `K`, `CAP`.
@@ -261,15 +390,22 @@ pub enum IvfScanMlx {
     /// One SIMD group per query walks its probed clusters; members are read
     /// from device memory once per query that probes them.
     QueryMajor,
-    /// The nearest cluster query-major, then the probe lists inverted on the
-    /// device into per-cluster task lists, each member scored against up to 32
-    /// queries at once and kept only below the query's K-th distance so far.
-    /// See `IVF_CLUSTER_FILTER_SOURCE`.
-    #[default]
+    /// The probe lists are inverted on the device into per-cluster task lists
+    /// and each member is scored against up to 8 queries at once;
+    /// per-(query, probe) top-k are merged after. See
+    /// `IVF_CLUSTER_TILED_BODY`.
     ClusterMajor,
+    /// The nearest cluster through `ClusterMajor`, then the other probed
+    /// clusters against up to 32 queries at once, keeping only members below
+    /// the query's K-th distance so far. See `IVF_CLUSTER_FILTER_SOURCE`.
+    ClusterFiltered,
+    /// `ClusterFiltered` where enough queries share each cluster for the
+    /// given `k`, else `ClusterMajor`.
+    #[default]
+    Auto,
 }
 
-/// Candidate slots per query of the cluster-major scan.
+/// Candidate slots per query of the filtered scan.
 ///
 /// ### Params
 ///
@@ -301,13 +437,59 @@ struct QueuedTile {
     idx: Array,
     /// Distances, `[n_q, k]`, ascending
     dist: Array,
-    /// Candidates counted per query, `[n_q]` u32; cluster-major only
+    /// Candidates counted per query, `[n_q]` u32; filtered scan only
     counts: Option<Array>,
+}
+
+/// Probe lists of one query tile inverted into per-cluster task lists.
+struct TaskLists {
+    /// Flat `(query, pool slot)` ids in cluster order
+    order: Array,
+    /// First task per cluster, `[nlist + 1]` u32
+    task_off: Array,
+    /// First scan tile per cluster, `[nlist + 1]` u32
+    tile_off: Array,
+    /// Pool slots probed per query, `[n_q]` u32
+    eff: Array,
+    /// Upper bound on the scan tiles
+    max_tiles: usize,
 }
 
 /////////////
 // Helpers //
 /////////////
+
+/// A u32 kernel output of the given shape.
+///
+/// ### Params
+///
+/// * `shape` - Output shape
+///
+/// ### Returns
+///
+/// The output spec
+fn u32_output(shape: &[i32]) -> OutputSpec<'_> {
+    OutputSpec {
+        shape,
+        dtype: MLX_UINT32,
+    }
+}
+
+/// An f32 kernel output of the given shape.
+///
+/// ### Params
+///
+/// * `shape` - Output shape
+///
+/// ### Returns
+///
+/// The output spec
+fn f32_output(shape: &[i32]) -> OutputSpec<'_> {
+    OutputSpec {
+        shape,
+        dtype: MLX_FLOAT32,
+    }
+}
 
 /// Wait for a tile and copy its rows out, dropping unfilled slots.
 ///
@@ -381,7 +563,11 @@ pub struct IvfIndexMlx {
     keys_kernel: MetalKernel,
     /// Cluster-major task CSR kernel, see [`IVF_TASK_CSR_SOURCE`]
     csr_kernel: MetalKernel,
-    /// Cluster-major filtered scan, see [`IVF_CLUSTER_FILTER_SOURCE`]
+    /// Cluster-major scan, see [`IVF_CLUSTER_TILED_BODY`]
+    tiled_kernel: TopKKernel,
+    /// Partial top-k merge of it, see [`IVF_PARTIAL_MERGE_BODY`]
+    partial_merge_kernel: TopKKernel,
+    /// Filtered scan, see [`IVF_CLUSTER_FILTER_SOURCE`]
     filter_kernel: MetalKernel,
     /// Candidate merge kernel, see [`IVF_CANDIDATE_MERGE_BODY`]
     merge_kernel: TopKKernel,
@@ -526,7 +712,7 @@ impl IvfIndexMlx {
             keys_kernel: MetalKernel::new(
                 "ivf_probe_keys",
                 &["probe", "offsets", "params"],
-                &["keys"],
+                &["keys", "eff"],
                 IVF_PROBE_KEYS_SOURCE,
             ),
             csr_kernel: MetalKernel::new(
@@ -534,6 +720,24 @@ impl IvfIndexMlx {
                 &["counts"],
                 &["task_off", "tile_off"],
                 IVF_TASK_CSR_SOURCE,
+            ),
+            tiled_kernel: TopKKernel::new(
+                "ivf_cluster_tiled",
+                &["q", "db", "offsets", "order", "task_off", "tile_off"],
+                &["out_idx", "out_dist"],
+                "",
+                CLUSTER_TILE_LOOKUP,
+                "INFINITY",
+                IVF_CLUSTER_TILED_BODY,
+            ),
+            partial_merge_kernel: TopKKernel::new(
+                "ivf_partial_merge",
+                &["part_idx", "part_dist", "eff"],
+                &["out_idx", "out_dist"],
+                "",
+                "",
+                "INFINITY",
+                IVF_PARTIAL_MERGE_BODY,
             ),
             filter_kernel: MetalKernel::with_header(
                 "ivf_cluster_filter",
@@ -568,7 +772,7 @@ impl IvfIndexMlx {
     ///
     /// ### Params
     ///
-    /// * `scan` - Query-major or cluster-major (the default)
+    /// * `scan` - The scan; the default is [`IvfScanMlx::Auto`]
     ///
     /// ### Returns
     ///
@@ -703,7 +907,7 @@ impl IvfIndexMlx {
     /// * `nprobe` - Clusters to probe before the reachability top-up
     /// * `pool` - Probe pool width, `>= nprobe` and `<= nlist`
     /// * `scan` - Resolved scan, never `Auto`
-    /// * `cap` - Candidate slots per query, cluster-major only
+    /// * `cap` - Candidate slots per query, filtered scan only
     ///
     /// ### Returns
     ///
@@ -726,11 +930,18 @@ impl IvfIndexMlx {
 
         let (probe, _) = self.probe_topk.apply(&scores, n_q, self.nlist, pool, s)?;
 
-        if scan == IvfScanMlx::ClusterMajor {
-            let seed = self.queue_query_major(&q, &probe, n_q, k, 1, pool)?;
-            return self.queue_cluster_major(&q, &probe, &seed, n_q, k, nprobe, pool, cap);
-        }
-        let (idx, dist) = self.queue_query_major(&q, &probe, n_q, k, nprobe, pool)?;
+        let (idx, dist) = match scan {
+            IvfScanMlx::QueryMajor => self.queue_query_major(&q, &probe, n_q, k, nprobe, pool)?,
+            IvfScanMlx::ClusterMajor | IvfScanMlx::Auto => {
+                self.queue_cluster_major(&q, &probe, n_q, k, nprobe, pool)?
+            }
+            IvfScanMlx::ClusterFiltered => {
+                let seed_pool = self.min_clusters_for_k(k).max(1);
+                let nearest = probe.slice(&[0, 0], &[n_q as i32, seed_pool as i32], s)?;
+                let seed = self.queue_cluster_major(&q, &nearest, n_q, k, 1, seed_pool)?;
+                return self.queue_filtered(&q, &probe, &seed, n_q, k, nprobe, pool, cap);
+            }
+        };
         Ok(QueuedTile {
             idx,
             dist,
@@ -771,16 +982,7 @@ impl IvfIndexMlx {
         let shape = [n_q as i32, k as i32];
         let mut out = self.scan_kernel.pick(k).apply(
             &[q, &self.db, &self.offsets, probe, &order, &params],
-            &[
-                OutputSpec {
-                    shape: &shape,
-                    dtype: MLX_UINT32,
-                },
-                OutputSpec {
-                    shape: &shape,
-                    dtype: MLX_FLOAT32,
-                },
-            ],
+            &[u32_output(&shape), f32_output(&shape)],
             [32, n_q as i32, 1],
             [32, SCAN_ROWS_PER_GROUP, 1],
             &[
@@ -796,14 +998,153 @@ impl IvfIndexMlx {
         Ok((idx, dist))
     }
 
+    /// Invert the probe lists of one query tile into per-cluster task lists.
+    ///
+    /// ### Params
+    ///
+    /// * `probe` - Probe pool per query, `[n_q, pool]` u32, ascending
+    /// * `n_q` - Rows in the tile
+    /// * `k` - Number of neighbours, at most `n`
+    /// * `nprobe` - Clusters to probe before the reachability top-up
+    /// * `pool` - Probe pool width
+    /// * `tasks` - Tasks per scan threadgroup
+    /// * `skip_seed` - Leave out the clusters the seed scan covers
+    ///
+    /// ### Returns
+    ///
+    /// The lazy task lists
+    #[allow(clippy::too_many_arguments)]
+    fn queue_tasks(
+        &self,
+        probe: &Array,
+        n_q: usize,
+        k: usize,
+        nprobe: usize,
+        pool: usize,
+        tasks: usize,
+        skip_seed: bool,
+    ) -> Result<TaskLists, AnnSearchErrors> {
+        let s = &self.stream;
+        let n_tasks = n_q * pool;
+        let nlist = self.nlist as i32;
+        let params = Array::from_u32(&[nprobe as u32], &[1]);
+        let flat = [n_tasks as i32];
+        let rows = [n_q as i32];
+        let mut out = self.keys_kernel.apply(
+            &[probe, &self.offsets, &params],
+            &[u32_output(&flat), u32_output(&rows)],
+            [n_q as i32, 1, 1],
+            [n_q.min(PROBE_KEYS_THREADS) as i32, 1, 1],
+            &[
+                ("K", k as i32),
+                ("P", pool as i32),
+                ("NLIST", nlist),
+                ("SKIP_SEED", skip_seed as i32),
+            ],
+            s,
+        )?;
+        let eff = out.pop().expect("kernel has two outputs");
+        let keys = out.pop().expect("kernel has two outputs");
+
+        let order = keys.argsort_axis(0, s)?;
+        let ones = Array::ones(&[n_tasks as i32, 1], MLX_UINT32, s)?;
+        let counts =
+            Array::zeros(&[nlist + 1], MLX_UINT32, s)?.scatter_add_rows(&keys, &ones, s)?;
+        let csr_shape = [nlist + 1];
+        let mut csr = self.csr_kernel.apply(
+            &[&counts],
+            &[u32_output(&csr_shape), u32_output(&csr_shape)],
+            [1, 1, 1],
+            [1, 1, 1],
+            &[("NLIST", nlist), ("QT", tasks as i32)],
+            s,
+        )?;
+        let tile_off = csr.pop().expect("kernel has two outputs");
+        let task_off = csr.pop().expect("kernel has two outputs");
+        Ok(TaskLists {
+            order,
+            task_off,
+            tile_off,
+            eff,
+            // Every cluster's last tile may be partial.
+            max_tiles: n_tasks.div_ceil(tasks) + self.nlist,
+        })
+    }
+
     /// Queue the cluster-major scan for one query tile, given its probe pool.
     ///
     /// ### Params
     ///
     /// * `q` - Query tile on the device, `[n_q, dim]` padded
     /// * `probe` - Probe pool per query, `[n_q, pool]` u32, ascending
-    /// * `seed` - Query-major `(positions, distances)` over the nearest
-    ///   cluster, i.e. at `nprobe` 1
+    /// * `n_q` - Rows in the tile
+    /// * `k` - Number of neighbours, at most `n`
+    /// * `nprobe` - Clusters to probe before the reachability top-up
+    /// * `pool` - Probe pool width
+    ///
+    /// ### Returns
+    ///
+    /// Lazy `(positions as u32, distances)`, both `[n_q, k]`, ascending
+    fn queue_cluster_major(
+        &self,
+        q: &Array,
+        probe: &Array,
+        n_q: usize,
+        k: usize,
+        nprobe: usize,
+        pool: usize,
+    ) -> Result<(Array, Array), AnnSearchErrors> {
+        let s = &self.stream;
+        let qt = CLUSTER_SCAN_TASKS;
+        let tasks = self.queue_tasks(probe, n_q, k, nprobe, pool, qt, false)?;
+        let row = self.dim.next_multiple_of(ROW_ALIGN);
+        let part_shape = [(n_q * pool) as i32, k as i32];
+        let part = self.tiled_kernel.pick(k).apply(
+            &[
+                q,
+                &self.db,
+                &self.offsets,
+                &tasks.order,
+                &tasks.task_off,
+                &tasks.tile_off,
+            ],
+            &[u32_output(&part_shape), f32_output(&part_shape)],
+            [32, (qt * tasks.max_tiles) as i32, 1],
+            [32, qt as i32, 1],
+            &[
+                ("K", k as i32),
+                ("P", pool as i32),
+                ("DIM", row as i32),
+                ("DB", row.min(CLUSTER_SCAN_MAX_DB) as i32),
+                ("QT", qt as i32),
+                ("NLIST", self.nlist as i32),
+                ("COSINE", (self.metric == Dist::Cosine) as i32),
+            ],
+            s,
+        )?;
+
+        let shape = [n_q as i32, k as i32];
+        let mut out = self.partial_merge_kernel.pick(k).apply(
+            &[&part[0], &part[1], &tasks.eff],
+            &[u32_output(&shape), f32_output(&shape)],
+            [32, n_q as i32, 1],
+            [32, TOPK_ROWS_PER_GROUP, 1],
+            &[("K", k as i32), ("P", pool as i32)],
+            s,
+        )?;
+        let dist = out.pop().expect("kernel has two outputs");
+        let idx = out.pop().expect("kernel has two outputs");
+        Ok((idx, dist))
+    }
+
+    /// Queue the filtered scan for one query tile, given its probe pool.
+    ///
+    /// ### Params
+    ///
+    /// * `q` - Query tile on the device, `[n_q, dim]` padded
+    /// * `probe` - Probe pool per query, `[n_q, pool]` u32, ascending
+    /// * `seed` - `(positions, distances)` over the nearest cluster, i.e. at
+    ///   `nprobe` 1
     /// * `n_q` - Rows in the tile
     /// * `k` - Number of neighbours, at most `n`
     /// * `nprobe` - Clusters to probe before the reachability top-up
@@ -814,7 +1155,7 @@ impl IvfIndexMlx {
     ///
     /// The lazy tile. Queries that counted more than `cap` lost candidates.
     #[allow(clippy::too_many_arguments)]
-    fn queue_cluster_major(
+    fn queue_filtered(
         &self,
         q: &Array,
         probe: &Array,
@@ -826,46 +1167,9 @@ impl IvfIndexMlx {
         cap: usize,
     ) -> Result<QueuedTile, AnnSearchErrors> {
         let s = &self.stream;
-        let n_tasks = n_q * pool;
-        let nlist = self.nlist as i32;
         let cap = cap as i32;
-        let qt = CLUSTER_SCAN_TASKS as i32;
-        let uint = |shape| OutputSpec {
-            shape,
-            dtype: MLX_UINT32,
-        };
-
-        let params = Array::from_u32(&[nprobe as u32], &[1]);
-        let flat = [n_tasks as i32];
-        let keys = self
-            .keys_kernel
-            .apply(
-                &[probe, &self.offsets, &params],
-                &[uint(&flat)],
-                [n_q as i32, 1, 1],
-                [n_q.min(PROBE_KEYS_THREADS) as i32, 1, 1],
-                &[("K", k as i32), ("P", pool as i32), ("NLIST", nlist)],
-                s,
-            )?
-            .pop()
-            .expect("kernel has one output");
-
-        let order = keys.argsort_axis(0, s)?;
-        let ones = Array::ones(&[n_tasks as i32, 1], MLX_UINT32, s)?;
-        let counts =
-            Array::zeros(&[nlist + 1], MLX_UINT32, s)?.scatter_add_rows(&keys, &ones, s)?;
-        let csr_shape = [nlist + 1];
-        let csr = self.csr_kernel.apply(
-            &[&counts],
-            &[uint(&csr_shape), uint(&csr_shape)],
-            [1, 1, 1],
-            [1, 1, 1],
-            &[("NLIST", nlist), ("QT", qt)],
-            s,
-        )?;
-
-        // Upper bound on the tiles: every cluster's last tile may be partial.
-        let max_tiles = n_tasks.div_ceil(CLUSTER_SCAN_TASKS) + self.nlist;
+        let qt = FILTER_SCAN_TASKS as i32;
+        let tasks = self.queue_tasks(probe, n_q, k, nprobe, pool, FILTER_SCAN_TASKS, true)?;
         let rows = [n_q as i32];
         let cand_shape = [n_q as i32, cap];
         let mut cand = self.filter_kernel.apply_zeroed(
@@ -873,22 +1177,26 @@ impl IvfIndexMlx {
                 q,
                 &self.db,
                 &self.offsets,
-                &order,
-                &csr[0],
-                &csr[1],
+                &tasks.order,
+                &tasks.task_off,
+                &tasks.tile_off,
                 &seed.1,
             ],
-            &[uint(&rows), uint(&cand_shape), uint(&cand_shape)],
-            [qt, max_tiles as i32, 1],
+            &[
+                u32_output(&rows),
+                u32_output(&cand_shape),
+                u32_output(&cand_shape),
+            ],
+            [qt, tasks.max_tiles as i32, 1],
             [qt, 1, 1],
             &[
                 ("K", k as i32),
                 ("P", pool as i32),
                 ("DIM", self.dim.next_multiple_of(ROW_ALIGN) as i32),
                 ("QT", qt),
-                ("NLIST", nlist),
+                ("NLIST", self.nlist as i32),
                 ("CAP", cap),
-                ("UN", CLUSTER_SCAN_UNROLL as i32),
+                ("UN", FILTER_SCAN_UNROLL as i32),
                 ("COSINE", (self.metric == Dist::Cosine) as i32),
             ],
             s,
@@ -897,13 +1205,7 @@ impl IvfIndexMlx {
         let shape = [n_q as i32, k as i32];
         let mut out = self.merge_kernel.pick(k).apply(
             &[&cand[0], &cand[1], &cand[2], &seed.0, &seed.1],
-            &[
-                uint(&shape),
-                OutputSpec {
-                    shape: &shape,
-                    dtype: MLX_FLOAT32,
-                },
-            ],
+            &[u32_output(&shape), f32_output(&shape)],
             [32, n_q as i32, 1],
             [32, TOPK_ROWS_PER_GROUP, 1],
             &[("K", k as i32), ("CAP", cap)],
@@ -955,10 +1257,24 @@ impl IvfIndexMlx {
         let mut tile = nquery
             .unwrap_or(IVF_MLX_QUERY_BATCH_SIZE)
             .min(score_tile_rows(self.nlist));
-        let scan = self.scan;
+        let scan = match self.scan {
+            IvfScanMlx::Auto if n_query * nprobe * k >= FILTER_MIN_TASK_SLOTS * self.nlist => {
+                IvfScanMlx::ClusterFiltered
+            }
+            IvfScanMlx::Auto => IvfScanMlx::ClusterMajor,
+            other => other,
+        };
         let cap = filter_capacity(k);
-        if scan == IvfScanMlx::ClusterMajor {
-            tile = tile.min(tile_rows(cap));
+        let partial_rows = |pool: usize| {
+            CLUSTER_PARTIAL_TILE_BYTES / (pool * k * (size_of::<u32>() + size_of::<f32>()))
+        };
+        match scan {
+            IvfScanMlx::QueryMajor => {}
+            IvfScanMlx::ClusterMajor | IvfScanMlx::Auto => tile = tile.min(partial_rows(pool)),
+            IvfScanMlx::ClusterFiltered => {
+                let seed_pool = self.min_clusters_for_k(k).max(1);
+                tile = tile.min(tile_rows(cap)).min(partial_rows(seed_pool));
+            }
         }
         let tile = tile.max(1);
         let dim = self.dim;
@@ -1201,7 +1517,8 @@ mod tests {
             1,
             Verbosity::Quiet,
         )
-        .unwrap();
+        .unwrap()
+        .with_scan(IvfScanMlx::ClusterFiltered);
         let (flat, nq, _) = queries.as_ref().into_row_major();
 
         let queued = index
@@ -1211,7 +1528,7 @@ mod tests {
                 k,
                 nlist,
                 nlist,
-                IvfScanMlx::ClusterMajor,
+                IvfScanMlx::ClusterFiltered,
                 filter_capacity(k),
             )
             .unwrap();
@@ -1262,33 +1579,34 @@ mod tests {
         let (qm_nn, qm_dist) = index
             .query_batch(queries.as_ref(), k, Some(nprobe), None, Verbosity::Quiet)
             .unwrap();
-        let scan = IvfScanMlx::ClusterMajor;
-        index = index.with_scan(scan);
-        // A small tile so several tiles run.
-        let (cm_nn, cm_dist) = index
-            .query_batch(
-                queries.as_ref(),
-                k,
-                Some(nprobe),
-                Some(70),
-                Verbosity::Quiet,
-            )
-            .unwrap();
-        let r = recall(&qm_nn, &cm_nn);
-        assert!(r > 0.995, "{scan:?} {metric:?} dim {dim}: overlap {r}");
-        for (a, b) in qm_dist.iter().zip(&cm_dist) {
-            assert_eq!(a.len(), b.len());
-            for (x, y) in a.iter().zip(b) {
-                assert!(
-                    (x - y).abs() <= 1e-3 * x.abs().max(1.0),
-                    "{scan:?} {metric:?} dim {dim}: {x} vs {y}"
-                );
+        for scan in [IvfScanMlx::ClusterMajor, IvfScanMlx::ClusterFiltered] {
+            index = index.with_scan(scan);
+            // A small tile so several tiles run.
+            let (cm_nn, cm_dist) = index
+                .query_batch(
+                    queries.as_ref(),
+                    k,
+                    Some(nprobe),
+                    Some(70),
+                    Verbosity::Quiet,
+                )
+                .unwrap();
+            let r = recall(&qm_nn, &cm_nn);
+            assert!(r > 0.995, "{scan:?} {metric:?} dim {dim}: overlap {r}");
+            for (a, b) in qm_dist.iter().zip(&cm_dist) {
+                assert_eq!(a.len(), b.len());
+                for (x, y) in a.iter().zip(b) {
+                    assert!(
+                        (x - y).abs() <= 1e-3 * x.abs().max(1.0),
+                        "{scan:?} {metric:?} dim {dim}: {x} vs {y}"
+                    );
+                }
             }
+            let (self_nn, _) = index
+                .generate_knn(k, Some(nlist), None, false, Verbosity::Quiet)
+                .unwrap();
+            assert!(self_nn.iter().enumerate().all(|(i, row)| row[0] == i));
         }
-        let (self_nn, _) = index
-            .generate_knn(k, Some(nlist), None, false, Verbosity::Quiet)
-            .unwrap();
-        assert!(self_nn.iter().enumerate().all(|(i, row)| row[0] == i));
     }
 
     #[test]

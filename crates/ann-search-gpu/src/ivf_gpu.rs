@@ -48,6 +48,14 @@ const FILTER_BATCH: usize = 32_768;
 /// those rerun.
 const FILTER_MIN_CAPACITY: usize = 512;
 
+/// Query tasks per cell (`n_queries * nprobe / nlist`) from which the filtered
+/// scan pays. Below, its seed pass costs more than the candidates it saves.
+const FILTER_MIN_TASKS_PER_CELL: usize = 160;
+
+/// Rows scanned per query from which the filtered scan pays however few
+/// queries share a cell.
+const FILTER_MIN_ROWS: usize = 50_000;
+
 /// Rows of the nearest cell that seed the filter. More rows give a tighter
 /// threshold but a larger scratch buffer; the rest of the cell goes through
 /// the filtered scan like any other.
@@ -332,7 +340,8 @@ where
     /// * `n_queries` - The number of queries
     /// * `k` - Number of neighbours per query
     /// * `nprobe` - Number of clusters to search, already resolved
-    /// * `nquery` - Queries per GPU batch
+    /// * `nquery` - Queries per GPU batch. Defaults to what the scan's
+    ///   buffers allow.
     /// * `client` - CubeCL compute client
     /// * `progress` - Progress the queries are counted against
     /// * `verbosity` - Prints the batching at `Detailed`
@@ -352,13 +361,17 @@ where
         n_queries: usize,
         k: usize,
         nprobe: usize,
-        nquery: usize,
+        nquery: Option<usize>,
         client: &Client,
         progress: &QueryProgress,
         verbosity: Verbosity,
     ) -> KnnResult<T> {
         let k = k.min(self.n);
 
+        let limits = GpuLimits::from_client(client);
+        let filter = self.plan_filtered(n_queries, k, nprobe, client, &limits);
+        let nquery =
+            nquery.unwrap_or_else(|| self.batch_size(k, nprobe, filter.is_some(), &limits));
         let n_batches = n_queries.div_ceil(nquery);
         if verbosity.detailed_verbosity() {
             println!(
@@ -374,8 +387,15 @@ where
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         if n_batches == 1 {
-            let out =
-                self.query_batch_internal(queries_flat, n_queries, k, nprobe, client, &mut scratch);
+            let out = self.query_batch_internal(
+                queries_flat,
+                n_queries,
+                k,
+                nprobe,
+                filter,
+                client,
+                &mut scratch,
+            );
             progress.tick_n(n_queries);
             return out;
         }
@@ -396,6 +416,7 @@ where
                 batch_size,
                 k,
                 nprobe,
+                filter,
                 client,
                 &mut scratch,
             )?;
@@ -437,9 +458,7 @@ where
 
         let client: Client = self.device.client();
 
-        let limits = GpuLimits::from_client(&client);
         let nprobe = self.resolve_nprobe(nprobe);
-        let batch_size = nquery.unwrap_or_else(|| self.batch_size(k, nprobe, &client, &limits));
 
         let queries_padded = device_rows(
             queries_flat,
@@ -454,7 +473,7 @@ where
             n_queries,
             k,
             nprobe,
-            batch_size,
+            nquery,
             &client,
             &progress,
             verbosity,
@@ -497,16 +516,12 @@ where
 
         let nprobe = self.resolve_nprobe(nprobe);
 
-        let batch_size = nquery.unwrap_or_else(|| {
-            self.batch_size(k, nprobe, &client, &GpuLimits::from_client(&client))
-        });
-
         let (indices, dist) = self.query_internal(
             &self.vectors_cpu,
             self.n,
             k,
             nprobe,
-            batch_size,
+            nquery,
             &client,
             &progress,
             verbosity,
@@ -550,18 +565,21 @@ where
     /// * `n_queries` - Number of queries in this batch
     /// * `k` - Number of neighbours per query
     /// * `nprobe` - Number of clusters to search
+    /// * `filter` - Staging of the filtered scan, `None` for the unfiltered one
     /// * `client` - CubeCL compute client
     /// * `scratch` - Candidate buffers reused across batches
     ///
     /// ### Returns
     ///
     /// Tuple of `(Vec<indices>, Vec<dist>)` for this batch
+    #[allow(clippy::too_many_arguments)]
     fn query_batch_internal(
         &self,
         queries_flat: &[T],
         n_queries: usize,
         k: usize,
         nprobe: usize,
+        filter: Option<ExhaustiveStaging>,
         client: &Client,
         scratch: &mut Option<CandidateScratch<T>>,
     ) -> KnnResult<T> {
@@ -718,7 +736,7 @@ where
                     .collect()
             };
 
-        if let Some(plan) = self.plan_filtered(k, client, &limits) {
+        if let Some(plan) = filter {
             return self.scan_filtered(
                 queries_flat,
                 &queries_gpu,
@@ -755,6 +773,7 @@ where
         if n_tasks == 0 {
             return Ok((vec![vec![]; n_queries], vec![vec![]; n_queries]));
         }
+        let task_start = cursor.clone();
 
         let mut cpu_write_pointers = vec![0u32; n_queries];
         let mut max_db_count = 0u32;
@@ -811,36 +830,73 @@ where
         let task_db_count_gpu =
             GpuTensor::<u32>::from_slice(&task_db_count, vec![n_tasks], client)?;
 
-        let mega_grid_x = max_db_count.div_ceil(WORKGROUP_SIZE_X).max(1);
-        let (mega_grid_y, mega_grid_z) =
-            grid_2d((n_tasks as u32).div_ceil(safe_worksize_y), &limits)?;
-        let mega_count = checked_cube_count(
-            "compute_ivf_mega_cached",
-            mega_grid_x,
-            mega_grid_y,
-            mega_grid_z,
-            &limits,
-        )?;
+        // The tasks probing one cell share its rows, so they are register-tiled
+        // like the exhaustive kernel. The per-task kernel is the fallback.
+        if let Some(plan) = plan_exhaustive_staging(self.dim_padded, size_of::<T>(), &limits) {
+            let size = |c: usize| self.cluster_offsets[c + 1] - self.cluster_offsets[c];
+            let tiles = self.tile_list(&task_start, &|c| 0..size(c), 0, plan.wg_y);
+            let n_tiles = (tiles.len() / IVF_TILE_FIELDS) as u32;
+            let tiles_gpu = GpuTensor::<u32>::from_slice(&tiles, vec![tiles.len()], client)?;
+            let counts = GpuTensor::<u32>::from_slice(&[0], vec![1], client)?;
+            let (gx, gy) = grid_2d(n_tiles, &limits)?;
+            unsafe {
+                ivf_tiled_filtered::launch_unchecked::<T>(
+                    client,
+                    CubeCount::Static(gx, gy, 1),
+                    CubeDim::new_2d(WORKGROUP_SIZE_X, plan.wg_y / TILE_Q as u32),
+                    vec_size,
+                    queries_gpu.clone().into_tensor_arg(),
+                    self.vectors_gpu.clone().into_tensor_arg(),
+                    task_q_idx_gpu.into_tensor_arg(),
+                    task_write_offset_gpu.into_tensor_arg(),
+                    counts.into_tensor_arg(),
+                    tiles_gpu.into_tensor_arg(),
+                    candidate_dists_gpu.clone().into_tensor_arg(),
+                    candidate_indices_gpu.clone().into_tensor_arg(),
+                    max_candidates as u32,
+                    k as u32,
+                    n_tiles,
+                    dim_lines,
+                    plan.wg_y,
+                    TILE_D,
+                    TILE_Q,
+                    plan.kb_lines,
+                    use_cosine,
+                    false,
+                );
+            }
+        } else {
+            let mega_grid_x = max_db_count.div_ceil(WORKGROUP_SIZE_X).max(1);
+            let (mega_grid_y, mega_grid_z) =
+                grid_2d((n_tasks as u32).div_ceil(safe_worksize_y), &limits)?;
+            let mega_count = checked_cube_count(
+                "compute_ivf_mega_cached",
+                mega_grid_x,
+                mega_grid_y,
+                mega_grid_z,
+                &limits,
+            )?;
 
-        unsafe {
-            compute_ivf_mega_cached::launch_unchecked::<T>(
-                client,
-                mega_count,
-                CubeDim::new_2d(WORKGROUP_SIZE_X, safe_worksize_y),
-                vec_size,
-                queries_gpu.clone().into_tensor_arg(),
-                self.vectors_gpu.clone().into_tensor_arg(),
-                task_q_idx_gpu.into_tensor_arg(),
-                task_db_start_gpu.into_tensor_arg(),
-                task_write_offset_gpu.into_tensor_arg(),
-                task_db_count_gpu.into_tensor_arg(),
-                candidate_dists_gpu.clone().into_tensor_arg(),
-                candidate_indices_gpu.clone().into_tensor_arg(),
-                n_tasks as u32,
-                dim_lines,
-                safe_worksize_y,
-                use_cosine,
-            );
+            unsafe {
+                compute_ivf_mega_cached::launch_unchecked::<T>(
+                    client,
+                    mega_count,
+                    CubeDim::new_2d(WORKGROUP_SIZE_X, safe_worksize_y),
+                    vec_size,
+                    queries_gpu.clone().into_tensor_arg(),
+                    self.vectors_gpu.clone().into_tensor_arg(),
+                    task_q_idx_gpu.into_tensor_arg(),
+                    task_db_start_gpu.into_tensor_arg(),
+                    task_write_offset_gpu.into_tensor_arg(),
+                    task_db_count_gpu.into_tensor_arg(),
+                    candidate_dists_gpu.clone().into_tensor_arg(),
+                    candidate_indices_gpu.clone().into_tensor_arg(),
+                    n_tasks as u32,
+                    dim_lines,
+                    safe_worksize_y,
+                    use_cosine,
+                );
+            }
         }
 
         let topk_dists = GpuTensor::<T>::empty(vec![n_queries, k], client)?;
@@ -921,23 +977,71 @@ where
         Ok((results_indices, results_dists))
     }
 
-    /// Staging of the filtered scan, if this configuration can run it.
+    /// Cut the tasks of every cell into scan tiles.
     ///
     /// ### Params
     ///
+    /// * `start` - First task per cell, `nlist + 1` entries
+    /// * `rows` - Rows of a cell to scan
+    /// * `first` - Offset added to every task index
+    /// * `wg_y` - Tasks per tile
+    ///
+    /// ### Returns
+    ///
+    /// The tile list, [`IVF_TILE_FIELDS`] entries each
+    fn tile_list(
+        &self,
+        start: &[u32],
+        rows: &dyn Fn(usize) -> std::ops::Range<u32>,
+        first: u32,
+        wg_y: u32,
+    ) -> Vec<u32> {
+        let tile_w = WORKGROUP_SIZE_X * TILE_D as u32;
+        let mut tiles: Vec<u32> = Vec::new();
+        for c in 0..self.nlist {
+            for t in (start[c]..start[c + 1]).step_by(wg_y as usize) {
+                let n_t = wg_y.min(start[c + 1] - t);
+                let range = rows(c);
+                for off in range.clone().step_by(tile_w as usize) {
+                    tiles.extend_from_slice(&[
+                        first + t,
+                        n_t,
+                        self.cluster_offsets[c],
+                        off,
+                        tile_w.min(range.end - off),
+                    ]);
+                }
+            }
+        }
+        tiles
+    }
+
+    /// Staging of the filtered scan, if this configuration can run it and
+    /// gains from it.
+    ///
+    /// ### Params
+    ///
+    /// * `n_queries` - Queries of the whole call, not of one batch
     /// * `k` - Neighbours per query
+    /// * `nprobe` - Number of clusters to search
     /// * `client` - CubeCL compute client, interrogated for atomic support
     /// * `limits` - Device limits
     ///
     /// ### Returns
     ///
-    /// The staging plan, or `None` where the per-task kernels have to run.
+    /// The staging plan, or `None` where the unfiltered scan runs.
     fn plan_filtered(
         &self,
+        n_queries: usize,
         k: usize,
+        nprobe: usize,
         client: &Client,
         limits: &GpuLimits,
     ) -> Option<ExhaustiveStaging> {
+        let few_tasks = n_queries * nprobe < FILTER_MIN_TASKS_PER_CELL * self.nlist;
+        if few_tasks && nprobe * self.n < FILTER_MIN_ROWS * self.nlist {
+            return None;
+        }
         if !radix_select_usable(client, k, size_of::<T>(), WORKGROUP_SIZE_X as usize, limits) {
             return None;
         }
@@ -1016,24 +1120,7 @@ where
             (start, queries)
         };
         let tile = |start: &[u32], rows: &dyn Fn(usize) -> std::ops::Range<u32>, first: u32| {
-            let tile_w = WORKGROUP_SIZE_X * TILE_D as u32;
-            let mut tiles: Vec<u32> = Vec::new();
-            for c in 0..self.nlist {
-                for t in (start[c]..start[c + 1]).step_by(plan.wg_y as usize) {
-                    let n_t = plan.wg_y.min(start[c + 1] - t);
-                    let range = rows(c);
-                    for off in range.clone().step_by(tile_w as usize) {
-                        tiles.extend_from_slice(&[
-                            first + t,
-                            n_t,
-                            self.cluster_offsets[c],
-                            off,
-                            tile_w.min(range.end - off),
-                        ]);
-                    }
-                }
-            }
-            tiles
+            self.tile_list(start, rows, first, plan.wg_y)
         };
 
         let (seed_start, seed_queries) = group(&|q, emit| emit(seed_cell[q]));
@@ -1067,6 +1154,9 @@ where
             let n_tiles = (tiles.len() / IVF_TILE_FIELDS) as u32;
             let tiles_gpu = GpuTensor::<u32>::from_slice(tiles, vec![tiles.len()], client)?;
             let tasks_gpu = GpuTensor::<u32>::from_slice(queries, vec![queries.len()], client)?;
+            // One cell per query, so every task starts its row.
+            let offsets = vec![0u32; if filter { 1 } else { queries.len() }];
+            let offsets_gpu = GpuTensor::<u32>::from_slice(&offsets, vec![offsets.len()], client)?;
             let (gx, gy) = grid_2d(n_tiles, limits)?;
             unsafe {
                 ivf_tiled_filtered::launch_unchecked::<T>(
@@ -1077,6 +1167,7 @@ where
                     queries_gpu.clone().into_tensor_arg(),
                     self.vectors_gpu.clone().into_tensor_arg(),
                     tasks_gpu.into_tensor_arg(),
+                    offsets_gpu.into_tensor_arg(),
                     counts.clone().into_tensor_arg(),
                     tiles_gpu.into_tensor_arg(),
                     dists.clone().into_tensor_arg(),
@@ -1248,15 +1339,14 @@ where
     ///
     /// * `k` - Neighbours per query
     /// * `nprobe` - Number of probes to use
-    /// * `client` - CubeCL compute client
+    /// * `filter` - Whether the filtered scan runs
     /// * `limits` - Device limits
     ///
     /// ### Returns
     ///
     /// The batch size
-    fn batch_size(&self, k: usize, nprobe: usize, client: &Client, limits: &GpuLimits) -> usize {
-        let k = k.min(self.n);
-        if self.plan_filtered(k, client, limits).is_some() {
+    fn batch_size(&self, k: usize, nprobe: usize, filter: bool, limits: &GpuLimits) -> usize {
+        if filter {
             filter_batch(
                 self.nlist.max(SEED_ROWS),
                 filter_capacity(k),
@@ -1617,7 +1707,8 @@ mod tests_wpgu {
                 device.clone().into(),
             )
             .unwrap();
-            let query = Mat::from_fn(40, dim, |i, j| data[(i * 70, j)]);
+            // Enough queries per cell for the filtered scan.
+            let query = Mat::from_fn(200, dim, |i, j| data[(i * 15, j)]);
             let (ids, dists) = index
                 .query_batch(query.as_ref(), k, Some(6), None, Verbosity::Quiet)
                 .unwrap();
