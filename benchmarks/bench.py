@@ -60,7 +60,7 @@ COMPARED: tuple[str, ...] = (
     "usearch",
 )
 CODE_PATHS: tuple[str, ...] = (
-    "src",
+    "crates",
     "Cargo.toml",
     "Cargo.lock",
     "python",
