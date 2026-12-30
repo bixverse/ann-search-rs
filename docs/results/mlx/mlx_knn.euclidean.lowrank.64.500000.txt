@@ -1,8 +1,8 @@
-ann-search-rs 0.16.0 (commit v0.15.1-36-gfc1c9c0), run on 2026-12-29
+ann-search-rs 0.16.0 (commit v0.15.1-43-g505a88c), run on 2026-12-30
 ============================================================
 500_000 samples, dim 64, k 15, euclidean distance
 >>> Using data that simulating manifold hypothesis. <<<
-CPU exhaustive (ground truth): 88800.7 ms
+CPU exhaustive (ground truth): 87093.6 ms
 backend   cold build ms  warm build ms     recall
-wgpu             1694.6         1534.0     0.9925
-mlx              1257.4         1200.7     0.9926
+wgpu             1693.1         1511.7     0.9925
+mlx              1179.0         1150.7     0.9926

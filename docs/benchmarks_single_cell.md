@@ -70,28 +70,28 @@ exhaustive floor is off this scale; it is in the table.
 
 | Method | Library | Peak (MiB) | Total (s) @ 0.90 | Total (s) @ 0.95 | Total (s) @ 0.99 |
 |---|---|---:|---:|---:|---:|
-| ivf | **ann_search_mlx** | 5,200 | 3.0 | 4.6 | 4.6 |
-| ivf | **ann_search_gpu** | 4,540 | 5.6 | 9.3 | 9.3 |
-| ivf_zoom_sq8 | **ann_search** | 1,295 | 6.5 | 7.9 | n/a |
-| nndescent_graph | **ann_search_gpu** | 13,990 | 7.0 | 7.0 | 16.3 |
-| nndescent_graph | **ann_search_mlx** | 10,232 | 7.2 | 7.2 | 13.0 |
-| nndescent | **ann_search_gpu** | 13,996 | 8.2 | 8.2 | 18.5 |
-| ivf | **ann_search** | 2,136 | 9.1 | 10.9 | 10.9 |
-| nndescent | **ann_search_mlx** | 10,991 | 9.3 | 9.3 | 18.0 |
-| pipnn | **ann_search_gpu** | 8,310 | 12.5 | 12.6 | 13.5 |
-| pipnn | **ann_search_mlx** | 4,594 | 12.8 | 13.3 | 14.4 |
-| pipnn | **ann_search** | 2,772 | 13.4 | 15.1 | 19.4 |
-| nndescent_graph | **ann_search** | 4,650 | 16.0 | 16.0 | 16.0 |
-| nndescent | **ann_search** | 7,841 | 17.7 | 17.7 | 17.7 |
-| nndescent | pynndescent | 7,598 | 26.2 | 26.2 | 36.7 |
-| hnsw | **ann_search** | 1,869 | 39.0 | 43.7 | 69.4 |
-| hnsw_zoom_sq8_i16 | **ann_search** | 1,757 | 40.6 | 50.3 | n/a |
-| hnsw_zoom_sq8 | **ann_search** | 1,758 | 44.4 | 54.6 | n/a |
-| ivf | faiss | 3,141 | 55.6 | 75.3 | 118.3 |
-| hnsw | hnswlib | 2,275 | 56.8 | 64.1 | 100.6 |
-| exhaustive | **ann_search_mlx** | 6,501 | 1918.8 | 1918.8 | 1918.8 |
-| hnsw_sq8u | **ann_search** | 1,618 | n/a | n/a | n/a |
-| ivf_sq8 | **ann_search** | 1,304 | n/a | n/a | n/a |
+| ivf | **ann_search_mlx** | 3,635 | 3.3 | 4.3 | 4.3 |
+| ivf | **ann_search_gpu** | 3,389 | 3.6 | 4.8 | 4.8 |
+| nndescent_graph | **ann_search_gpu** | 14,925 | 6.0 | 6.0 | 14.8 |
+| ivf_zoom_sq8 | **ann_search** | 1,330 | 6.0 | 7.3 | n/a |
+| nndescent_graph | **ann_search_mlx** | 10,920 | 6.0 | 6.0 | 11.6 |
+| nndescent | **ann_search_gpu** | 15,031 | 6.3 | 6.3 | 16.1 |
+| nndescent | **ann_search_mlx** | 11,049 | 6.3 | 6.3 | 12.8 |
+| ivf | **ann_search** | 2,226 | 9.2 | 11.1 | 11.1 |
+| pipnn | **ann_search_mlx** | 5,508 | 10.6 | 11.0 | 11.9 |
+| pipnn | **ann_search_gpu** | 7,842 | 10.7 | 10.8 | 11.8 |
+| pipnn | **ann_search** | 2,769 | 12.9 | 14.8 | 18.9 |
+| nndescent_graph | **ann_search** | 4,627 | 15.2 | 15.2 | 15.2 |
+| nndescent | **ann_search** | 8,508 | 17.2 | 17.2 | 17.2 |
+| nndescent | pynndescent | 7,235 | 22.2 | 22.2 | 30.2 |
+| hnsw_zoom_sq8_i16 | **ann_search** | 1,746 | 38.8 | 47.8 | n/a |
+| hnsw | **ann_search** | 1,883 | 39.1 | 44.0 | 70.3 |
+| ivf | faiss | 3,153 | 39.8 | 58.5 | 100.4 |
+| hnsw_zoom_sq8 | **ann_search** | 1,737 | 40.2 | 51.4 | n/a |
+| hnsw | hnswlib | 2,276 | 54.0 | 60.7 | 95.4 |
+| exhaustive | **ann_search_mlx** | 6,575 | 265.5 | 265.5 | 265.5 |
+| ivf_sq8 | **ann_search** | 1,344 | n/a | n/a | n/a |
+| hnsw_sq8u | **ann_search** | 1,616 | n/a | n/a | n/a |
 
 ### Caveats
 
@@ -103,5 +103,5 @@ exhaustive floor is off this scale; it is in the table.
 
 ### Runtime info
 
-*ann-search-rs 0.14.0 (commit v0.14.0-3-g3c737f8), run on 2026-12-05 on Apple M1 Max. Compared against annoy 1.17.3, faiss-cpu 1.16.0, hnswlib 0.8.0, pynndescent 0.8.0, usearch 2.26.6.*
+*ann-search-rs 0.16.0 (commit v0.15.1-43-g505a88c), run on 2026-12-30 on Apple M1 Max. Compared against annoy 1.17.3, faiss-cpu 1.16.1, hnswlib 0.8.0, pynndescent 0.8.2, usearch 2.26.6.*
 *All benchmarks were run on M1 Max MacBook Pro with 64 GB unified memory.*

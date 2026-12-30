@@ -97,7 +97,7 @@ uv run bench.py summarise
 |---|---|---:|---:|---:|---:|---:|---:|
 | annoy | **ann_search** | 1.6 | 941 | 941 | 23,175 | 23,175 | 11,009 |
 | annoy | annoy | 4.5 | 432 | 432 | 10,464 | 6,459 | 3,659 |
-| cagra | **ann_search_gpu** | 7.1 | 1,585 | 1,508 | 193,085 | 193,085 | 145,339 |
+| cagra | **ann_search_gpu** | 6.6 | 1,587 | 1,483 | 193,187 | 193,187 | 151,559 |
 | cagra | **ann_search_mlx** | 5.1 | 747 | 723 | 187,093 | 187,093 | 187,093 |
 | exhaustive | **ann_search_mlx** | 0.0 | 584 | 601 | 69,778 | 69,778 | 69,778 |
 | exhaustive | **ann_search** | 0.0 | 404 | 404 | 17,552 | 17,552 | 17,552 |
@@ -131,7 +131,7 @@ The ann-benchmarks convention.
 | annoy | **ann_search** | 5.7 | 929 | 929 | 4,559 | 4,559 | 2,238 |
 | annoy | annoy | 17.6 | 409 | 409 | 1,451 | 795 | 436 |
 | cagra | **ann_search_mlx** | 4.9 | 792 | 720 | 253,351 | 253,351 | 253,351 |
-| cagra | **ann_search_gpu** | 6.6 | 1,588 | 1,513 | 196,597 | 196,597 | 196,597 |
+| cagra | **ann_search_gpu** | 6.6 | 1,588 | 1,489 | 200,655 | 200,655 | 152,044 |
 | exhaustive | **ann_search_mlx** | 0.0 | 584 | 601 | 51,647 | 51,647 | 51,647 |
 | exhaustive | **ann_search_gpu** | 0.0 | 404 | 1,128 | 14,473 | 14,473 | 14,473 |
 | exhaustive | faiss | 0.0 | 359 | 359 | 9,068 | 9,068 | 9,068 |
@@ -162,7 +162,7 @@ The ann-benchmarks convention.
 | annoy | **ann_search** | 7.5 | 2,796 | 2,797 | 11,812 | 6,788 | 3,225 |
 | annoy | annoy | 18.9 | 1,992 | 1,996 | 8,101 | 4,826 | 1,411 |
 | cagra | **ann_search_mlx** | 12.2 | 4,942 | 2,370 | 355,231 | 229,913 | 64,342 |
-| cagra | **ann_search_gpu** | 17.2 | 6,882 | 7,875 | 235,457 | 170,466 | 51,462 |
+| cagra | **ann_search_gpu** | 17.1 | 6,889 | 6,889 | 258,942 | 175,710 | 53,867 |
 | exhaustive | **ann_search_mlx** | 0.1 | 1,596 | 1,979 | 18,187 | 18,187 | 18,187 |
 | exhaustive | **ann_search_gpu** | 0.1 | 1,099 | 3,069 | 5,328 | 5,328 | 5,328 |
 | exhaustive | **ann_search** | 0.1 | 1,099 | 1,100 | 3,666 | 3,666 | 3,666 |
@@ -193,7 +193,7 @@ The ann-benchmarks convention.
 | annoy | **ann_search** | 10.7 | 2,424 | 2,424 | 7,087 | 3,129 | 1,673 |
 | annoy | annoy | 26.0 | 2,511 | 2,490 | 3,807 | 1,727 | 949 |
 | cagra | **ann_search_mlx** | 16.7 | 4,870 | 2,371 | 166,271 | 95,638 | n/a |
-| cagra | **ann_search_gpu** | 21.3 | 7,500 | 7,246 | 140,816 | 78,549 | n/a |
+| cagra | **ann_search_gpu** | 20.9 | 7,510 | 5,891 | 148,413 | 87,344 | n/a |
 | exhaustive | **ann_search_mlx** | 0.1 | 1,468 | 1,921 | 15,744 | 15,744 | 15,744 |
 | exhaustive | **ann_search_gpu** | 0.1 | 1,016 | 3,291 | 6,089 | 6,089 | 6,089 |
 | exhaustive | faiss | 0.1 | 1,365 | 1,368 | 3,124 | 3,124 | 3,124 |
@@ -219,5 +219,5 @@ The ann-benchmarks convention.
 
 ### Runtime info
 
-*ann-search-rs 0.16.0 (commit v0.15.1-41-ga779698), run on 2026-12-30 on Apple M1 Max. Compared against annoy 1.17.3, faiss-cpu 1.16.1, hnswlib 0.8.0, pynndescent 0.8.2, usearch 2.26.6.*
+*ann-search-rs 0.16.0 (commit v0.15.1-41-ga779698), run on 2026-12-30 on Apple M1 Max. Runs span commits v0.15.1-41-ga779698, v0.15.1-43-g505a88c. Compared against annoy 1.17.3, faiss-cpu 1.16.1, hnswlib 0.8.0, pynndescent 0.8.2, usearch 2.26.6.*
 *All benchmarks were run on M1 Max MacBook Pro with 64 GB unified memory.*
