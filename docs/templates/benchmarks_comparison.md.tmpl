@@ -34,8 +34,7 @@ uv run bench.py summarise
   kernels, not the AVX-512 ones it is tuned for; Annoy at 50 trees (ann-search, annoy);
   NN-Descent graphs of degree 30 (ann-search, pynndescent); IVF at
   `nlist = sqrt(n)` (ann-search, faiss `IndexIVFFlat`), each with its own
-  default training: 30 k-means iterations here, 10 in faiss, which is most of
-  the gap in IVF build time; exact search as the baseline (ann-search, faiss `IndexFlat`); PiPNN at
+  default training: e-means here, 10 k-means iterations in faiss; exact search as the baseline (ann-search, faiss `IndexFlat`); PiPNN at
   its defaults (R = 32, `leaf_k` = 3), ann-search only, built on the CPU for
   all three backends.
 - **Swept at query time:** `ef_search` 10 to 640 (NN-Descent to 2,560);
@@ -67,8 +66,7 @@ uv run bench.py summarise
 - `ann_search_gpu` rows are the wgpu indices (exhaustive, IVF, CAGRA, PiPNN) on the
   M1 Max's integrated GPU. Not apples to apples: they sit next to CPU
   libraries because wgpu runs on Metal, Vulkan and DX12, so no NVIDIA card is
-  needed. Thread counts don't apply to them, so the 1-thread run leaves them
-  out. Memory is unified here, so their footprint includes the device
+  needed. In the 1-thread run the limit only applies to their CPU work. Memory is unified here, so their footprint includes the device
   buffers.
 - `ann_search_mlx` rows are the same four indices on the experimental MLX
   backend, which drives Metal directly. Apple Silicon only, and the binding has

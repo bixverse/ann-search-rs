@@ -1,2 +1,2 @@
 dataset,threads,library,method,param,build_s,build_peak_mib,resident_mib,query_s,qps,recall
-fashion-mnist-784-euclidean,1,ann_search_gpu,exhaustive,-,0.02541941695380956,404.0628204345703,1127.2818222045898,0.7143256670096889,13999.216970407928,1.0
+fashion-mnist-784-euclidean,1,ann_search_gpu,exhaustive,-,0.02668045787140727,404.0471725463867,1127.8130722045898,0.6909402497112751,14473.031501897196,1.0
