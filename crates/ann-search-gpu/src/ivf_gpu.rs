@@ -50,7 +50,7 @@ const FILTER_MIN_CAPACITY: usize = 512;
 
 /// Query tasks per cell (`n_queries * nprobe / nlist`) from which the filtered
 /// scan pays. Below, its seed pass costs more than the candidates it saves.
-const FILTER_MIN_TASKS_PER_CELL: usize = 160;
+const FILTER_MIN_TASKS_PER_CELL: usize = 64;
 
 /// Rows scanned per query from which the filtered scan pays however few
 /// queries share a cell.
@@ -479,7 +479,6 @@ where
             verbosity,
         )?;
 
-        client.memory_cleanup()?;
         progress.finish();
         Ok((indices, dist))
     }
@@ -526,8 +525,6 @@ where
             &progress,
             verbosity,
         )?;
-
-        client.memory_cleanup()?;
 
         let indices = rows_to_input_order(indices, &self.original_indices);
         let dist = return_dist.then(|| rows_to_input_order(dist, &self.original_indices));
