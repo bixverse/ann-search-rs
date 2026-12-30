@@ -140,9 +140,11 @@ DX12 elsewhere. There's no CUDA runtime to install and nothing extra to
 `pip install`. On a box with no GPU it returns False and the CPU estimators are
 unaffected.
 
-On the M1 Max the benchmarks ran on, the GPU exhaustive path comes out around
-1.7x faster than the CPU one, and CAGRA's build cost means it only wins overall
-past a few hundred thousand points. See [GPU](docs/gpu.md).
+On the M1 Max the benchmarks ran on, the GPU exhaustive path comes out 1.5x to
+2x faster than the CPU one at a million points, and can lose to it on small data
+sets. CAGRA has to earn back its build: for a small batch of queries that takes
+a few hundred thousand points, for the full self-kNN graph it already wins at
+150k. See [GPU](docs/gpu.md).
 
 Any `n_features` works. The kernels want rows padded to a multiple of four, and
 the index does that for you on `fit` and on `kneighbors`.

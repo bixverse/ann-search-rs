@@ -73,8 +73,9 @@ all: the data goes up, and that's the index. On a dataset too large to score on
 the CPU it's the cheapest route to the truth you need for a recall measurement.
 
 Don't expect an order of magnitude out of it. On the M1 Max the benchmarks ran
-on it comes out around 1.7x faster than the CPU exhaustive path (250k points at
-64 dimensions: 1.44 s against 2.41 s). On Apple Silicon the GPU rarely blows
+on it comes out 1.5x to 2x faster than the CPU exhaustive path at a million
+points (10,000 queries on SIFT: 1.9 s against 2.7 s), and on Fashion-MNIST, with
+60k points at 784 dimensions, the CPU wins. On Apple Silicon the GPU rarely blows
 the CPU out of the water. A discrete card with real bandwidth will do better.
 
 ```python
