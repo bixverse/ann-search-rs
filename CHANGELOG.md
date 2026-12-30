@@ -11,8 +11,8 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
   and `knn_graph()` return stored ids; the new `original_ids()` maps them back.
   Queries still return input ids. Results differ at the same seed.
 - `self_entry_points()` takes a closure that reads the id from a row.
-- `IvfScanMlx::Auto` and `IvfScanMlx::ClusterMatrix` are gone; `ClusterMajor`
-  is the default.
+- `IvfScanMlx::ClusterMatrix` is gone and `IvfScanMlx::ClusterFiltered` is new.
+  `Auto` picks between `ClusterFiltered` and `ClusterMajor`.
 - `plan_proposal_passes()` is now `plan_proposals()` and returns a
   `ProposalPlan`. `plan_cluster_count_mlx()` takes the working set as well.
 - The `ivf_tiled()` kernel is now `ivf_tiled_filtered()`.
@@ -33,6 +33,8 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 - Faster exhaustive search on wgpu for short rows and small `k`, and on MLX for
   large datasets. Still exact; ties can resolve differently.
 - Faster random projection forest for NN-Descent on wgpu and MLX.
+- The wgpu CAGRA build releases its scratch buffers when it finishes. Results
+  are unchanged.
 - wgpu NN-Descent past ~8.4M points keeps fewer proposals per node before it
   adds a pass. Results differ at the same seed there.
 - Planned clusters of the clustered NN-Descent average at most 5M points.
