@@ -2275,13 +2275,15 @@ where
         if verbosity.detailed_verbosity() {
             println!(" CAGRA prune in {:.2?}", cagra_start.elapsed());
         }
-        log.finish();
 
         let (nav_graph_gpu, vectors_gpu) = if retain_gpu {
             (Some(final_idx_gpu), Some(vectors_gpu))
         } else {
             (None, None)
         };
+        // The pool keeps the pages of the dropped build buffers otherwise.
+        client.memory_cleanup()?;
+        log.finish();
 
         Ok(Self {
             vectors_flat,
