@@ -224,8 +224,8 @@ codec's estimate rather than the distance.
 Reach for one when memory is what's binding, and measure the recall before you
 commit. `HnswSq8uIndex` is the usual starting point, at a quarter of the
 *vector* memory with the same `ef_search` knob, but the codec is not cheap: on
-the benchmark runs it gives up 0.07 recall against plain HNSW on Euclidean and
-0.26 to 0.33 on cosine. `IvfSq8Index` if you were already on `IvfIndex`.
+the benchmark runs it gives up 0.07 to 0.21 recall against plain HNSW on
+Euclidean and 0.26 to 0.33 on cosine. `IvfSq8Index` if you were already on `IvfIndex`.
 On a low-dimensional embedding (PCA, scVI, Harmony) the ZoomSQ8 pair loses far
 less: `IvfZoomSq8Index` and `HnswZoomSqIndex` keep a byte per dimension but put
 the grid at each cell's own scale. The PQ

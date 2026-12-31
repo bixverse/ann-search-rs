@@ -272,9 +272,9 @@ class ExhaustiveSq8Index(_BaseQuantisedIndex):
 class IvfSq8Index(_BaseQuantisedIndex):
     """`IvfIndex` with the posting lists held as 8-bit codes.
 
-    Around 2.9x smaller than `IvfIndex` at 32 dimensions, and the one place the
-    integer kernels reliably pay: on the benchmark runs every matched
-    `nlist`/`nprobe` pairing queries 1.15 to 1.5x faster than plain IVF.
+    Around 2.9x smaller than `IvfIndex` at 32 dimensions. It is a memory saving,
+    not a speed-up: on the benchmark runs it queries slower than plain IVF at
+    that dimensionality, by close to 2x on the self-query.
 
     The recall cost is steep and worth measuring before you commit. At a fixed
     `nprobe` the drop against plain IVF runs to 0.21 on the low-rank generator
@@ -442,7 +442,7 @@ class HnswSq8uIndex(_BaseQuantisedIndex):
 
     Build and query are both genuinely faster than `HnswIndex`. Recall is not:
     on the benchmark runs at matched ``m``, `ef_construction` and `ef_search`
-    it gives up 0.07 on Euclidean and 0.26 to 0.33 on cosine. The loss is the
+    it gives up 0.07 to 0.21 on Euclidean and 0.26 to 0.33 on cosine. The loss is the
     codec rather than the graph, so `ExhaustiveSq8Index` is the ceiling it is
     working against. Measure it against `HnswIndex` on your own data before
     taking the memory.

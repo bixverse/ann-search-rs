@@ -56,9 +56,9 @@ on `u8` kernels.
 The memory saving is about 3.5x at 32 dimensions and 3.9x at 128, so "a
 quarter" is the high-dimensional case rather than the general one. The speed
 depends on which index you put it under. Exhaustive SQ8 is *slower* than the
-float scan at 32 dimensions, by up to 1.5x, and only edges ahead at 128. Under
-IVF it wins consistently, 1.15 to 1.5x on every matched `nlist`/`nprobe`
-pairing.
+float scan at 32 dimensions, by 1.3x to 1.6x, and only edges ahead at 128. Under
+IVF it is slower as well at 32 dimensions, by close to 2x on the self-query,
+because plain IVF scores queries in batches. Take `IvfSq8Index` for the memory.
 
 The recall cost is the thing to measure. At a fixed `nprobe` `IvfSq8Index`
 gives up around 0.07 against plain IVF on gaussian Euclidean data, 0.21 on the
@@ -72,8 +72,8 @@ query are both faster than a plain `HnswIndex`.
 It is the usual starting point, not a free win. The graph edges aren't
 compressed, so the whole index lands at 0.44 to 0.80 of a plain HNSW depending
 on `m` and dimensionality rather than at a quarter, and at matched `m`,
-`ef_construction` and `ef_search` it gives up 0.07 recall on Euclidean and 0.26
-to 0.33 on cosine. Its recall tracks `ExhaustiveSq8Index` almost exactly, which
+`ef_construction` and `ef_search` it gives up 0.07 to 0.21 recall on Euclidean
+and 0.26 to 0.33 on cosine. Its recall tracks `ExhaustiveSq8Index` almost exactly, which
 tells you the loss is the codec rather than the graph. Measure it against
 `HnswIndex` before taking the memory.
 
